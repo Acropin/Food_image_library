@@ -87,9 +87,10 @@ function saveContributorGitHub(value: string): void {
   }
 }
 
-interface GitHubContributor {
+interface SignedInContributor {
   id: string;
   login: string;
+  provider: 'github' | 'google';
   name?: string;
   avatarUrl: string;
   profileUrl: string;
@@ -103,8 +104,9 @@ interface AuthStatusResponse {
   authenticated: boolean;
   administrator?: boolean;
   githubConfigured?: boolean;
+  googleSignInUrl?: string | null;
   dailyContributionLimit?: number;
-  contributor?: GitHubContributor | null;
+  contributor?: SignedInContributor | null;
 }
 
 export default function App() {
@@ -115,8 +117,9 @@ export default function App() {
   const [adminAccessConfigured, setAdminAccessConfigured] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
   const [githubConfigured, setGithubConfigured] = useState(false);
+  const [googleSignInUrl, setGoogleSignInUrl] = useState<string | null>(null);
   const [contributorDailyLimit, setContributorDailyLimit] = useState(3);
-  const [currentContributor, setCurrentContributor] = useState<GitHubContributor | null>(null);
+  const [currentContributor, setCurrentContributor] = useState<SignedInContributor | null>(null);
   const [showSignInModal, setShowSignInModal] = useState(false);
   const [signInModalMessage, setSignInModalMessage] = useState<string | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
@@ -172,6 +175,7 @@ export default function App() {
     setAdminAccessRequired(status.required);
     setAdminAccessConfigured(status.configured);
     setGithubConfigured(Boolean(status.githubConfigured));
+    setGoogleSignInUrl(status.googleSignInUrl || null);
     setContributorDailyLimit(status.dailyContributionLimit || 3);
     setCurrentContributor(status.contributor || null);
     if (status.administrator) {
@@ -183,7 +187,7 @@ export default function App() {
     } else if (status.contributor?.accessStatus === 'blocked') {
       setIsAdmin(false);
       setAccessState('blocked');
-    } else if (status.required && !status.configured && !status.githubConfigured) {
+    } else if (status.required && !status.configured && !status.githubConfigured && !status.googleSignInUrl) {
       setIsAdmin(false);
       setAccessState('unconfigured');
       setActiveTab((tab) => tab === 'inventory' ? 'assets' : tab);
@@ -208,11 +212,11 @@ export default function App() {
     const handleOAuthMessage = (data: unknown) => {
       if (!data || typeof data !== 'object') return;
       const message = data as { type?: unknown; result?: unknown; message?: unknown };
-      if (message.type !== 'acropin-github-oauth') return;
+      if (message.type !== 'acropin-github-oauth' && message.type !== 'acropin-google-oauth') return;
       if (message.result === 'sign-in-failed') {
         setSignInModalMessage(typeof message.message === 'string'
           ? message.message
-          : 'GitHub could not complete sign-in. Close this dialog and try again.');
+          : 'Sign-in could not be completed. Try again.');
         return;
       }
 
@@ -222,7 +226,7 @@ export default function App() {
         if (status.contributor?.accessStatus === 'active' || status.administrator) {
           setAuthNotice(`Signed in${status.contributor ? ` as @${status.contributor.login}` : ''}. Your selected image and form are still here; continue when ready.`);
         } else if (status.contributor?.accessStatus === 'blocked') {
-          setAuthNotice('This GitHub account is blocked from submitting images. Contact the library owner for help.');
+          setAuthNotice('This account is blocked from submitting images. Contact the library owner for help.');
         }
       }).catch(() => setSignInModalMessage('Sign-in finished, but access could not be refreshed. Reload this page and try again.'));
     };
@@ -231,6 +235,15 @@ export default function App() {
       handleOAuthMessage(event.data);
     };
     window.addEventListener('message', handleWindowMessage);
+    const returned = new URL(window.location.href);
+    for (const provider of ['google', 'github']) {
+      const result = returned.searchParams.get(provider);
+      if (result !== 'signed-in' && result !== 'sign-in-failed') continue;
+      returned.searchParams.delete(provider);
+      window.history.replaceState(null, '', returned);
+      if (result === 'sign-in-failed') setShowSignInModal(true);
+      handleOAuthMessage({ type: `acropin-${provider}-oauth`, result });
+    }
     const authChannel = 'BroadcastChannel' in window ? new BroadcastChannel('acropin-auth') : null;
     authChannel?.addEventListener('message', (event: MessageEvent<unknown>) => handleOAuthMessage(event.data));
     return () => {
@@ -378,7 +391,7 @@ export default function App() {
         setSignInModalMessage('Sign in before submitting. Your selected image and form details will stay on this page.');
         setShowSignInModal(true);
       } else if (accessState === 'blocked') {
-        setErrorMessage('This GitHub account cannot submit images. Contact the library owner for help.');
+        setErrorMessage('This account cannot submit images. Contact the library owner for help.');
       } else {
         setErrorMessage('The sign-in service is unavailable. Try again in a moment.');
       }
@@ -560,7 +573,7 @@ export default function App() {
   };
 
   const handleContributorLogout = async () => {
-    await apiFetch('/api/auth/github/logout', { method: 'POST' }).catch(() => undefined);
+    await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
     setAdminToken(null);
     setCurrentContributor(null);
     setIsAdmin(false);
@@ -569,11 +582,15 @@ export default function App() {
     setAccessState('required');
   };
 
-  const beginGitHubSignIn = () => {
+  const beginSignIn = (provider: 'github' | 'google', url: string) => {
     setSignInModalMessage(null);
+    if (new URL(url, window.location.href).origin !== window.location.origin) {
+      window.location.assign(url);
+      return;
+    }
     const popup = window.open(
-      '/api/auth/github',
-      'acropin-github-sign-in',
+      url,
+      `acropin-${provider}-sign-in`,
       'popup,width=520,height=720,resizable,scrollbars'
     );
     if (!popup) {
@@ -758,7 +775,7 @@ export default function App() {
         )}
         {accessState === 'blocked' && (
           <div role="status" className="mb-4 rounded-lg border border-rose-800 bg-rose-950/40 px-4 py-3 text-sm text-rose-200">
-            This GitHub account cannot submit images. Contact the library owner if you think this is an error.
+            This account cannot submit images. Contact the library owner if you think this is an error.
           </div>
         )}
         {/* TAB 1: EXCEL-LIKE SPREADSHEET INVENTORY */}
@@ -936,11 +953,13 @@ export default function App() {
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                     <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">GitHub contributor</label>
+                      <label className="block text-[11px] text-slate-400 mb-1">{currentContributor?.provider === 'google' ? 'Google contributor' : 'GitHub contributor'}</label>
                       {currentContributor ? (
                         <div className="flex min-h-9 items-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 text-xs text-slate-200">
-                          <img src={currentContributor.avatarUrl} alt="" className="h-5 w-5 rounded-full" />
-                          <a href={currentContributor.profileUrl} target="_blank" rel="noreferrer" className="text-sky-300 hover:underline">@{currentContributor.login}</a>
+                          {currentContributor.avatarUrl && <img src={currentContributor.avatarUrl} alt="" className="h-5 w-5 rounded-full" />}
+                          {currentContributor.profileUrl
+                            ? <a href={currentContributor.profileUrl} target="_blank" rel="noreferrer" className="text-sky-300 hover:underline">@{currentContributor.login}</a>
+                            : <span>{currentContributor.name || currentContributor.login}</span>}
                           <span className="ml-auto text-[10px] text-emerald-300">Verified</span>
                         </div>
                       ) : (
@@ -1220,24 +1239,25 @@ export default function App() {
               <img src={chefHatLogo} alt="Acropin" className="h-10 w-10 object-contain" />
               <div>
                 <h2 id="contributor-sign-in-title" className="text-base font-semibold text-white">Sign in to contribute</h2>
-                <p className="text-xs text-slate-400">Your selected image stays on this page.</p>
+
               </div>
             </div>
             {signInModalMessage && <p role="alert" className="mb-3 rounded-lg border border-amber-800 bg-amber-950/40 p-3 text-xs leading-relaxed text-amber-200">{signInModalMessage}</p>}
             {accessState === 'blocked' ? (
-              <p className="text-sm text-rose-200">This GitHub account cannot submit images. Contact the library owner if you think this is an error.</p>
+              <p className="text-sm text-rose-200">This account cannot submit images. Contact the library owner if you think this is an error.</p>
             ) : (
               <div className="space-y-4">
-                {githubConfigured ? (
-                  <button onClick={beginGitHubSignIn} className="flex min-h-12 w-full items-center justify-center gap-2 rounded-lg bg-white px-4 py-3 text-sm font-semibold text-slate-950 hover:bg-slate-100">
+                {googleSignInUrl && (
+                  <button onClick={() => beginSignIn('google', googleSignInUrl)} className="flex min-h-12 w-full items-center justify-center rounded-lg bg-white px-4 py-3 text-sm font-semibold text-slate-950 hover:bg-slate-100">
+                    Continue with Google
+                  </button>
+                )}
+                {githubConfigured && (
+                  <button onClick={() => beginSignIn('github', '/api/auth/github')} className="flex min-h-12 w-full items-center justify-center gap-2 rounded-lg bg-white px-4 py-3 text-sm font-semibold text-slate-950 hover:bg-slate-100">
                     <Github className="h-4 w-4" /> Continue with GitHub
                   </button>
-                ) : (
-                  <div className="rounded-lg border border-amber-800 bg-amber-950/40 p-3 text-xs leading-relaxed text-amber-200">
-                    GitHub sign-in is not configured yet. The owner needs to create a GitHub OAuth App and add its client ID, client secret, callback URL, and session secret to this environment.
-                  </div>
                 )}
-                {githubConfigured && <p className="text-center text-xs text-slate-400">GitHub sign-in creates your profile and enables contributor tools immediately. Submitted images still need rights and content review before they are published.</p>}
+                {!githubConfigured && !googleSignInUrl && <p className="text-sm text-amber-200">Contributor sign-in is unavailable on this deployment.</p>}
                 {adminAccessRequired && !adminAccessConfigured && <p className="rounded-lg border border-amber-900/70 bg-amber-950/30 p-3 text-xs text-amber-200">Owner controls are unavailable until <code>ADMIN_API_TOKEN</code> is configured.</p>}
                 {adminAccessConfigured && <>
                   <div className="border-t border-slate-800 pt-3 text-center text-[11px] uppercase tracking-wide text-slate-500">Owner sign-in</div>

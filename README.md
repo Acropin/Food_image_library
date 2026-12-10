@@ -37,3 +37,11 @@ The monthly leaderboard recognizes the top three contributors:
 Approved images earn points. Pending, rejected, revoked, or duplicate submissions do not. These are recognition badges, not cash rewards.
 
 > Dashboard uploads are reviewed separately. They do not automatically publish an image to the npm package or API; the shared-library publishing flow uses a reviewed GitHub pull request.
+
+## Google contributor sign-in
+
+Create a **Web application** OAuth client in [Google Auth Platform](https://console.cloud.google.com/auth/clients). Register `https://food-img.acropin.com/api/auth/google/callback` as the authorized redirect URI. For local testing, register `http://localhost:3000/api/auth/google/callback` on the development client.
+
+Add `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, and `GOOGLE_OAUTH_CALLBACK_URL` to the **Vercel** project and redeploy. The website needs its existing private Blob store and a session signing secret (`CONTRIBUTOR_SESSION_SECRET` or the existing `GITHUB_SESSION_SECRET`). Keep the OAuth secret in server-side settings.
+
+Google and GitHub accounts have separate contributor identities. Both can submit photos for review. Owner access still uses the existing dashboard access code or configured GitHub owner account.

@@ -97,10 +97,15 @@ export function ContributorLeaderboard() {
                   </div>
                   {entry ? (
                     <>
-                      <a href={entry.profileUrl} target="_blank" rel="noreferrer" className="flex items-center gap-3 hover:text-sky-200">
-                        <img src={entry.avatarUrl} alt="" className="h-10 w-10 rounded-full bg-slate-800 object-cover" />
-                        <span className="min-w-0"><span className="block truncate text-sm font-semibold text-slate-100">@{entry.login}</span><span className="block truncate text-xs text-slate-400">{entry.name || 'Food image contributor'}</span></span>
-                      </a>
+                      <div className="flex items-center gap-3">
+                        {entry.avatarUrl && <img src={entry.avatarUrl} alt="" className="h-10 w-10 rounded-full bg-slate-800 object-cover" />}
+                        <span className="min-w-0">
+                          {entry.profileUrl
+                            ? <a href={entry.profileUrl} target="_blank" rel="noreferrer" className="block truncate text-sm font-semibold text-slate-100 hover:text-sky-200">@{entry.login}</a>
+                            : <span className="block truncate text-sm font-semibold text-slate-100">{entry.name || entry.login}</span>}
+                          <span className="block truncate text-xs text-slate-400">{entry.profileUrl && entry.name ? entry.name : 'Food image contributor'}</span>
+                        </span>
+                      </div>
                       <p className="mt-4 text-sm font-semibold text-slate-200">{entry.points} {entry.points === 1 ? 'point' : 'points'}</p>
                       <p className="text-xs text-slate-400">{entry.approvedImages} approved {entry.approvedImages === 1 ? 'image' : 'images'}</p>
                     </>

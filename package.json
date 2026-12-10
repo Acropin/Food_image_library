@@ -19,7 +19,7 @@
     "cloudflare:deploy": "wrangler deploy",
     "cloudflare:migrate": "wrangler d1 migrations apply acropin-food-catalog --remote",
     "cloudflare:sync": "node --import tsx scripts/sync-cloudflare-catalog.ts",
-    "test": "NODE_ENV=test node --import tsx --test src/lib/catalog/matcher.test.ts src/lib/images/process-image.test.ts src/lib/import/dataset-target-import.test.ts src/lib/import/menu-importer.test.ts src/lib/server/catalog-store.test.ts src/lib/server/contributor-rewards.test.ts src/lib/server/image-authorization.test.ts src/lib/server/ml-anti-corruption.test.ts src/lib/server/remote-image.test.ts src/lib/storage/image-storage.test.ts",
+    "test": "NODE_ENV=test node --import tsx --test src/lib/catalog/matcher.test.ts src/lib/images/process-image.test.ts src/lib/import/dataset-target-import.test.ts src/lib/import/menu-importer.test.ts src/lib/server/catalog-store.test.ts src/lib/server/contributor-rewards.test.ts src/lib/server/image-authorization.test.ts src/lib/server/google-oauth.test.ts src/lib/server/ml-anti-corruption.test.ts src/lib/server/remote-image.test.ts src/lib/storage/image-storage.test.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "prelint": "npm run build:food-images",

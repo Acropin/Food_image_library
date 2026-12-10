@@ -68,7 +68,7 @@ export function ContributorAccessPanel() {
           <Users className="h-5 w-5 text-sky-400" />
           <div>
             <h2 className="text-sm font-semibold text-slate-100">GitHub contributors</h2>
-            <p className="text-xs text-slate-400">GitHub sign-in enables contributor access automatically. Block accounts here only when access needs to be revoked.</p>
+            <p className="text-xs text-slate-400">Signing in enables contributor access automatically. Block accounts here only when access needs to be revoked.</p>
           </div>
         </div>
         <div className="flex items-center gap-3">
@@ -94,14 +94,19 @@ export function ContributorAccessPanel() {
             {loading && accounts.length === 0 ? (
               <tr><td colSpan={5} className="px-4 py-8 text-center text-slate-400">Loading contributor accounts…</td></tr>
             ) : accounts.length === 0 ? (
-              <tr><td colSpan={5} className="px-4 py-8 text-center text-slate-400">No GitHub contributors have signed in yet.</td></tr>
+              <tr><td colSpan={5} className="px-4 py-8 text-center text-slate-400">No contributors have signed in yet.</td></tr>
             ) : accounts.map((account) => (
               <tr key={account.id}>
                 <td className="px-4 py-3">
-                  <a href={account.profileUrl} target="_blank" rel="noreferrer" className="flex items-center gap-2.5 hover:text-sky-300">
-                    <img src={account.avatarUrl} alt="" className="h-8 w-8 rounded-full bg-slate-800" />
-                    <span><span className="block font-medium text-slate-100">@{account.login}</span><span className="block text-[11px] text-slate-500">{account.name || 'GitHub contributor'}</span></span>
-                  </a>
+                  <div className="flex items-center gap-2.5">
+                    {account.avatarUrl && <img src={account.avatarUrl} alt="" className="h-8 w-8 rounded-full bg-slate-800" />}
+                    <span>
+                      {account.profileUrl
+                        ? <a href={account.profileUrl} target="_blank" rel="noreferrer" className="block font-medium text-slate-100 hover:text-sky-300">@{account.login}</a>
+                        : <span className="block font-medium text-slate-100">{account.name || account.login}</span>}
+                      <span className="block text-[11px] text-slate-500">{account.profileUrl ? account.name || 'GitHub contributor' : 'Google contributor'}</span>
+                    </span>
+                  </div>
                 </td>
                 <td className="px-4 py-3"><span className={`rounded-full border px-2 py-1 text-[10px] capitalize ${statusStyles[account.accessStatus]}`}>{account.accessStatus}</span></td>
                 <td className="px-4 py-3 text-slate-300">{account.contributionCount}</td>

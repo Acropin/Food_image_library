@@ -1,4 +1,4 @@
-/** Persistent GitHub contributor profiles and access decisions. */
+/** Persistent contributor profiles and access decisions. */
 import { del, list } from '@vercel/blob';
 import { getAppDataFile } from '../storage/data-directory.js';
 import { isBlobStorageConfigured, readPersistentJson, writePersistentJson } from '../storage/persistent-json.js';
@@ -7,7 +7,7 @@ export type ContributorAccessStatus = 'pending' | 'active' | 'blocked';
 
 export interface ContributorProfile {
   id: string;
-  githubId: string;
+  githubId?: string;
   login: string;
   name?: string;
   avatarUrl: string;
@@ -19,6 +19,8 @@ export interface ContributorProfile {
   lastLoginAt: string;
 }
 
+const CONTRIBUTOR_ID = /^(?:github_\d+|google_[a-f0-9]{64})$/u;
+
 const dataFile = () => getAppDataFile('contributors.json');
 const accessFile = (id: string) => getAppDataFile('contributor-access', `${id}.json`);
 let profiles: ContributorProfile[] = [];
@@ -29,7 +31,8 @@ let pendingSave: Promise<void> = Promise.resolve();
 function isProfile(value: unknown): value is ContributorProfile {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const profile = value as Partial<ContributorProfile>;
-  return typeof profile.id === 'string' && typeof profile.githubId === 'string' &&
+  return typeof profile.id === 'string' && CONTRIBUTOR_ID.test(profile.id) &&
+    (profile.id.startsWith('google_') ? profile.githubId === undefined : profile.id === `github_${profile.githubId}`) &&
     typeof profile.login === 'string' && typeof profile.avatarUrl === 'string' &&
     typeof profile.profileUrl === 'string' && ['pending', 'active', 'blocked'].includes(String(profile.accessStatus)) &&
     Number.isInteger(profile.contributionCount) && typeof profile.createdAt === 'string' &&
@@ -50,7 +53,7 @@ function persist(changed: ContributorProfile): void {
       await writePersistentJson('app-data/contributors.json', dataFile(), snapshot);
       return;
     }
-    // A separate object per GitHub identity avoids concurrent sign-ins
+    // A separate object per identity avoids concurrent sign-ins
     // overwriting another contributor's entire account collection.
     await writePersistentJson(
       `app-data/contributors/${changedProfile.id}.json`,
@@ -67,7 +70,7 @@ export async function initializeContributors(): Promise<void> {
       if (!isBlobStorageConfigured()) {
         const stored = await readPersistentJson<unknown>('app-data/contributors.json', dataFile());
         if (stored !== null && (!Array.isArray(stored) || !stored.every(isProfile))) {
-          throw new Error('Contributor profile storage is invalid. Fix it before accepting GitHub sign-ins.');
+          throw new Error('Contributor profile storage is invalid. Fix it before accepting sign-ins.');
         }
         profiles = (stored ?? []) as ContributorProfile[];
         let migrated = false;
@@ -82,7 +85,7 @@ export async function initializeContributors(): Promise<void> {
       } else {
         const legacy = await readPersistentJson<unknown>('app-data/contributors.json', dataFile());
         if (legacy !== null && (!Array.isArray(legacy) || !legacy.every(isProfile))) {
-          throw new Error('Legacy contributor storage is invalid. Fix it before accepting GitHub sign-ins.');
+          throw new Error('Legacy contributor storage is invalid. Fix it before accepting sign-ins.');
         }
         const storedProfiles = new Map<string, ContributorProfile>();
         let cursor: string | undefined;
@@ -92,12 +95,12 @@ export async function initializeContributors(): Promise<void> {
           const profileBlobs = page.blobs.filter((blob) => blob.pathname.endsWith('.json'));
           const records = await Promise.all(profileBlobs.map(async (blob) => {
             const id = blob.pathname.slice('app-data/contributors/'.length, -'.json'.length);
-            if (!/^github_\d+$/u.test(id)) return null;
+            if (!CONTRIBUTOR_ID.test(id)) return null;
             return readPersistentJson<unknown>(blob.pathname, getAppDataFile('contributors', `${id}.json`));
           }));
           for (const record of records) {
             if (record !== null) {
-              if (!isProfile(record)) throw new Error('A stored GitHub contributor profile is invalid.');
+              if (!isProfile(record)) throw new Error('A stored contributor profile is invalid.');
               storedProfiles.set(record.id, record);
             }
           }
@@ -133,12 +136,12 @@ function cacheProfile(profile: ContributorProfile): void {
 }
 
 export async function getContributorById(id: string): Promise<ContributorProfile | undefined> {
-  if (!/^github_\d+$/u.test(id)) return undefined;
+  if (!CONTRIBUTOR_ID.test(id)) return undefined;
   if (!isBlobStorageConfigured()) {
     const profile = profiles.find((candidate) => candidate.id === id);
     if (!profile) return undefined;
     // Profiles created before automatic access was enabled were stored as
-    // pending. A valid GitHub session now grants contributor access directly.
+    // pending. A valid session now grants contributor access directly.
     if (profile.accessStatus === 'pending') {
       profile.accessStatus = 'active';
       profile.updatedAt = new Date().toISOString();
@@ -154,12 +157,12 @@ export async function getContributorById(id: string): Promise<ContributorProfile
     profiles = profiles.filter((profile) => profile.id !== id);
     return undefined;
   }
-  if (!isProfile(stored)) throw new Error('A stored GitHub contributor profile is invalid.');
+  if (!isProfile(stored)) throw new Error('A stored contributor profile is invalid.');
   const storedAccess = await readPersistentJson<unknown>(
     `app-data/contributor-access/${id}.json`, accessFile(id)
   );
   if (storedAccess !== null && !isAccessRecord(storedAccess)) {
-    throw new Error('A stored GitHub contributor access record is invalid.');
+    throw new Error('A stored contributor access record is invalid.');
   }
   const accessStatus = isAccessRecord(storedAccess) ? storedAccess.status : stored.accessStatus;
   const profile = { ...stored, accessStatus: accessStatus === 'pending' ? 'active' : accessStatus };
@@ -184,39 +187,24 @@ export async function upsertGitHubContributor(input: {
   avatarUrl: string;
   profileUrl: string;
 }): Promise<ContributorProfile> {
-  const now = new Date().toISOString();
-  const id = `github_${input.githubId}`;
-  const existing = await getContributorById(id) || profiles.find((profile) => profile.githubId === input.githubId);
-  if (existing) {
-    existing.login = input.login;
-    existing.name = input.name || undefined;
-    existing.avatarUrl = input.avatarUrl;
-    existing.profileUrl = input.profileUrl;
-    existing.lastLoginAt = now;
-    existing.updatedAt = now;
-    // New GitHub sign-ins are contributors immediately. Explicitly blocked
-    // accounts remain blocked until an administrator reactivates them.
-    if (existing.accessStatus !== 'blocked') existing.accessStatus = 'active';
-    persist(existing);
-    return { ...existing };
-  }
+  return upsertContributor({ ...input, id: `github_${input.githubId}` });
+}
 
-  const created: ContributorProfile = {
-    id: `github_${input.githubId}`,
-    githubId: input.githubId,
-    login: input.login,
+export async function upsertContributor(input: Pick<ContributorProfile, 'id' | 'githubId' | 'login' | 'name' | 'avatarUrl' | 'profileUrl'>): Promise<ContributorProfile> {
+  const now = new Date().toISOString();
+  const existing = await getContributorById(input.id);
+  const profile: ContributorProfile = {
+    ...input,
     name: input.name || undefined,
-    avatarUrl: input.avatarUrl,
-    profileUrl: input.profileUrl,
-    accessStatus: 'active',
-    contributionCount: 0,
-    createdAt: now,
+    accessStatus: existing?.accessStatus ?? 'active',
+    contributionCount: existing?.contributionCount ?? 0,
+    createdAt: existing?.createdAt ?? now,
     updatedAt: now,
     lastLoginAt: now,
   };
-  profiles.unshift(created);
-  persist(created);
-  return { ...created };
+  cacheProfile(profile);
+  persist(profile);
+  return { ...profile };
 }
 
 export async function listContributors(): Promise<ContributorProfile[]> {
@@ -227,14 +215,14 @@ export async function listContributors(): Promise<ContributorProfile[]> {
       const page = await list({ prefix: 'app-data/contributors/', limit: 1000, cursor });
         const records = await Promise.all(page.blobs.filter((blob) => blob.pathname.endsWith('.json')).map(async (blob) => {
         const id = blob.pathname.slice('app-data/contributors/'.length, -'.json'.length);
-        if (!/^github_\d+$/u.test(id)) return null;
+        if (!CONTRIBUTOR_ID.test(id)) return null;
         return readPersistentJson<unknown>(blob.pathname, getAppDataFile('contributors', `${id}.json`));
       }));
       for (const record of records) {
         if (record !== null) {
-          if (!isProfile(record)) throw new Error('A stored GitHub contributor profile is invalid.');
+          if (!isProfile(record)) throw new Error('A stored contributor profile is invalid.');
           const access = await readPersistentJson<unknown>(`app-data/contributor-access/${record.id}.json`, accessFile(record.id));
-          if (access !== null && !isAccessRecord(access)) throw new Error('A stored GitHub contributor access record is invalid.');
+          if (access !== null && !isAccessRecord(access)) throw new Error('A stored contributor access record is invalid.');
           const accessStatus = isAccessRecord(access) ? access.status : record.accessStatus;
           const profile = { ...record, accessStatus: accessStatus === 'pending' ? 'active' : accessStatus };
           cacheProfile(profile);

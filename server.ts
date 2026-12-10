@@ -52,9 +52,14 @@ import {
   recordContributorSubmission,
   updateContributorAccess,
   upsertGitHubContributor,
+  upsertContributor,
   type ContributorAccessStatus,
   type ContributorProfile,
 } from './src/lib/server/contributor-store.js';
+import {
+  contributorSessionSecret, createGoogleAuthorization, fetchGoogleContributor,
+  getGoogleOAuthConfig, GOOGLE_OAUTH_MAX_AGE, GOOGLE_OAUTH_PATH, readGoogleVerifier,
+} from './src/lib/server/google-oauth.js';
 import { toUniversalFoodName } from './src/lib/images/universal-naming.js';
 import {
   initializeRestaurants,
@@ -138,6 +143,7 @@ type RequestAccess = { role: 'admin' } | { role: 'contributor'; profile: Contrib
 const requestAccess = new WeakMap<express.Request, RequestAccess>();
 const SESSION_COOKIE = 'acropin_github_session';
 const OAUTH_STATE_COOKIE = 'acropin_github_oauth_state';
+const GOOGLE_STATE_COOKIE = 'acropin_google_oauth_state';
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
 // Stable GitHub account ID from the owner's GitHub profile. This can be
 // overridden when ownership changes without relying on a mutable username.
@@ -153,7 +159,7 @@ function getGitHubOAuthConfig() {
   const clientId = process.env.GITHUB_OAUTH_CLIENT_ID?.trim() || '';
   const clientSecret = process.env.GITHUB_OAUTH_CLIENT_SECRET?.trim() || '';
   const callbackUrl = process.env.GITHUB_OAUTH_CALLBACK_URL?.trim() || '';
-  const sessionSecret = process.env.GITHUB_SESSION_SECRET || '';
+  const sessionSecret = contributorSessionSecret();
   let validCallback = false;
   try {
     const parsed = new URL(callbackUrl);
@@ -202,32 +208,32 @@ function sendOAuthPopupResult(
   res: express.Response,
   callbackUrl: string,
   result: 'signed-in' | 'sign-in-failed',
-  failureMessage?: string
+  failureMessage?: string,
+  provider: 'github' | 'google' = 'github'
 ): void {
   const origin = JSON.stringify(new URL(callbackUrl).origin);
   const resultValue = JSON.stringify(result);
   const messageValue = JSON.stringify(failureMessage || 'GitHub could not complete sign-in. Close this dialog and try again.');
-  const fallback = result === 'signed-in' ? '/?github=signed-in' : '/?github=sign-in-failed';
+  const eventType = JSON.stringify(`acropin-${provider}-oauth`);
+  const fallback = JSON.stringify(`/?${provider}=${result}`);
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Referrer-Policy', 'no-referrer');
-  res.status(200).type('html').send(`<!doctype html><html lang="en"><meta charset="utf-8"><title>GitHub sign-in</title><body><p>Sign-in complete. You can close this window.</p><script>
-    const result = ${resultValue};
+  res.status(200).type('html').send(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Acropin sign-in</title><body><p>Return to Acropin to continue.</p><script>
+    const eventData = { type: ${eventType}, result: ${resultValue}, message: ${messageValue} };
     if ('BroadcastChannel' in window) {
       const authChannel = new BroadcastChannel('acropin-auth');
-      authChannel.postMessage({ type: 'acropin-github-oauth', result, message: ${messageValue} });
+      authChannel.postMessage(eventData);
       authChannel.close();
-      window.close();
     } else if (window.opener && !window.opener.closed) {
-      window.opener.postMessage({ type: 'acropin-github-oauth', result, message: ${messageValue} }, ${origin});
-      window.close();
-    } else {
-      window.location.replace(${JSON.stringify(fallback)});
+      window.opener.postMessage(eventData, ${origin});
     }
+    window.close();
+    window.setTimeout(() => window.location.replace(${fallback}), 250);
   </script></body></html>`);
 }
 
 function makeSessionToken(profileId: string): string {
-  const { sessionSecret } = getGitHubOAuthConfig();
+  const sessionSecret = contributorSessionSecret();
   const payload = Buffer.from(JSON.stringify({ id: profileId, exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS }))
     .toString('base64url');
   const signature = createHmac('sha256', sessionSecret).update(payload).digest('base64url');
@@ -236,7 +242,7 @@ function makeSessionToken(profileId: string): string {
 
 async function getSessionContributor(req: express.Request): Promise<ContributorProfile | undefined> {
   const token = readCookie(req, SESSION_COOKIE);
-  const { sessionSecret } = getGitHubOAuthConfig();
+  const sessionSecret = contributorSessionSecret();
   if (!token || !sessionSecret) return undefined;
   const [payload, signature, extra] = token.split('.');
   if (!payload || !signature || extra !== undefined) return undefined;
@@ -261,6 +267,7 @@ function publicContributor(profile: ContributorProfile) {
   return {
     id: profile.id,
     login: profile.login,
+    provider: profile.githubId ? 'github' : 'google',
     name: profile.name,
     avatarUrl: profile.avatarUrl,
     profileUrl: profile.profileUrl,
@@ -540,7 +547,7 @@ app.use(express.urlencoded({ extended: true, limit: vercelRequestLimit }));
 // approved-key Cloudflare image API for catalog access.
 app.use('/api', async (req, res, next) => {
   try {
-  if (req.path === '/auth/status' || req.path.startsWith('/auth/github')) {
+  if (['/auth/status', '/auth/logout', '/auth/google', '/auth/google/callback', '/auth/github', '/auth/github/callback', '/auth/github/logout'].includes(req.path)) {
     next();
     return;
   }
@@ -598,14 +605,14 @@ app.use('/api', async (req, res, next) => {
   }
 
   if (profile?.accessStatus === 'blocked') {
-    res.status(403).json({ error: 'Contributor access for this GitHub account is disabled. Contact the library owner.' });
+    res.status(403).json({ error: 'Contributor access for this account is disabled. Contact the library owner.' });
     return;
   }
   if (!expected && process.env.VERCEL === '1') {
-    res.status(503).json({ error: 'Admin access is not configured. Complete GitHub sign-in to use contributor access.' });
+    res.status(503).json({ error: 'Admin access is not configured. Sign in to use contributor access.' });
     return;
   }
-  res.status(401).json({ error: 'Sign in with GitHub or enter the administrator access code.' });
+  res.status(401).json({ error: 'Sign in or enter the administrator access code.' });
   } catch (error) {
     next(error);
   }
@@ -619,12 +626,16 @@ app.get('/api/auth/status', async (req, res, next) => {
   const validToken = Boolean(expected) && safeEqual(supplied, expected || '');
   const contributor = await getSessionContributor(req);
   const adminAuthenticated = validToken || isGitHubOwner(contributor) || !required;
+  const google = getGoogleOAuthConfig();
+  const googleConfigured = Boolean(google && (process.env.VERCEL !== '1' || isBlobStorageConfigured()));
+  res.setHeader('Cache-Control', 'private, no-store');
   res.json({
     required,
     configured: Boolean(expected),
     authenticated: adminAuthenticated || contributor?.accessStatus === 'active',
     administrator: adminAuthenticated,
     githubConfigured: getGitHubOAuthConfig().configured,
+    googleSignInUrl: googleConfigured && google ? new URL(GOOGLE_OAUTH_PATH, google.callback).href : null,
     dailyContributionLimit: contributorDailyLimit(),
     contributor: contributor ? publicContributor(contributor) : null,
   });
@@ -770,7 +781,49 @@ app.get('/api/auth/github/callback', async (req, res) => {
   }
 });
 
-app.post('/api/auth/github/logout', (req, res) => {
+app.get(GOOGLE_OAUTH_PATH, (_req, res) => {
+  const config = getGoogleOAuthConfig();
+  res.setHeader('Cache-Control', 'no-store');
+  if (!config || (process.env.VERCEL === '1' && !isBlobStorageConfigured())) {
+    res.status(503).send('Google sign-in is not configured for this deployment.');
+    return;
+  }
+  const authorization = createGoogleAuthorization(config);
+  res.setHeader('Set-Cookie', cookieOptions(GOOGLE_STATE_COOKIE, authorization.cookie, GOOGLE_OAUTH_MAX_AGE, GOOGLE_OAUTH_PATH));
+  res.redirect(302, authorization.url.href);
+});
+
+app.get(`${GOOGLE_OAUTH_PATH}/callback`, async (req, res) => {
+  const config = getGoogleOAuthConfig();
+  const cookies = [cookieOptions(GOOGLE_STATE_COOKIE, '', 0, GOOGLE_OAUTH_PATH)];
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Set-Cookie', cookies);
+  if (!config || (process.env.VERCEL === '1' && !isBlobStorageConfigured())) {
+    res.status(503).send('Google sign-in is not configured for this deployment.');
+    return;
+  }
+  const state = typeof req.query.state === 'string' ? req.query.state : '';
+  const code = typeof req.query.code === 'string' ? req.query.code : '';
+  const verifier = readGoogleVerifier(config, readCookie(req, GOOGLE_STATE_COOKIE) || '', state);
+  const failure = 'Google could not complete sign-in. Try again.';
+  if (!code || !verifier || req.query.error) {
+    sendOAuthPopupResult(res, config.callback.href, 'sign-in-failed', failure, 'google');
+    return;
+  }
+  try {
+    const identity = await fetchGoogleContributor(config, code, verifier);
+    const profile = await upsertContributor(identity);
+    await flushContributors();
+    cookies.push(cookieOptions(SESSION_COOKIE, makeSessionToken(profile.id), SESSION_TTL_SECONDS));
+    res.setHeader('Set-Cookie', cookies);
+    sendOAuthPopupResult(res, config.callback.href, 'signed-in', undefined, 'google');
+  } catch (error) {
+    console.error('Google OAuth callback failed:', error instanceof Error ? error.name : 'unknown error');
+    sendOAuthPopupResult(res, config.callback.href, 'sign-in-failed', failure, 'google');
+  }
+});
+
+app.post(['/api/auth/logout', '/api/auth/github/logout'], (_req, res) => {
   res.setHeader('Set-Cookie', cookieOptions(SESSION_COOKIE, '', 0));
   res.json({ success: true });
 });
@@ -981,7 +1034,7 @@ app.post('/api/images/upload', upload.single('image'), async (req, res) => {
     const universal = resolveFoodName(dishName, clientUniversalName);
     const access = getRequestAccess(req);
     const rights = normalizeRightsSubmission(req.body as Record<string, unknown>);
-    if (access?.role === 'contributor') rights.contributorGitHub = access.profile.login;
+    if (access?.role === 'contributor') rights.contributorGitHub = access.profile.githubId ? access.profile.login : undefined;
 
     await refreshCatalogFromStorage();
     const existingDish = findBlockingAssetBySlug(universal.universalName);
@@ -1144,7 +1197,7 @@ app.post('/api/images/process-url', async (req, res) => {
       req.body as Record<string, unknown>,
       imageUrl.startsWith('data:') ? undefined : imageUrl
     );
-    if (access?.role === 'contributor') rights.contributorGitHub = access.profile.login;
+    if (access?.role === 'contributor') rights.contributorGitHub = access.profile.githubId ? access.profile.login : undefined;
     await refreshCatalogFromStorage();
     const existingDish = findBlockingAssetBySlug(universal.universalName);
     if (existingDish) {
