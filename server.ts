@@ -268,6 +268,7 @@ function publicContributor(profile: ContributorProfile) {
     id: profile.id,
     login: profile.login,
     provider: profile.githubId ? 'github' : 'google',
+    role: isGitHubOwner(profile) ? 'owner' : 'contributor',
     name: profile.name,
     avatarUrl: profile.avatarUrl,
     profileUrl: profile.profileUrl,
@@ -635,6 +636,7 @@ app.get('/api/auth/status', async (req, res, next) => {
     configured: Boolean(expected),
     authenticated: adminAuthenticated || contributor?.accessStatus === 'active',
     administrator: adminAuthenticated,
+    administratorTokenAccepted: validToken,
     githubConfigured: github.configured,
     githubSignInUrl: github.configured ? new URL('/api/auth/github', github.callbackUrl).href : null,
     googleSignInUrl: googleConfigured && google ? new URL(GOOGLE_OAUTH_PATH, google.callback).href : null,
@@ -670,6 +672,10 @@ app.patch('/api/admin/contributors/:id/access', async (req, res) => {
   const status = req.body?.status as ContributorAccessStatus;
   if (!['active', 'blocked'].includes(status)) {
     res.status(400).json({ error: 'Access status must be active or blocked.' });
+    return;
+  }
+  if (isGitHubOwner(await getContributorById(req.params.id))) {
+    res.status(403).json({ error: 'Owner access is managed through the dashboard configuration.' });
     return;
   }
   const profile = await updateContributorAccess(req.params.id, status);

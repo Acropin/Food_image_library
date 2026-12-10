@@ -103,6 +103,7 @@ interface AuthStatusResponse {
   configured: boolean;
   authenticated: boolean;
   administrator?: boolean;
+  administratorTokenAccepted?: boolean;
   githubConfigured?: boolean;
   githubSignInUrl?: string | null;
   googleSignInUrl?: string | null;
@@ -125,6 +126,8 @@ export default function App() {
   const [showSignInModal, setShowSignInModal] = useState(false);
   const [signInModalMessage, setSignInModalMessage] = useState<string | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'inventory' | 'processor' | 'queue' | 'assets' | 'contributors' | 'leaderboard'>('inventory');
   const [inputMode, setInputMode] = useState<'upload' | 'url'>('upload');
 
@@ -227,7 +230,10 @@ export default function App() {
         setShowSignInModal(false);
         setSignInModalMessage(null);
         if (status.contributor?.accessStatus === 'active' || status.administrator) {
-          setAuthNotice(`Signed in${status.contributor ? ` as @${status.contributor.login}` : ''}. Your selected image and form are still here; continue when ready.`);
+          const role = status.administrator ? 'owner' : 'contributor';
+          const account = status.contributor;
+          const name = account?.provider === 'github' ? `@${account.login}` : account?.name;
+          setAuthNotice(`Signed in as ${role}${name ? ` · ${name}` : ''}.`);
         } else if (status.contributor?.accessStatus === 'blocked') {
           setAuthNotice('This account is blocked from submitting images. Contact the library owner for help.');
         }
@@ -541,13 +547,14 @@ export default function App() {
     setAdminToken(adminAccessCode);
     try {
       const response = await apiFetch('/api/auth/status');
+      if (!response.ok) throw new Error('The dashboard API could not check the access code.');
       const status = await response.json() as AuthStatusResponse;
       setAdminAccessRequired(status.required);
       setAdminAccessConfigured(status.configured);
       if (!status.configured) {
         setAdminToken(null);
         setAccessState('unconfigured');
-      } else if (!status.administrator) {
+      } else if (!status.administratorTokenAccepted) {
         setAdminToken(null);
         setAccessError('That access code was not accepted. Check it and try again.');
         setAccessState('required');
@@ -565,24 +572,26 @@ export default function App() {
     }
   };
 
-  const handleAdminLogout = () => {
-    setAdminToken(null);
-    setIsAdmin(false);
-    setCurrentContributor(null);
-    setAccessState('required');
-    setDatasetData(null);
-    setPendingAssets([]);
-    setCatalog([]);
-  };
-
-  const handleContributorLogout = async () => {
-    await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
-    setAdminToken(null);
-    setCurrentContributor(null);
-    setIsAdmin(false);
-    setDatasetData(null);
-    setCatalog([]);
-    setAccessState('required');
+  const handleSignOut = async () => {
+    setSigningOut(true);
+    setSignOutError(null);
+    try {
+      const response = await apiFetch('/api/auth/logout', { method: 'POST', cache: 'no-store' });
+      if (!response.ok) throw new Error('Sign-out failed.');
+      setAdminToken(null);
+      setCurrentContributor(null);
+      setIsAdmin(false);
+      setAuthNotice(null);
+      setDatasetData(null);
+      setPendingAssets([]);
+      setCatalog([]);
+      setAccessState('required');
+      setActiveTab('assets');
+    } catch {
+      setSignOutError('Could not sign out. Try again.');
+    } finally {
+      setSigningOut(false);
+    }
   };
 
   const beginSignIn = (provider: 'github' | 'google', url: string) => {
@@ -744,17 +753,13 @@ export default function App() {
               <span className="hidden lg:inline">Contributors</span>
             </button>}
           </nav>
-          {isAdmin && adminAccessRequired && (
+          {((isAdmin && adminAccessRequired) || currentContributor) && (
             <button
-              onClick={handleAdminLogout}
+              onClick={() => void handleSignOut()}
+              disabled={signingOut}
               className="self-end sm:self-auto sm:ml-2 min-h-10 rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
             >
-              Lock dashboard
-            </button>
-          )}
-          {!isAdmin && currentContributor && (
-            <button onClick={() => void handleContributorLogout()} className="self-end sm:self-auto sm:ml-2 min-h-10 rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800">
-              Sign out @{currentContributor.login}
+              {signingOut ? 'Signing out…' : isAdmin ? 'Sign out of owner dashboard' : 'Sign out'}
             </button>
           )}
           {(accessState === 'required' || accessState === 'unconfigured') && (
@@ -770,6 +775,7 @@ export default function App() {
 
       {/* Main Content Body */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6 lg:py-8">
+        {signOutError && <p role="alert" className="mb-4 text-sm text-rose-300">{signOutError}</p>}
         {authNotice && (
           <div role="status" className="mb-4 flex items-start justify-between gap-3 rounded-lg border border-emerald-800 bg-emerald-950/40 px-4 py-3 text-sm text-emerald-200">
             <span>{authNotice}</span>

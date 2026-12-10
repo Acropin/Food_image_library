@@ -8,6 +8,8 @@ interface ContributorAccount {
   name?: string;
   avatarUrl: string;
   profileUrl: string;
+  provider: 'github' | 'google';
+  role: 'owner' | 'contributor';
   accessStatus: 'active' | 'blocked';
   contributionCount: number;
   createdAt: string;
@@ -67,8 +69,8 @@ export function ContributorAccessPanel() {
         <div className="flex items-center gap-3">
           <Users className="h-5 w-5 text-sky-400" />
           <div>
-            <h2 className="text-sm font-semibold text-slate-100">GitHub contributors</h2>
-            <p className="text-xs text-slate-400">Signing in enables contributor access automatically. Block accounts here only when access needs to be revoked.</p>
+            <h2 className="text-sm font-semibold text-slate-100">Contributor accounts</h2>
+            <p className="text-xs text-slate-400">Google and GitHub sign-in create contributor accounts. Submissions are counted when an image is submitted.</p>
           </div>
         </div>
         <div className="flex items-center gap-3">
@@ -84,17 +86,18 @@ export function ContributorAccessPanel() {
           <thead className="border-b border-slate-800 bg-slate-950/70 text-slate-400">
             <tr>
               <th className="px-4 py-3 font-medium">Account</th>
+              <th className="px-4 py-3 font-medium">Role</th>
               <th className="px-4 py-3 font-medium">Access</th>
-              <th className="px-4 py-3 font-medium">Contributions</th>
+              <th className="px-4 py-3 font-medium">Submissions</th>
               <th className="px-4 py-3 font-medium">Last sign-in</th>
               <th className="px-4 py-3 text-right font-medium">Action</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-800">
             {loading && accounts.length === 0 ? (
-              <tr><td colSpan={5} className="px-4 py-8 text-center text-slate-400">Loading contributor accounts…</td></tr>
+              <tr><td colSpan={6} className="px-4 py-8 text-center text-slate-400">Loading contributor accounts…</td></tr>
             ) : accounts.length === 0 ? (
-              <tr><td colSpan={5} className="px-4 py-8 text-center text-slate-400">No contributors have signed in yet.</td></tr>
+              <tr><td colSpan={6} className="px-4 py-8 text-center text-slate-400">No contributors have signed in yet.</td></tr>
             ) : accounts.map((account) => (
               <tr key={account.id}>
                 <td className="px-4 py-3">
@@ -104,22 +107,23 @@ export function ContributorAccessPanel() {
                       {account.profileUrl
                         ? <a href={account.profileUrl} target="_blank" rel="noreferrer" className="block font-medium text-slate-100 hover:text-sky-300">@{account.login}</a>
                         : <span className="block font-medium text-slate-100">{account.name || account.login}</span>}
-                      <span className="block text-[11px] text-slate-500">{account.profileUrl ? account.name || 'GitHub contributor' : 'Google contributor'}</span>
+                      <span className="block text-[11px] text-slate-500">{account.provider === 'google' ? 'Google' : 'GitHub'}</span>
                     </span>
                   </div>
                 </td>
-                <td className="px-4 py-3"><span className={`rounded-full border px-2 py-1 text-[10px] capitalize ${statusStyles[account.accessStatus]}`}>{account.accessStatus}</span></td>
+                <td className="px-4 py-3 capitalize text-slate-300">{account.role}</td>
+                <td className="px-4 py-3"><span className={`rounded-full border px-2 py-1 text-[10px] capitalize ${statusStyles[account.role === 'owner' ? 'active' : account.accessStatus]}`}>{account.role === 'owner' ? 'active' : account.accessStatus}</span></td>
                 <td className="px-4 py-3 text-slate-300">{account.contributionCount}</td>
                 <td className="px-4 py-3 text-slate-400">{new Date(account.lastLoginAt).toLocaleDateString()}</td>
                 <td className="px-4 py-3">
                   <div className="flex justify-end gap-2">
-                    {account.accessStatus === 'blocked' && (
+                    {account.role === 'contributor' && account.accessStatus === 'blocked' && (
                       <button onClick={() => void changeAccess(account, 'active')} disabled={updatingId === account.id} className="flex min-h-8 items-center gap-1 rounded-md bg-emerald-700 px-2.5 text-[11px] font-medium text-white hover:bg-emerald-600 disabled:opacity-50">
                         {updatingId === account.id ? <RefreshCw className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
                         Reactivate
                       </button>
                     )}
-                    {account.accessStatus !== 'blocked' && (
+                    {account.role === 'contributor' && account.accessStatus !== 'blocked' && (
                       <button onClick={() => void changeAccess(account, 'blocked')} disabled={updatingId === account.id} className="flex min-h-8 items-center gap-1 rounded-md border border-slate-700 px-2.5 text-[11px] text-slate-300 hover:border-rose-800 hover:text-rose-300 disabled:opacity-50">
                         <ShieldOff className="h-3 w-3" /> Block
                       </button>
