@@ -104,6 +104,7 @@ interface AuthStatusResponse {
   authenticated: boolean;
   administrator?: boolean;
   githubConfigured?: boolean;
+  githubSignInUrl?: string | null;
   googleSignInUrl?: string | null;
   dailyContributionLimit?: number;
   contributor?: SignedInContributor | null;
@@ -117,6 +118,7 @@ export default function App() {
   const [adminAccessConfigured, setAdminAccessConfigured] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
   const [githubConfigured, setGithubConfigured] = useState(false);
+  const [githubSignInUrl, setGithubSignInUrl] = useState('/api/auth/github');
   const [googleSignInUrl, setGoogleSignInUrl] = useState<string | null>(null);
   const [contributorDailyLimit, setContributorDailyLimit] = useState(3);
   const [currentContributor, setCurrentContributor] = useState<SignedInContributor | null>(null);
@@ -175,6 +177,7 @@ export default function App() {
     setAdminAccessRequired(status.required);
     setAdminAccessConfigured(status.configured);
     setGithubConfigured(Boolean(status.githubConfigured));
+    setGithubSignInUrl(status.githubSignInUrl || '/api/auth/github');
     setGoogleSignInUrl(status.googleSignInUrl || null);
     setContributorDailyLimit(status.dailyContributionLimit || 3);
     setCurrentContributor(status.contributor || null);
@@ -1253,7 +1256,7 @@ export default function App() {
                   </button>
                 )}
                 {githubConfigured && (
-                  <button onClick={() => beginSignIn('github', '/api/auth/github')} className="flex min-h-12 w-full items-center justify-center gap-2 rounded-lg bg-white px-4 py-3 text-sm font-semibold text-slate-950 hover:bg-slate-100">
+                  <button onClick={() => beginSignIn('github', githubSignInUrl)} className="flex min-h-12 w-full items-center justify-center gap-2 rounded-lg bg-white px-4 py-3 text-sm font-semibold text-slate-950 hover:bg-slate-100">
                     <Github className="h-4 w-4" /> Continue with GitHub
                   </button>
                 )}

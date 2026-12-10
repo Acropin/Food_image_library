@@ -626,6 +626,7 @@ app.get('/api/auth/status', async (req, res, next) => {
   const validToken = Boolean(expected) && safeEqual(supplied, expected || '');
   const contributor = await getSessionContributor(req);
   const adminAuthenticated = validToken || isGitHubOwner(contributor) || !required;
+  const github = getGitHubOAuthConfig();
   const google = getGoogleOAuthConfig();
   const googleConfigured = Boolean(google && (process.env.VERCEL !== '1' || isBlobStorageConfigured()));
   res.setHeader('Cache-Control', 'private, no-store');
@@ -634,7 +635,8 @@ app.get('/api/auth/status', async (req, res, next) => {
     configured: Boolean(expected),
     authenticated: adminAuthenticated || contributor?.accessStatus === 'active',
     administrator: adminAuthenticated,
-    githubConfigured: getGitHubOAuthConfig().configured,
+    githubConfigured: github.configured,
+    githubSignInUrl: github.configured ? new URL('/api/auth/github', github.callbackUrl).href : null,
     googleSignInUrl: googleConfigured && google ? new URL(GOOGLE_OAUTH_PATH, google.callback).href : null,
     dailyContributionLimit: contributorDailyLimit(),
     contributor: contributor ? publicContributor(contributor) : null,
@@ -680,6 +682,7 @@ app.patch('/api/admin/contributors/:id/access', async (req, res) => {
 });
 
 app.get('/api/auth/github', (_req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
   const config = getGitHubOAuthConfig();
   if (!config.configured) {
     res.status(503).send('GitHub sign-in is not configured for this deployment.');
@@ -696,6 +699,7 @@ app.get('/api/auth/github', (_req, res) => {
 });
 
 app.get('/api/auth/github/callback', async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
   const config = getGitHubOAuthConfig();
   const cookies = [cookieOptions(OAUTH_STATE_COOKIE, '', 0, '/api/auth/github')];
   if (!config.configured) {
@@ -772,7 +776,7 @@ app.get('/api/auth/github/callback', async (req, res) => {
     const failureMessage = errorMessage.includes('incorrect_client_credentials')
       ? 'GitHub rejected the OAuth app credentials. The owner must replace GITHUB_OAUTH_CLIENT_SECRET in Vercel with a newly generated secret from this GitHub OAuth App.'
       : errorMessage.includes('redirect_uri_mismatch')
-        ? 'GitHub rejected the callback URL. It must be https://acropin-sharpvips.vercel.app/api/auth/github/callback in both Vercel and the GitHub OAuth App.'
+        ? 'GitHub rejected the callback URL. Set the same GITHUB_OAUTH_CALLBACK_URL in Vercel and the GitHub OAuth App.'
         : errorMessage.includes('bad_verification_code')
           ? 'This sign-in attempt expired or was already used. Close the popup and start a fresh GitHub sign-in.'
           : 'GitHub could not complete sign-in. Check the Vercel function logs for the safe OAuth error code, then try again.';
@@ -824,6 +828,7 @@ app.get(`${GOOGLE_OAUTH_PATH}/callback`, async (req, res) => {
 });
 
 app.post(['/api/auth/logout', '/api/auth/github/logout'], (_req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
   res.setHeader('Set-Cookie', cookieOptions(SESSION_COOKIE, '', 0));
   res.json({ success: true });
 });
@@ -1674,6 +1679,10 @@ if (process.env.NODE_ENV === 'production') {
       }
     },
   }));
+  app.use('/assets', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(404).type('text').send('App asset not found.');
+  });
   app.get('*', (_req, res) => {
     setNoStoreHtmlHeaders(res);
     res.sendFile(path.resolve(__dirname, 'public', 'index.html'));
