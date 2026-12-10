@@ -7,10 +7,12 @@ import express from 'express';
 import multer from 'multer';
 import path from 'node:path';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import sharp from 'sharp';
+import sharp, { type Sharp } from 'sharp';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { processFoodImage } from './src/lib/images/process-image.js';
+import { menuImageQuality, negotiatePhotoFormat } from './src/lib/images/delivery-policy.js';
+import { previewWatermark, previewWatermarkWidth } from './src/lib/images/preview-watermark.js';
 import { StorageError } from './src/lib/images/errors.js';
 import { getStorageProvider } from './src/lib/storage/image-storage.js';
 import {
@@ -546,14 +548,11 @@ app.use('/api', async (req, res, next) => {
   const safeMethod = ['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
   const publicImageDelivery = ['GET', 'HEAD'].includes(req.method.toUpperCase())
     && req.originalUrl.split('?')[0].startsWith('/api/images/food-assets/');
-  const publicApprovedCatalog = req.method.toUpperCase() === 'GET' &&
-    req.path === '/images/catalog' && req.query.status === 'approved';
   const publicContributorLeaderboard = req.method.toUpperCase() === 'GET' &&
     req.path === '/contributors/leaderboard';
 
-  // Approved image files are public. Catalog and menu metadata
-  // are private to the owner here; restaurant apps use the approved-key
-  // Cloudflare API instead.
+  // Public website image delivery is limited to watermarked previews.
+  // Catalog access goes through owner/contributor authentication here.
   if (safeMethod && publicImageDelivery) {
     const expected = process.env.ADMIN_API_TOKEN;
     const supplied = req.get('authorization')?.replace(/^Bearer\s+/i, '') || '';
@@ -567,10 +566,6 @@ app.use('/api', async (req, res, next) => {
         requestAccess.set(req, { role: 'contributor', profile });
       }
     }
-    next();
-    return;
-  }
-  if (publicApprovedCatalog) {
     next();
     return;
   }
@@ -796,6 +791,13 @@ await initializeRestaurants();
 await initializeTargetDataset();
 await initializeContributors();
 
+async function addPreviewWatermark(pipeline: Sharp, width: number, height: number): Promise<void> {
+  const label = await sharp(previewWatermark()).resize({
+    width: previewWatermarkWidth(width, height),
+  }).png().toBuffer();
+  pipeline.composite([{ input: label, top: 0, left: 0 }]);
+}
+
 // Approved assets are public; pending assets can be previewed by their owner or an admin.
 app.get('/api/images/food-assets/*', async (req, res) => {
   try {
@@ -804,6 +806,8 @@ app.get('/api/images/food-assets/*', async (req, res) => {
     await refreshCatalogFromStorage();
     const relPath = (req.params as Record<string, string>)[0];
     const key = `food-assets/${relPath}`;
+    const access = getRequestAccess(req);
+    const watermarked = access?.role !== 'admin';
 
     const deliveryMatch = /^([^/]+)\/v3\/deliver$/u.exec(relPath);
     if (deliveryMatch) {
@@ -834,11 +838,7 @@ app.get('/api/images/food-assets/*', async (req, res) => {
         return;
       }
       const accept = req.get('accept') ?? '';
-      const outputFormat = requestedFormat === 'auto'
-        ? accept.includes('image/avif') ? 'avif'
-          : accept.includes('image/webp') ? 'webp'
-            : 'jpeg'
-        : requestedFormat;
+      const outputFormat = requestedFormat === 'auto' ? negotiatePhotoFormat(accept) : requestedFormat;
 
       const storage = getStorageProvider();
       const source = await storage.get(asset.storageKey);
@@ -855,22 +855,29 @@ app.get('/api/images/food-assets/*', async (req, res) => {
           kernel: sharp.kernel.lanczos3,
         })
         .toColorspace('srgb');
+      if (watermarked) {
+        const meta = await pipeline.metadata();
+        const sourceWidth = meta.autoOrient.width;
+        const sourceHeight = meta.autoOrient.height;
+        const scale = Math.min(1, width / sourceWidth, height / sourceHeight);
+        await addPreviewWatermark(pipeline, Math.max(1, Math.floor(sourceWidth * scale)), Math.max(1, Math.floor(sourceHeight * scale)));
+      }
+      const quality = menuImageQuality(Math.max(width, height));
       const encoded = outputFormat === 'avif'
-        ? await pipeline.avif({ quality: 95, effort: 6 }).toBuffer({ resolveWithObject: true })
+        ? await pipeline.avif({ quality, effort: 6 }).toBuffer({ resolveWithObject: true })
         : outputFormat === 'jpeg'
-          ? await pipeline.flatten({ background: '#ffffff' }).jpeg({ quality: 95, mozjpeg: true }).toBuffer({ resolveWithObject: true })
+          ? await pipeline.flatten({ background: '#ffffff' }).jpeg({ quality, mozjpeg: true }).toBuffer({ resolveWithObject: true })
           : outputFormat === 'png'
             ? await pipeline.png({ compressionLevel: 9, adaptiveFiltering: true }).toBuffer({ resolveWithObject: true })
-            : await pipeline.webp({ quality: 95, effort: 6, smartSubsample: true }).toBuffer({ resolveWithObject: true });
+            : await pipeline.webp({ quality, effort: 6, smartSubsample: true }).toBuffer({ resolveWithObject: true });
 
       res.setHeader('Content-Type', `image/${outputFormat === 'jpeg' ? 'jpeg' : outputFormat}`);
       res.setHeader('Content-Length', String(encoded.data.length));
       res.setHeader('X-Image-Width', String(encoded.info.width));
       res.setHeader('X-Image-Height', String(encoded.info.height));
       res.setHeader('X-Image-Source-Format', asset.sourceFormat ?? 'unknown');
-      res.setHeader('Cache-Control', asset.approvalStatus === 'approved'
-        ? 'public, max-age=300, s-maxage=300, stale-while-revalidate=60'
-        : 'private, no-store');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-Acropin-Watermarked', String(watermarked));
       res.setHeader('X-Content-Type-Options', 'nosniff');
       if (requestedFormat === 'auto') res.setHeader('Vary', 'Accept');
       res.send(encoded.data);
@@ -896,11 +903,19 @@ app.get('/api/images/food-assets/*', async (req, res) => {
       return;
     }
 
-    res.setHeader('Content-Type', item.contentType || 'image/webp');
-    res.setHeader('Cache-Control', asset.approvalStatus === 'approved'
-      ? 'public, max-age=300, s-maxage=300'
-      : 'private, no-store');
-    res.send(item.data);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Acropin-Watermarked', String(watermarked));
+    if (!watermarked) {
+      res.setHeader('Content-Type', item.contentType || 'image/webp');
+      res.send(item.data);
+      return;
+    }
+
+    const pipeline = sharp(item.data, { failOn: 'error', limitInputPixels: 30_000_000 }).rotate();
+    const { autoOrient } = await pipeline.metadata();
+    await addPreviewWatermark(pipeline, autoOrient.width, autoOrient.height);
+    res.setHeader('Content-Type', 'image/webp');
+    res.send(await pipeline.webp({ quality: menuImageQuality(Math.max(autoOrient.width, autoOrient.height)) }).toBuffer());
   } catch (err) {
     console.error('Image asset delivery failed:', err);
     res.status(503).json({ error: 'Could not refresh or retrieve the image asset.' });
@@ -941,7 +956,7 @@ app.delete('/api/images/collection/:id', async (req, res) => {
   }
 });
 
-// Upload and process an image with dual resolution & ML anti-corruption filter
+// Upload and process an image with image validation and ML inspection
 app.post('/api/images/upload', upload.single('image'), async (req, res) => {
   let lockedSlug: string | undefined;
   let lockReservationId: string | undefined;

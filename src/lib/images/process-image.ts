@@ -4,6 +4,7 @@
  */
 
 import crypto from 'node:crypto';
+import { menuImageQuality } from './delivery-policy.js';
 import sharp, { type Metadata } from 'sharp';
 import { ImageValidationError, ImageTooSmallError, ImageProcessingError } from './errors.js';
 import { computePerceptualHash } from './perceptual-hash.js';
@@ -22,8 +23,8 @@ export const MAX_PIXELS = 30_000_000;
 export const MIN_SOURCE_DIMENSION = 300;
 export const MIN_PRIMARY_EDGE = 480;
 export const SUPPORTED_FORMATS = new Set(['jpeg', 'jpg', 'png', 'webp', 'avif', 'tiff', 'heif']);
-export const DEFAULT_WEBP_QUALITY = 95;
-export const THUMBNAIL_WEBP_QUALITY = 88;
+export const DEFAULT_WEBP_QUALITY = menuImageQuality(480);
+export const THUMBNAIL_WEBP_QUALITY = menuImageQuality(128);
 
 /**
  * Validate image buffer headers, size, dimensions, and pixel counts.
@@ -155,7 +156,7 @@ export async function processFoodImage(
     throw new ImageProcessingError(`Primary maximum edge must be an integer of at least ${MIN_PRIMARY_EDGE}px.`);
   }
 
-  const quality = options.initialQuality ?? DEFAULT_WEBP_QUALITY;
+  const quality = options.initialQuality ?? menuImageQuality(primaryMaxEdge);
   const effort = options.effort ?? 6;
   if (!Number.isInteger(quality) || quality < 1 || quality > 100) {
     throw new ImageProcessingError('WebP quality must be an integer from 1 to 100.');
@@ -187,8 +188,8 @@ export async function processFoodImage(
   let retina: EncodedVariant | undefined;
   let hiRes: EncodedVariant | undefined;
   try {
-    if (options.generateHierarchy !== false && sourceMaxEdge >= 960) retina = await encodeVariant(inputBuffer, 960, quality, effort);
-    if (options.generateHierarchy !== false && sourceMaxEdge >= 1600) hiRes = await encodeVariant(inputBuffer, 1600, quality, effort);
+    if (options.generateHierarchy !== false && sourceMaxEdge >= 960) retina = await encodeVariant(inputBuffer, 960, options.initialQuality ?? menuImageQuality(960), effort);
+    if (options.generateHierarchy !== false && sourceMaxEdge >= 1600) hiRes = await encodeVariant(inputBuffer, 1600, options.initialQuality ?? menuImageQuality(1600), effort);
   } catch (err) {
     throw new ImageProcessingError(
       `Failed to create a high-resolution WebP variant: ${err instanceof Error ? err.message : String(err)}`

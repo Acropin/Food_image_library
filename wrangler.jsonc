@@ -22,7 +22,7 @@
   "r2_buckets": [
     {
       "binding": "FOOD_ASSETS",
-      "bucket_name": "acropin-food-assets"
+      "bucket_name": "acropin-food-images"
     }
   ],
   "durable_objects": {

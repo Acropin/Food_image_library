@@ -1,5 +1,8 @@
 /// <reference types="@cloudflare/workers-types" />
 
+import { menuImageQuality, negotiatePhotoFormat } from '../src/lib/images/delivery-policy';
+import { previewWatermark, previewWatermarkWidth } from '../src/lib/images/preview-watermark';
+
 interface Env {
   DB: D1Database;
   FOOD_ASSETS: R2Bucket;
@@ -15,6 +18,7 @@ interface ApiKeyRow {
   label: string;
   requests_per_minute: number;
   requests_per_day: number;
+  subscription_expires_at: number | null;
 }
 
 interface ImageVariant {
@@ -43,6 +47,7 @@ interface AuthenticatedClient {
   id: string;
   label: string;
   owner: boolean;
+  canDownloadClean: boolean;
   requestsPerMinute: number;
   requestsPerDay: number;
 }
@@ -52,6 +57,7 @@ const DEFAULT_REQUESTS_PER_DAY = 5_000;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_IMAGE_SOURCE_BYTES = 20 * 1024 * 1024;
 const IMAGE_URL_TTL_SECONDS = 15 * 60;
+const API_CLIENT_COLUMNS = 'id, label, requests_per_minute, requests_per_day, subscription_expires_at';
 const VARIANT_SIZES = new Set(['128', '480', '960', '1600']);
 const PROHIBITED_SOURCE_HOSTS = [
   'unsplash.com', 'pexels.com', 'shutterstock.com', 'gettyimages.com',
@@ -89,6 +95,7 @@ function corsHeaders(): Record<string, string> {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    'Access-Control-Expose-Headers': 'X-Acropin-Watermarked, Retry-After',
     'Access-Control-Max-Age': '86400',
   };
 }
@@ -122,6 +129,21 @@ function randomToken(byteLength: number): string {
   return toBase64Url(crypto.getRandomValues(new Uint8Array(byteLength)));
 }
 
+function ownerClient(): AuthenticatedClient {
+  return { id: 'owner', label: 'Acropin owner', owner: true, canDownloadClean: true, requestsPerMinute: Number.MAX_SAFE_INTEGER, requestsPerDay: Number.MAX_SAFE_INTEGER };
+}
+
+function customerClient(row: ApiKeyRow): AuthenticatedClient {
+  return {
+    id: row.id,
+    label: row.label,
+    owner: false,
+    canDownloadClean: (row.subscription_expires_at ?? 0) > Date.now(),
+    requestsPerMinute: row.requests_per_minute,
+    requestsPerDay: row.requests_per_day,
+  };
+}
+
 async function authenticate(request: Request, env: Env): Promise<AuthenticatedClient | null> {
   const authorization = request.headers.get('Authorization') ?? '';
   const match = /^Bearer\s+(.+)$/iu.exec(authorization);
@@ -129,28 +151,14 @@ async function authenticate(request: Request, env: Env): Promise<AuthenticatedCl
   if (!token || token.length > 256) return null;
 
   if (env.OWNER_API_KEY && constantTimeEqual(token, env.OWNER_API_KEY)) {
-    return {
-      id: 'owner',
-      label: 'Acropin owner',
-      owner: true,
-      requestsPerMinute: Number.MAX_SAFE_INTEGER,
-      requestsPerDay: Number.MAX_SAFE_INTEGER,
-    };
+    return ownerClient();
   }
 
   const keyHash = await sha256Hex(token);
   const row = await env.DB.prepare(
-    'SELECT id, label, requests_per_minute, requests_per_day FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL LIMIT 1'
+    `SELECT ${API_CLIENT_COLUMNS} FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL LIMIT 1`
   ).bind(keyHash).first<ApiKeyRow>();
-  if (!row) return null;
-
-  return {
-    id: row.id,
-    label: row.label,
-    owner: false,
-    requestsPerMinute: row.requests_per_minute,
-    requestsPerDay: row.requests_per_day,
-  };
+  return row ? customerClient(row) : null;
 }
 
 async function enforceCustomerLimit(client: AuthenticatedClient, env: Env): Promise<Response | null> {
@@ -215,7 +223,7 @@ async function signImageUrls(
   const signature = await crypto.subtle.sign('HMAC', signingKey, new TextEncoder().encode(payload));
   const signatureText = toBase64Url(new Uint8Array(signature));
   return Object.fromEntries(sizes.map((size) => {
-    const signedPath = `/api/v1/images/${encodeURIComponent(slug)}/${size}.webp?client=${encodeURIComponent(clientId)}&exp=${expires}&sig=${signatureText}&format=auto`;
+    const signedPath = `/api/v1/images/${encodeURIComponent(slug)}/${size}.webp?client=${encodeURIComponent(clientId)}&exp=${expires}&sig=${signatureText}`;
     return [size, new URL(signedPath, origin).toString()];
   }));
 }
@@ -361,7 +369,7 @@ async function handleCatalogRequest(request: Request, env: Env, client: Authenti
   }));
 
   if (slug && assets.length === 0) return json({ error: 'Food image not found.' }, 404);
-  return json({ assets, total: assets.length, hasMore, nextOffset: hasMore ? offset + assets.length : null, contact: env.ACCESS_CONTACT_URL });
+  return json({ assets, total: assets.length, hasMore, nextOffset: hasMore ? offset + assets.length : null, watermarked: !client.canDownloadClean, contact: env.ACCESS_CONTACT_URL });
 }
 
 async function handleSignedImage(request: Request, env: Env, url: URL, context: ExecutionContext): Promise<Response> {
@@ -378,21 +386,13 @@ async function handleSignedImage(request: Request, env: Env, url: URL, context: 
     return json({ error: 'This image link is invalid or expired. Fetch a new catalog response with your API key.' }, 401);
   }
 
-  let client: AuthenticatedClient;
-  if (clientId === 'owner') {
-    client = { id: 'owner', label: 'Acropin owner', owner: true, requestsPerMinute: Number.MAX_SAFE_INTEGER, requestsPerDay: Number.MAX_SAFE_INTEGER };
-  } else {
+  let client = ownerClient();
+  if (clientId !== 'owner') {
     const row = await env.DB.prepare(
-      'SELECT id, label, requests_per_minute, requests_per_day FROM api_keys WHERE id = ? AND revoked_at IS NULL LIMIT 1'
+      `SELECT ${API_CLIENT_COLUMNS} FROM api_keys WHERE id = ? AND revoked_at IS NULL LIMIT 1`
     ).bind(clientId).first<ApiKeyRow>();
     if (!row) return json({ error: 'The API key used to create this image link was revoked.' }, 401);
-    client = {
-      id: row.id,
-      label: row.label,
-      owner: false,
-      requestsPerMinute: row.requests_per_minute,
-      requestsPerDay: row.requests_per_day,
-    };
+    client = customerClient(row);
   }
 
   const limitResponse = await enforceCustomerLimit(client, env);
@@ -409,75 +409,64 @@ async function handleSignedImage(request: Request, env: Env, url: URL, context: 
   } catch {
     return json({ error: 'Image variant metadata is invalid.' }, 500);
   }
-  const variant = variants[size];
-  if (!VARIANT_SIZES.has(size)) return json({ error: 'Requested image size is not available.' }, 404);
-
+  const edge = Number(size);
   const master = variants.source;
-  if (master?.objectKey) {
-    if (Number(size) > Math.max(master.width, master.height)) {
-      return json({ error: 'This source image does not have enough pixels for the requested size.' }, 404);
-    }
-
-    const requestedFormat = (url.searchParams.get('format') ?? 'auto').toLowerCase();
-    const allowedFormats = new Set(['auto', 'webp', 'avif', 'jpeg', 'png']);
-    if (!allowedFormats.has(requestedFormat)) {
-      return json({ error: 'format must be auto, webp, avif, jpeg, or png.' }, 400);
-    }
-    const accept = request.headers.get('Accept') ?? '';
-    const format = requestedFormat === 'auto'
-      ? accept.includes('image/avif') ? 'avif'
-        : accept.includes('image/webp') ? 'webp'
-          : 'jpeg'
-      : requestedFormat;
-    const formatMime = format === 'jpeg' ? 'image/jpeg' : `image/${format}`;
-    const cacheKey = new Request(
-      `${url.origin}/__acropin_transform_cache/${encodeURIComponent(master.objectKey)}?edge=${size}&format=${format}`
-    );
-    const cache = (caches as CacheStorage & { default: Cache }).default;
-    const cached = await cache.match(cacheKey);
-    if (cached) return cached;
-
-    const object = await env.FOOD_ASSETS.get(master.objectKey);
-    if (!object?.body) return json({ error: 'Image source is missing from storage.' }, 404);
-    const cacheSeconds = Math.max(0, Math.min(300, expiry - Math.floor(Date.now() / 1000)));
-    const transformed = await env.IMAGES.input(object.body)
-      .transform({ width: Number(size), height: Number(size), fit: 'scale-down' })
-      .output({ format: formatMime as 'image/webp' | 'image/avif' | 'image/jpeg' | 'image/png', quality: 95 })
-      .then((result) => result.response({
-        headers: {
-          ...corsHeaders(),
-          'Cache-Control': `public, max-age=${cacheSeconds}, s-maxage=${cacheSeconds}`,
-          'X-Content-Type-Options': 'nosniff',
-          'Cross-Origin-Resource-Policy': 'cross-origin',
-        },
-      }));
-    context.waitUntil(cache.put(cacheKey, transformed.clone()));
-    return transformed;
+  if (master?.objectKey && edge > Math.max(master.width, master.height)) {
+    return json({ error: 'This source image does not have enough pixels for the requested size.' }, 404);
   }
 
-  if (!variant?.objectKey) return json({ error: 'Requested image size is not available.' }, 404);
+  const source = master?.objectKey ? master : variants[size];
+  if (!source?.objectKey) return json({ error: 'Requested image size is not available.' }, 404);
 
-  const cacheKey = new Request(`${url.origin}/__acropin_image_cache/${encodeURIComponent(variant.objectKey)}`);
+  const requestedFormat = (url.searchParams.get('format') ?? 'auto').toLowerCase();
+  if (!['auto', 'webp', 'avif', 'jpeg', 'png'].includes(requestedFormat)) {
+    return json({ error: 'format must be auto, webp, avif, jpeg, or png.' }, 400);
+  }
+  const format = requestedFormat === 'auto'
+    ? master?.objectKey ? negotiatePhotoFormat(request.headers.get('Accept') ?? '') : 'webp'
+    : requestedFormat;
+  const formatMime = `image/${format}` as 'image/webp' | 'image/avif' | 'image/jpeg' | 'image/png';
+  const watermarked = !client.canDownloadClean;
+  const cacheKey = new Request(
+    `${url.origin}/__acropin_delivery_v2/${encodeURIComponent(source.objectKey)}?edge=${size}&format=${format}&watermark=${watermarked}`
+  );
   const cache = (caches as CacheStorage & { default: Cache }).default;
-  const cached = await cache.match(cacheKey);
-  if (cached) return cached;
+  let response = await cache.match(cacheKey);
 
-  const object = await env.FOOD_ASSETS.get(variant.objectKey);
-  if (!object) return json({ error: 'Image file is missing from storage.' }, 404);
-
-  const cacheSeconds = Math.max(0, Math.min(300, expiry - Math.floor(Date.now() / 1000)));
-  const response = new Response(object.body, {
-    headers: {
+  if (!response) {
+    const object = await env.FOOD_ASSETS.get(source.objectKey);
+    if (!object?.body) return json({ error: 'Image file is missing from storage.' }, 404);
+    const headers = {
       ...corsHeaders(),
-      'Content-Type': object.httpMetadata?.contentType ?? 'image/webp',
-      'Content-Length': String(object.size),
-      'Cache-Control': `public, max-age=${cacheSeconds}, s-maxage=${cacheSeconds}`,
+      'Cache-Control': 'public, max-age=300',
       'X-Content-Type-Options': 'nosniff',
       'Cross-Origin-Resource-Policy': 'cross-origin',
-    },
-  });
-  context.waitUntil(cache.put(cacheKey, response.clone()));
-  return response;
+      'X-Acropin-Watermarked': String(watermarked),
+    };
+
+    if (!master?.objectKey && !watermarked && format === 'webp') {
+      response = new Response(object.body, { headers: { ...headers, 'Content-Type': 'image/webp' } });
+    } else {
+      const sourceImage = env.IMAGES.input(object.body).transform({ width: edge, height: edge, fit: 'scale-down' });
+      const dimensions = dimensionsAtMaxEdge(source.width, source.height, edge);
+      const watermark = watermarked
+        ? env.IMAGES.input(new Blob([previewWatermark()]).stream()).transform({
+          width: previewWatermarkWidth(dimensions.width, dimensions.height),
+        })
+        : null;
+      const composed = watermark ? sourceImage.draw(watermark, { top: 0, left: 0 }) : sourceImage;
+      response = (await composed.output({ format: formatMime, quality: menuImageQuality(edge), anim: false })).response({ headers });
+    }
+
+    context.waitUntil(cache.put(cacheKey, response.clone()));
+  }
+
+  // Authorization is rechecked on every request. Only the internal cache
+  // stores bytes, with clean and preview images in separate entries.
+  const headers = new Headers(response.headers);
+  headers.set('Cache-Control', 'private, no-store');
+  if (requestedFormat === 'auto') headers.set('Vary', 'Accept');
+  return new Response(response.body, { status: response.status, headers });
 }
 
 async function requireOwner(request: Request, env: Env): Promise<boolean> {
@@ -490,9 +479,26 @@ async function requireOwner(request: Request, env: Env): Promise<boolean> {
 async function handleAdmin(request: Request, env: Env, url: URL): Promise<Response> {
   if (!(await requireOwner(request, env))) return json({ error: 'Owner API key required.' }, 401);
 
+  if (request.method === 'GET' && url.pathname === '/api/v1/admin/storage') {
+    const prefix = url.searchParams.get('prefix') ?? '';
+    const cursor = url.searchParams.get('cursor') || undefined;
+    const [page, catalog] = await Promise.all([
+      env.FOOD_ASSETS.list({ prefix, cursor, delimiter: '/', limit: 100 }),
+      env.DB.prepare('SELECT approval_status AS status, COUNT(*) AS count FROM food_images GROUP BY approval_status').all(),
+    ]);
+    return json({
+      prefix,
+      folders: page.delimitedPrefixes,
+      objects: page.objects.map(({ key, size }) => ({ key, size })),
+      nextCursor: page.truncated ? page.cursor : null,
+      catalog: catalog.results,
+      imageSigningConfigured: Boolean(env.IMAGE_URL_SECRET),
+    });
+  }
+
   if (request.method === 'GET' && url.pathname === '/api/v1/admin/keys') {
     const result = await env.DB.prepare(
-      'SELECT id, label, requests_per_minute, requests_per_day, created_at, revoked_at FROM api_keys ORDER BY created_at DESC LIMIT 200'
+      `SELECT ${API_CLIENT_COLUMNS}, created_at, revoked_at FROM api_keys ORDER BY created_at DESC LIMIT 200`
     ).all();
     return json({ keys: result.results ?? [] });
   }
@@ -521,10 +527,30 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
     await env.DB.prepare(
       'INSERT INTO api_keys (id, key_hash, label, requests_per_minute, requests_per_day, created_at) VALUES (?, ?, ?, ?, ?, ?)'
     ).bind(id, await sha256Hex(key), label, rpm, daily, new Date().toISOString()).run();
-    return json({ id, label, apiKey: key, requestsPerMinute: rpm, requestsPerDay: daily, warning: 'Copy this key now. It is shown only once.' }, 201);
+    return json({ id, label, apiKey: key, plan: 'preview', requestsPerMinute: rpm, requestsPerDay: daily, warning: 'Copy this key now. It is shown only once.' }, 201);
   }
 
   const keyRevoke = /^\/api\/v1\/admin\/keys\/([0-9a-f-]{36})$/u.exec(url.pathname);
+  const subscriptionRoute = /^\/api\/v1\/admin\/keys\/([0-9a-f-]{36})\/subscription$/u.exec(url.pathname);
+  if (request.method === 'PUT' && subscriptionRoute) {
+    const body = await request.json<{ expiresAt?: unknown }>().catch(() => null);
+    const expiration = body?.expiresAt;
+    let timestamp: number | null = null;
+    if (expiration !== null) {
+      if (typeof expiration !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u.test(expiration)) {
+        return json({ error: 'Set expiresAt to a future UTC date and time, or null for preview access.' }, 400);
+      }
+      timestamp = Date.parse(expiration);
+      if (!Number.isFinite(timestamp) || timestamp <= Date.now()) {
+        return json({ error: 'Subscription expiration must be in the future.' }, 400);
+      }
+    }
+    const result = await env.DB.prepare(
+      'UPDATE api_keys SET subscription_expires_at = ? WHERE id = ? AND revoked_at IS NULL'
+    ).bind(timestamp, subscriptionRoute[1]).run();
+    if (!result.meta.changes) return json({ error: 'Active API key not found.' }, 404);
+    return json({ plan: timestamp === null ? 'preview' : 'subscriber', expiresAt: timestamp === null ? null : new Date(timestamp).toISOString() });
+  }
   if (request.method === 'DELETE' && keyRevoke) {
     const result = await env.DB.prepare(
       'UPDATE api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL'
@@ -582,28 +608,20 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
     }
 
     const now = new Date().toISOString();
-    const existing = await env.DB.prepare('SELECT variants_json FROM food_images WHERE slug = ? LIMIT 1').bind(slug).first<{ variants_json: string }>();
-    let variants: Record<string, ImageVariant> = {};
-    if (existing) {
-      try {
-        variants = JSON.parse(existing.variants_json) as Record<string, ImageVariant>;
-      } catch {
-        variants = {};
-      }
-    }
-    if (requestedSizes) {
-      const retained = new Set(requestedSizes);
-      const obsoleteKeys = Object.entries(variants)
-        .filter(([size]) => !retained.has(size))
-        .map(([, variant]) => variant.objectKey);
-      variants = Object.fromEntries(Object.entries(variants).filter(([size]) => retained.has(size)));
-      await Promise.all(obsoleteKeys.map((key) => env.FOOD_ASSETS.delete(key)));
-    }
-
     await env.DB.prepare(`INSERT INTO food_images (slug, dish_name, canonical_dish_id, category, creator, tags_json, license, attribution, source_url, license_evidence_url, variants_json, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(slug) DO UPDATE SET dish_name = excluded.dish_name, canonical_dish_id = excluded.canonical_dish_id, category = excluded.category, creator = excluded.creator, tags_json = excluded.tags_json, license = excluded.license, attribution = excluded.attribution, source_url = excluded.source_url, license_evidence_url = excluded.license_evidence_url, variants_json = excluded.variants_json, approval_status = 'approved', updated_at = excluded.updated_at`)
-      .bind(slug, dishName, canonicalDishId, category, creator, JSON.stringify(tags), license, attribution, sourceUrl, licenseEvidenceUrl, JSON.stringify(variants), now, now).run();
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?)
+      ON CONFLICT(slug) DO UPDATE SET dish_name = excluded.dish_name, canonical_dish_id = excluded.canonical_dish_id,
+        category = excluded.category, creator = excluded.creator, tags_json = excluded.tags_json,
+        license = excluded.license, attribution = excluded.attribution, source_url = excluded.source_url,
+        license_evidence_url = excluded.license_evidence_url,
+        variants_json = CASE WHEN ?13 IS NULL THEN food_images.variants_json ELSE (
+          SELECT json_group_object(key, json(value))
+          FROM json_each(CASE WHEN json_valid(food_images.variants_json) THEN food_images.variants_json ELSE '{}' END)
+          WHERE key IN (SELECT value FROM json_each(?13))
+        ) END,
+        approval_status = 'approved', updated_at = excluded.updated_at`)
+      .bind(slug, dishName, canonicalDishId, category, creator, JSON.stringify(tags), license, attribution,
+        sourceUrl, licenseEvidenceUrl, now, now, requestedSizes ? JSON.stringify(requestedSizes) : null).run();
     return json({ success: true, slug, next: `Upload the single high-resolution WebP master to /api/v1/admin/catalog/${slug}/source.webp` });
   }
 
@@ -627,22 +645,21 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
       && String.fromCharCode(...bytes.subarray(8, 12)) === 'WEBP';
     if (!isWebp) return json({ error: 'The uploaded source is not a valid WebP container.' }, 415);
 
-    const width = Number(request.headers.get('X-Source-Width'));
-    const height = Number(request.headers.get('X-Source-Height'));
+    const info = await env.IMAGES.info(new Blob([buffer]).stream()).catch(() => null);
+    if (!info || !('width' in info) || info.format !== 'image/webp') {
+      return json({ error: 'The uploaded source must be a readable WebP image.' }, 415);
+    }
+    const { width, height } = info;
+    if (width !== Number(request.headers.get('X-Source-Width')) || height !== Number(request.headers.get('X-Source-Height'))) {
+      return json({ error: 'Declared dimensions do not match the uploaded image.' }, 400);
+    }
     if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 ||
         Math.max(width, height) > 1600 || width * height > 2_560_000) {
       return json({ error: 'Source dimensions must be positive integers with a maximum edge of 1600 pixels.' }, 400);
     }
-    const row = await env.DB.prepare('SELECT variants_json FROM food_images WHERE slug = ? LIMIT 1')
-      .bind(slug).first<{ variants_json: string }>();
+    const row = await env.DB.prepare('SELECT slug FROM food_images WHERE slug = ? LIMIT 1')
+      .bind(slug).first<{ slug: string }>();
     if (!row) return json({ error: 'Create the catalog record before uploading its source image.' }, 404);
-    let previous: Record<string, ImageVariant> = {};
-    try {
-      previous = JSON.parse(row.variants_json) as Record<string, ImageVariant>;
-    } catch {
-      previous = {};
-    }
-
     const digest = await crypto.subtle.digest('SHA-256', buffer);
     const contentHash = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
     const objectKey = `food-assets/${slug}/source/${contentHash}.webp`;
@@ -651,18 +668,9 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
       httpMetadata: { contentType: 'image/webp', cacheControl: 'public, max-age=31536000, immutable' },
       customMetadata: { slug, sourceHash: contentHash },
     });
-    try {
-      await env.DB.prepare('UPDATE food_images SET variants_json = ?, updated_at = ? WHERE slug = ?')
-        .bind(JSON.stringify({ source }), new Date().toISOString(), slug).run();
-    } catch (error) {
-      if (!Object.values(previous).some((variant) => variant.objectKey === objectKey)) {
-        await env.FOOD_ASSETS.delete(objectKey).catch(() => undefined);
-      }
-      throw error;
-    }
-    const obsoleteKeys = [...new Set(Object.values(previous).map((variant) => variant.objectKey))]
-      .filter((key) => key !== objectKey);
-    await Promise.all(obsoleteKeys.map((key) => env.FOOD_ASSETS.delete(key)));
+    const updated = await env.DB.prepare('UPDATE food_images SET variants_json = ?, updated_at = ? WHERE slug = ?')
+      .bind(JSON.stringify({ source }), new Date().toISOString(), slug).run();
+    if (!updated.meta.changes) return json({ error: 'Catalog entry no longer exists.' }, 404);
     return json({ success: true, slug, width, height, byteSize: buffer.byteLength, storedObjectsPerImage: 1 });
   }
 
@@ -688,34 +696,40 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
 
     // The size in the route is the variant's maximum edge, not a square
     // dimension. The catalog sync sends the actual aspect-preserving size.
+    const info = await env.IMAGES.info(new Blob([buffer]).stream()).catch(() => null);
+    if (!info || !('width' in info) || info.format !== 'image/webp') {
+      return json({ error: 'The uploaded variant must be a readable WebP image.' }, 415);
+    }
+    const { width, height } = info;
     const widthHeader = request.headers.get('X-Variant-Width');
     const heightHeader = request.headers.get('X-Variant-Height');
-    const width = widthHeader === null ? Number(size) : Number(widthHeader);
-    const height = heightHeader === null ? Number(size) : Number(heightHeader);
+    if ((widthHeader !== null && width !== Number(widthHeader)) || (heightHeader !== null && height !== Number(heightHeader))) {
+      return json({ error: 'Declared dimensions do not match the uploaded image.' }, 400);
+    }
     if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || Math.max(width, height) > Number(size)) {
       return json({ error: `Variant dimensions must be positive integers with a maximum edge no greater than ${size}px.` }, 400);
     }
 
-    const row = await env.DB.prepare('SELECT variants_json FROM food_images WHERE slug = ? LIMIT 1').bind(slug).first<{ variants_json: string }>();
+    const row = await env.DB.prepare('SELECT slug FROM food_images WHERE slug = ? LIMIT 1').bind(slug).first<{ slug: string }>();
     if (!row) return json({ error: 'Create the catalog record before uploading its variants.' }, 404);
-    let variants: Record<string, ImageVariant>;
-    try {
-      variants = JSON.parse(row.variants_json) as Record<string, ImageVariant>;
-    } catch {
-      variants = {};
-    }
     const digest = await crypto.subtle.digest('SHA-256', buffer);
     const contentHash = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
     const objectKey = `food-assets/${slug}/${size}/${contentHash}.webp`;
-    const previousObjectKey = variants[size]?.objectKey;
     await env.FOOD_ASSETS.put(objectKey, buffer, {
       httpMetadata: { contentType: 'image/webp', cacheControl: 'public, max-age=31536000, immutable' },
       customMetadata: { slug, size },
     });
-    variants[size] = { objectKey, width, height, byteSize: buffer.byteLength, format: 'webp' };
-    await env.DB.prepare('UPDATE food_images SET variants_json = ?, updated_at = ? WHERE slug = ?')
-      .bind(JSON.stringify(variants), new Date().toISOString(), slug).run();
-    if (previousObjectKey && previousObjectKey !== objectKey) await env.FOOD_ASSETS.delete(previousObjectKey);
+    const variant: ImageVariant = { objectKey, width, height, byteSize: buffer.byteLength, format: 'webp' };
+    const updated = await env.DB.prepare(`UPDATE food_images
+      SET variants_json = json_set(
+        CASE WHEN json_valid(variants_json) THEN
+          CASE WHEN json_type(variants_json, '$') = 'object' THEN variants_json ELSE '{}' END
+        ELSE '{}' END,
+        ?, json(?)
+      ), updated_at = ?
+      WHERE slug = ?`)
+      .bind(`$."${size}"`, JSON.stringify(variant), new Date().toISOString(), slug).run();
+    if (!updated.meta.changes) return json({ error: 'Catalog entry no longer exists.' }, 404);
     return json({ success: true, slug, size, byteSize: buffer.byteLength });
   }
 
@@ -804,7 +818,12 @@ export default {
 
     try {
       if (url.pathname === '/api/v1/health' && request.method === 'GET') {
-        return json({ ok: true, service: 'Acropin Food Images API', contact: env.ACCESS_CONTACT_URL });
+        return json({
+          ok: true,
+          service: 'Acropin Food Images API',
+          deliveryPolicy: 'subscription-watermark-v1',
+          contact: env.ACCESS_CONTACT_URL,
+        });
       }
 
       if (url.pathname.startsWith('/api/v1/images/')) return await handleSignedImage(request, env, url, context);
@@ -813,7 +832,7 @@ export default {
       if (url.pathname === '/api/v1/catalog' || url.pathname.startsWith('/api/v1/catalog/')) {
         if (request.method !== 'GET') return json({ error: 'Method not allowed.' }, 405, { Allow: 'GET, OPTIONS' });
         const client = await authenticate(request, env);
-        if (!client) return json({ error: 'API access requires an approved key. Contact the owner to request a free key.', contact: env.ACCESS_CONTACT_URL }, 401);
+        if (!client) return json({ error: 'API access requires an approved key. Contact the owner to request access.', contact: env.ACCESS_CONTACT_URL }, 401);
         const limitResponse = await enforceCustomerLimit(client, env);
         if (limitResponse) return limitResponse;
         return await handleCatalogRequest(request, env, client);
