@@ -215,7 +215,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
     if (!q) return true;
     return (
       a.dishName.toLowerCase().includes(q) ||
-      a.tags.some((t) => t.toLowerCase().includes(q)) ||
+      (a.tags ?? []).some((t) => t.toLowerCase().includes(q)) ||
       (a.requiredAttribution && a.requiredAttribution.toLowerCase().includes(q))
     );
   });
@@ -692,7 +692,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                 className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-amber-500"
               >
                 <option value="">-- Select an item --</option>
-                {restaurantMenu?.items.map((item) => (
+                {(restaurantMenu?.items ?? []).map((item) => (
                   <option key={item.id} value={item.id}>
                     {item.name} (${item.price.toFixed(2)}) — {item.category}
                   </option>

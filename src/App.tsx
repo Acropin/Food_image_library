@@ -163,7 +163,7 @@ export default function App() {
   // Inventory Table state
   const [datasetData, setDatasetData] = useState<DatasetResponse | null>(null);
   const [isLoadingDataset, setIsLoadingDataset] = useState<boolean>(false);
-  const selectedTarget = datasetData?.rows.find((row) => row.id === selectedTargetId);
+  const selectedTarget = (datasetData?.rows ?? []).find((row) => row.id === selectedTargetId);
   const dishTitle = selectedTarget?.name ?? customDishName.trim();
   const universalSlug = selectedTarget?.universalSlug ?? (dishTitle ? dishTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') : '');
 
@@ -1606,7 +1606,7 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                     </button>
                   </div>
 
-                  {datasetData && datasetData.rows.length > 0 && (
+                  {Array.isArray(datasetData?.rows) && datasetData.rows.length > 0 && (
                     <div>
                       <label className="block text-[11px] text-slate-400 mb-1">Select from Food List ({datasetData.missingCount} missing)</label>
                       <select
@@ -1781,7 +1781,7 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                 <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                   <div className="flex items-center gap-2 text-emerald-400 font-semibold text-sm">
                     <CheckCircle2 className="w-5 h-5" />
-                    <span>One source image stored · {lastResult.asset.acropinMetadata?.variantsAvailable.length ?? 2} sizes rendered on demand.</span>
+                    <span>One source image stored · {lastResult.asset.acropinMetadata?.variantsAvailable?.length ?? 2} sizes rendered on demand.</span>
                   </div>
                   <span className="text-xs font-mono text-slate-400">
                     Status:{' '}
@@ -1829,7 +1829,7 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                         onClick={() => setViewingVariantsAsset(lastResult.asset)}
                         className="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white rounded-lg text-xs font-medium"
                       >
-                        Inspect & Download {lastResult.asset.acropinMetadata?.variantsAvailable.length ?? 2} Sizes
+                        Inspect & Download {lastResult.asset.acropinMetadata?.variantsAvailable?.length ?? 2} Sizes
                       </button>
                       <button
                         onClick={() => setActiveTab('inventory')}
@@ -1897,7 +1897,7 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                         className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white text-xs font-medium transition-opacity gap-1"
                       >
                         <Eye className="w-4 h-4" />
-                        {asset.acropinMetadata?.variantsAvailable.length ?? 2} Sizes
+                        {asset.acropinMetadata?.variantsAvailable?.length ?? 2} Sizes
                       </button>
                     </div>
                     <div className="p-3 space-y-1">
