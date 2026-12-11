@@ -296,10 +296,25 @@ function computeDatasetStatus(approved: ImageAsset[], pending: ImageAsset[]) {
 
 function isAllowedContributorRequest(request: Request, pathname: string): boolean {
   const method = request.method.toUpperCase();
-  if (method === 'GET' && ['/api/dataset/targets', '/api/menu-tasks', '/api/images/catalog', '/api/canonical-dishes', '/api/contributors/leaderboard', '/api/restaurant/billing'].includes(pathname)) {
+  if (
+    method === 'GET' &&
+    (
+      ['/api/dataset/targets', '/api/menu-tasks', '/api/images/catalog', '/api/canonical-dishes', '/api/contributors/leaderboard', '/api/restaurant/billing', '/api/restaurants'].includes(pathname) ||
+      /^\/api\/restaurants\/[^/]+\/menu$/u.test(pathname)
+    )
+  ) {
     return true;
   }
-  if (method === 'POST' && ['/api/images/upload', '/api/images/process-url', '/api/ml/inspect', '/api/dataset/targets/import', '/api/dataset/targets/add', '/api/restaurant/api-key/free', '/api/restaurant/checkout/order', '/api/restaurant/checkout/verify'].includes(pathname)) {
+  if (
+    method === 'POST' &&
+    (
+      ['/api/images/upload', '/api/images/process-url', '/api/ml/inspect', '/api/dataset/targets/import', '/api/dataset/targets/add', '/api/restaurant/api-key/free', '/api/restaurant/checkout/order', '/api/restaurant/checkout/verify', '/api/restaurants'].includes(pathname) ||
+      /^\/api\/restaurants\/[^/]+\/(?:import-preview|import-commit)$/u.test(pathname)
+    )
+  ) {
+    return true;
+  }
+  if (method === 'PATCH' && /^\/api\/restaurants\/[^/]+\/assignments\/[^/]+$/u.test(pathname)) {
     return true;
   }
   return false;
@@ -622,6 +637,10 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       if (!canReadImageAsset(asset.approvalStatus, asset.contributorId, readAccess)) {
         return false;
       }
+      const visibility = (asset as ImageAsset & { visibility?: 'public' | 'private' }).visibility;
+      if (visibility === 'private' && readAccess?.role !== 'admin' && (readAccess?.role !== 'contributor' || readAccess.profile.id !== asset.contributorId)) {
+        return false;
+      }
       if (status && asset.approvalStatus !== status) return false;
       if (category && !asset.tags.includes(category)) return false;
       if (search && !asset.dishName.toLowerCase().includes(search) && !asset.universalName.toLowerCase().includes(search)) return false;
@@ -800,10 +819,15 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const now = new Date().toISOString();
     const naming = toUniversalFoodName(dishTitle);
     const contributorProfile = access.role === 'contributor' ? await getContributorById(env, access.profile.id) : undefined;
+    const isGoogleRestaurant = access.role === 'contributor' && access.profile.id.startsWith('google_');
+    const allowPublicRaw = String(form.get('allowPublicUse') ?? '');
+    const visibility: 'public' | 'private' = isGoogleRestaurant
+      ? (allowPublicRaw === 'true' ? 'public' : 'private')
+      : (allowPublicRaw === 'false' ? 'private' : 'public');
     const status: AssetApprovalStatus = access.role === 'admin' && String(form.get('submitDirect') || '') === 'true'
       ? 'approved'
       : 'pending_review';
-    const record: ImageAsset = {
+    const record: ImageAsset & { visibility?: 'public' | 'private' } = {
       id: assetId,
       canonicalDishId: match.canonicalDish?.id,
       storageKey,
@@ -822,6 +846,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       processingQuality: 85,
       focalPoint: { x: 0.5, y: 0.5 },
       approvalStatus: status,
+      visibility,
       tags: [String(form.get('category') || match.canonicalDish?.category || 'Uncategorized'), String(form.get('dietary') || match.canonicalDish?.dietary || 'veg')].filter(Boolean),
       dishName: dishTitle,
       universalName: naming.universalName,
@@ -921,8 +946,13 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const now = new Date().toISOString();
     const naming = toUniversalFoodName(dishTitle);
     const contributorProfile = access.role === 'contributor' ? await getContributorById(env, access.profile.id) : undefined;
+    const isGoogleRestaurant = access.role === 'contributor' && access.profile.id.startsWith('google_');
+    const allowPublicRaw = (body as { allowPublicUse?: boolean | string }).allowPublicUse;
+    const visibility: 'public' | 'private' = isGoogleRestaurant
+      ? (allowPublicRaw === true || allowPublicRaw === 'true' ? 'public' : 'private')
+      : (allowPublicRaw === false || allowPublicRaw === 'false' ? 'private' : 'public');
     const status: AssetApprovalStatus = access.role === 'admin' && Boolean(body.submitDirect) ? 'approved' : 'pending_review';
-    const record: ImageAsset = {
+    const record: ImageAsset & { visibility?: 'public' | 'private' } = {
       id: assetId,
       canonicalDishId: match.canonicalDish?.id,
       storageKey,
@@ -941,6 +971,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       processingQuality: 85,
       focalPoint: { x: 0.5, y: 0.5 },
       approvalStatus: status,
+      visibility,
       tags: [match.canonicalDish?.category || 'Uncategorized', match.canonicalDish?.dietary || 'veg'].filter(Boolean),
       dishName: dishTitle,
       universalName: naming.universalName,
@@ -1095,18 +1126,49 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     });
   }
 
-  // Restaurants
+  // Restaurants (isolated per ownerId for multi-tenant Google restaurant owners)
+  type OwnedRestaurantMenu = RestaurantMenu & { ownerId?: string };
+  const canAccessRestaurant = (tenant: OwnedRestaurantMenu): boolean =>
+    access.role === 'admin' || (access.role === 'contributor' && tenant.ownerId === access.profile.id);
+
   if (pathname === '/api/restaurants' && method === 'GET') {
-    const list = await readKvJson<RestaurantMenu[]>(env, RESTAURANTS_KV_KEY, []);
-    return json({ restaurants: list });
+    const list = await readKvJson<OwnedRestaurantMenu[]>(env, RESTAURANTS_KV_KEY, []);
+    const visible = access.role === 'admin'
+      ? list
+      : list.filter((r) => r.ownerId === access.profile.id);
+    return json({ restaurants: visible });
+  }
+
+  if (pathname === '/api/restaurants' && method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as { name?: string };
+    const restaurantName = String(body.name || '').trim() || 'My Restaurant';
+    const ownerId = access.role === 'contributor' ? access.profile.id : 'admin_owner';
+    const now = new Date().toISOString();
+    const id = `rest_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const created: OwnedRestaurantMenu = {
+      id,
+      restaurantId: id,
+      restaurantName,
+      tagline: '',
+      cuisine: '',
+      categories: [],
+      ownerId,
+      items: [],
+      updatedAt: now,
+    };
+    const list = await readKvJson<OwnedRestaurantMenu[]>(env, RESTAURANTS_KV_KEY, []);
+    list.unshift(created);
+    await writeKvJson(env, RESTAURANTS_KV_KEY, list);
+    return json({ restaurant: created }, 201);
   }
 
   const menuMatch = /^\/api\/restaurants\/([^/]+)\/menu$/u.exec(pathname);
   if (menuMatch && method === 'GET') {
     const id = decodeURIComponent(menuMatch[1]);
-    const list = await readKvJson<RestaurantMenu[]>(env, RESTAURANTS_KV_KEY, []);
+    const list = await readKvJson<OwnedRestaurantMenu[]>(env, RESTAURANTS_KV_KEY, []);
     const tenant = list.find((r) => r.restaurantId === id || r.id === id);
     if (!tenant) return json({ error: 'Restaurant not found.' }, 404);
+    if (!canAccessRestaurant(tenant)) return json({ error: 'Forbidden: restaurant belongs to another owner.' }, 403);
     return json({ menu: tenant });
   }
 
@@ -1148,9 +1210,10 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   if (commitMatch && method === 'POST') {
     const id = decodeURIComponent(commitMatch[1]);
     const body = (await request.json().catch(() => ({}))) as { previewItems?: ImportPreviewItem[]; userOverrides?: Record<string, string>; actor?: string };
-    const list = await readKvJson<RestaurantMenu[]>(env, RESTAURANTS_KV_KEY, []);
+    const list = await readKvJson<OwnedRestaurantMenu[]>(env, RESTAURANTS_KV_KEY, []);
     const tenant = list.find((r) => r.restaurantId === id || r.id === id);
     if (!tenant) return json({ error: 'Restaurant not found.' }, 404);
+    if (!canAccessRestaurant(tenant)) return json({ error: 'Forbidden: restaurant belongs to another owner.' }, 403);
     const items = Array.isArray(body.previewItems) ? body.previewItems : [];
     const now = new Date().toISOString();
     for (const item of items) {
@@ -1188,10 +1251,11 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const id = decodeURIComponent(assignMatch[1]);
     const itemId = decodeURIComponent(assignMatch[2]);
     const body = (await request.json().catch(() => ({}))) as { assetId?: string };
-    const list = await readKvJson<RestaurantMenu[]>(env, RESTAURANTS_KV_KEY, []);
+    const list = await readKvJson<OwnedRestaurantMenu[]>(env, RESTAURANTS_KV_KEY, []);
     const tenant = list.find((r) => r.restaurantId === id || r.id === id);
     const item = tenant?.items.find((m: MenuItem) => m.id === itemId);
-    if (!item) return json({ error: 'Menu item or restaurant not found.' }, 404);
+    if (!tenant || !item) return json({ error: 'Menu item or restaurant not found.' }, 404);
+    if (!canAccessRestaurant(tenant)) return json({ error: 'Forbidden: restaurant belongs to another owner.' }, 403);
     if (item.imageAssignment) {
       item.imageAssignment.imageAssetId = body.assetId;
       item.imageAssignment.assignmentMethod = 'manual_owner';

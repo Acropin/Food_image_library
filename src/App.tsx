@@ -153,6 +153,7 @@ export default function App() {
   const [licenseType, setLicenseType] = useState<ContributionLicense>('');
   const [requiredAttribution, setRequiredAttribution] = useState('');
   const [rightsAttested, setRightsAttested] = useState(false);
+  const [allowPublicUse, setAllowPublicUse] = useState(false);
   const [submitDirect, setSubmitDirect] = useState<boolean>(false);
 
   // Processing state
@@ -492,6 +493,7 @@ export default function App() {
         formData.append('licenseType', licenseType);
         formData.append('requiredAttribution', requiredAttribution);
         formData.append('rightsAttested', String(rightsAttested));
+        formData.append('allowPublicUse', String(roleView === 'restaurant_owner' ? allowPublicUse : true));
 
         res = await apiFetch('/api/images/upload', {
           method: 'POST',
@@ -510,6 +512,7 @@ export default function App() {
             licenseType,
             requiredAttribution,
             rightsAttested,
+            allowPublicUse: roleView === 'restaurant_owner' ? allowPublicUse : true,
           }),
         });
       }
@@ -1495,6 +1498,7 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                                 const inferredName = item.name.replace(/\.[^.]+$/u, '').replace(/[-_]+/g, ' ').trim() || 'Food Dish';
                                 fd.append('dishTitle', inferredName);
                                 fd.append('licenseType', licenseType || 'CC0-1.0');
+                                fd.append('allowPublicUse', String(roleView === 'restaurant_owner' ? allowPublicUse : true));
                                 const res = await apiFetch('/api/images/upload', { method: 'POST', body: fd });
                                 if (!res.ok) {
                                   const err = await res.json().catch(() => ({})) as { error?: string };
@@ -1719,6 +1723,20 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                         className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-hidden"
                       />
                     </div>
+                  )}
+
+                  {roleView === 'restaurant_owner' && (
+                    <label className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 p-3 text-xs text-slate-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={allowPublicUse}
+                        onChange={(e) => setAllowPublicUse(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-700 bg-slate-900 text-amber-500"
+                      />
+                      <span>
+                        <strong className="text-amber-300">Allow public library use:</strong> Also allow Acropin to feature this dish photo in the public shared library after team review. Leave unchecked to keep it private to your restaurant only.
+                      </span>
+                    </label>
                   )}
 
                   <label className="flex items-start gap-2 text-xs text-slate-300">
