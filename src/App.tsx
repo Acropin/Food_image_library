@@ -1282,15 +1282,15 @@ export default function App() {
                 </div>
                 <button
                   type="button"
-                  disabled={checkoutBusy !== null}
-                  onClick={() => void handleSelectPlan('monthly')}
-                  className={`w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
-                    billingCycle === 'monthly'
-                      ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
-                      : 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40'
-                  }`}
+                  onClick={() =>
+                    setCheckoutNotice({
+                      type: 'success',
+                      text: 'Monthly Pro (₹199/mo) online checkout via Razorpay is Coming Soon while Terms & Conditions are finalized. Use Free Tier API key below to test now!',
+                    })
+                  }
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/30 transition-colors cursor-pointer"
                 >
-                  {checkoutBusy === 'monthly' ? 'Opening Razorpay…' : 'Pay ₹199/mo with Razorpay'}
+                  Razorpay Checkout · Coming Soon
                 </button>
               </div>
 
@@ -1323,15 +1323,15 @@ export default function App() {
                 </div>
                 <button
                   type="button"
-                  disabled={checkoutBusy !== null}
-                  onClick={() => void handleSelectPlan('yearly')}
-                  className={`w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
-                    billingCycle === 'yearly'
-                      ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
-                      : 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-500/40'
-                  }`}
+                  onClick={() =>
+                    setCheckoutNotice({
+                      type: 'success',
+                      text: 'Yearly Pro (₹1,999/yr) online checkout via Razorpay is Coming Soon while Terms & Conditions are finalized. Use Free Tier API key below to test now!',
+                    })
+                  }
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 border border-emerald-500/30 transition-colors cursor-pointer"
                 >
-                  {checkoutBusy === 'yearly' ? 'Opening Razorpay…' : 'Pay ₹1,999/yr with Razorpay'}
+                  Razorpay Checkout · Coming Soon
                 </button>
               </div>
             </div>
