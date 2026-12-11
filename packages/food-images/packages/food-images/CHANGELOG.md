@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0](https://github.com/Acropin/Acropin-SharpVips/compare/food-images-v0.3.0...food-images-v0.4.0) (2026-12-10)
+
+
+### Features
+
+* deliver image variants on demand ([2f0b017](https://github.com/Acropin/Acropin-SharpVips/commit/2f0b0175482907e21fc06e1200db160ada78effc))
+* deliver image variants on demand ([1cf5128](https://github.com/Acropin/Acropin-SharpVips/commit/1cf5128671d28ae37620dca0806327352391e3aa))
+
 ## [0.3.0](https://github.com/Acropin/Acropin-SharpVips/compare/food-images-v0.2.0...food-images-v0.3.0) (2026-10-29)
 
 
