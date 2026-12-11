@@ -25,7 +25,9 @@ import {
   FileImage,
   FolderHeart,
   Info,
+  ArrowLeft,
   ArrowRight,
+  Store,
   Database,
   ShieldCheck,
   ShieldAlert,
@@ -67,6 +69,7 @@ interface DatasetResponse {
 type ContributionLicense = '' | 'CC0' | 'CC-BY-4.0';
 const MAX_UPLOAD_BYTES = 3.5 * 1024 * 1024;
 type AccessState = 'checking' | 'required' | 'unconfigured' | 'authenticated' | 'blocked' | 'unavailable';
+type UserRoleView = 'landing' | 'viewer' | 'contributor' | 'restaurant_owner';
 
 function readContributorGitHub(): string {
   try {
@@ -128,8 +131,12 @@ export default function App() {
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'inventory' | 'processor' | 'queue' | 'assets' | 'contributors' | 'leaderboard'>('inventory');
-  const [inputMode, setInputMode] = useState<'upload' | 'url'>('upload');
+  const [roleView, setRoleView] = useState<UserRoleView>('landing');
+  const hasAutoRoutedRef = useRef(false);
+  const [activeTab, setActiveTab] = useState<'inventory' | 'processor' | 'queue' | 'assets' | 'contributors' | 'leaderboard' | 'restaurant_plan'>('inventory');
+  const [inputMode, setInputMode] = useState<'upload' | 'bulk' | 'url'>('upload');
+  const [bulkFiles, setBulkFiles] = useState<File[]>([]);
+  const [bulkProgress, setBulkProgress] = useState<string | null>(null);
 
   // File & URL state
   const [file, setFile] = useState<File | null>(null);
@@ -174,7 +181,7 @@ export default function App() {
   const [isDragOver, setIsDragOver] = useState(false);
 
   const refreshAuthStatus = useCallback(async (): Promise<AuthStatusResponse> => {
-    const response = await apiFetch('/api/auth/status');
+    const response = await apiFetch('/api/auth/status', { cache: 'no-store' });
     if (!response.ok) throw new Error('Could not check dashboard access.');
     const status = await response.json() as AuthStatusResponse;
     setAdminAccessRequired(status.required);
@@ -187,9 +194,22 @@ export default function App() {
     if (status.administrator) {
       setIsAdmin(true);
       setAccessState('authenticated');
+      if (!hasAutoRoutedRef.current) {
+        hasAutoRoutedRef.current = true;
+        setRoleView('restaurant_owner');
+      }
     } else if (status.contributor?.accessStatus === 'active') {
       setIsAdmin(false);
       setAccessState('authenticated');
+      if (!hasAutoRoutedRef.current) {
+        hasAutoRoutedRef.current = true;
+        if (status.contributor.provider === 'google') {
+          setRoleView('restaurant_owner');
+          setActiveTab('restaurant_plan');
+        } else {
+          setRoleView('contributor');
+        }
+      }
     } else if (status.contributor?.accessStatus === 'blocked') {
       setIsAdmin(false);
       setAccessState('blocked');
@@ -230,8 +250,12 @@ export default function App() {
         setShowSignInModal(false);
         setSignInModalMessage(null);
         if (status.contributor?.accessStatus === 'active' || status.administrator) {
-          const role = status.administrator ? 'owner' : 'contributor';
           const account = status.contributor;
+          const role = status.administrator
+            ? 'library owner'
+            : account?.provider === 'google'
+              ? 'restaurant owner'
+              : 'contributor';
           const name = account?.provider === 'github' ? `@${account.login}` : account?.name;
           setAuthNotice(`Signed in as ${role}${name ? ` · ${name}` : ''}.`);
         } else if (status.contributor?.accessStatus === 'blocked') {
@@ -586,6 +610,8 @@ export default function App() {
       setPendingAssets([]);
       setCatalog([]);
       setAccessState('required');
+      hasAutoRoutedRef.current = false;
+      setRoleView('landing');
       setActiveTab('assets');
     } catch {
       setSignOutError('Could not sign out. Try again.');
@@ -594,22 +620,9 @@ export default function App() {
     }
   };
 
-  const beginSignIn = (provider: 'github' | 'google', url: string) => {
+  const beginSignIn = (_provider: 'github' | 'google', url: string) => {
     setSignInModalMessage(null);
-    if (new URL(url, window.location.href).origin !== window.location.origin) {
-      window.location.assign(url);
-      return;
-    }
-    const popup = window.open(
-      url,
-      `acropin-${provider}-sign-in`,
-      'popup,width=520,height=720,resizable,scrollbars'
-    );
-    if (!popup) {
-      setSignInModalMessage('Your browser blocked the sign-in popup. Allow popups for this site, then try again. Your image and form are still here.');
-      return;
-    }
-    popup.focus();
+    window.location.assign(url);
   };
 
   if (accessState === 'checking' || accessState === 'unavailable') {
@@ -636,61 +649,228 @@ export default function App() {
     );
   }
 
+  if (roleView === 'landing') {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-between px-4 py-10 sm:py-16">
+        <div className="max-w-5xl w-full mx-auto space-y-10">
+          <header className="text-center space-y-3">
+            <div className="inline-flex items-center justify-center gap-3">
+              <img src={chefHatLogo} alt="Acropin" className="h-12 w-12 object-contain" />
+              <span className="text-2xl sm:text-3xl font-bold tracking-tight text-white">Acropin Food Library</span>
+            </div>
+            <p className="text-sm sm:text-base text-slate-400 max-w-xl mx-auto">
+              Choose how you want to use Acropin today.
+            </p>
+            {authNotice && (
+              <div className="max-w-xl mx-auto rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
+                {authNotice}
+              </div>
+            )}
+          </header>
+
+          <main className="grid grid-cols-1 md:grid-cols-3 gap-6">
+            {/* 1. Visitor / Viewer */}
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/90 p-6 flex flex-col justify-between shadow-lg hover:border-emerald-500/50 transition-colors">
+              <div className="space-y-4">
+                <div className="w-11 h-11 rounded-xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400">
+                  <Eye className="w-5 h-5" />
+                </div>
+                <div className="space-y-1.5">
+                  <h2 className="text-lg font-semibold text-white">Visitor</h2>
+                  <p className="text-sm text-slate-400">Browse the top-rated food image library and contributor rewards.</p>
+                </div>
+              </div>
+              <div className="pt-6">
+                <button
+                  type="button"
+                  onClick={() => { setRoleView('viewer'); setActiveTab('assets'); }}
+                  className="w-full min-h-12 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+                >
+                  Browse Library <ArrowRight className="w-4 h-4" />
+                </button>
+                <p className="mt-2 text-[11px] text-slate-500 text-center">No sign-in required</p>
+              </div>
+            </section>
+
+            {/* 2. Contributor (GitHub ONLY) */}
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/90 p-6 flex flex-col justify-between shadow-lg hover:border-sky-500/50 transition-colors">
+              <div className="space-y-4">
+                <div className="w-11 h-11 rounded-xl bg-sky-500/10 border border-sky-500/20 flex items-center justify-center text-sky-400">
+                  <Upload className="w-5 h-5" />
+                </div>
+                <div className="space-y-1.5">
+                  <h2 className="text-lg font-semibold text-white">Contributor</h2>
+                  <p className="text-sm text-slate-400">Upload dish photos from mobile or desktop to the shared library.</p>
+                </div>
+              </div>
+              <div className="pt-6">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isAdmin || currentContributor?.provider === 'github') {
+                      setRoleView('contributor');
+                      setActiveTab('processor');
+                    } else if (githubConfigured) {
+                      beginSignIn('github', githubSignInUrl);
+                    }
+                  }}
+                  disabled={(!isAdmin && currentContributor?.provider === 'google') || (!isAdmin && currentContributor?.provider !== 'github' && !githubConfigured)}
+                  className="w-full min-h-12 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Github className="w-4 h-4" />
+                  {currentContributor?.provider === 'github'
+                    ? `Open Studio (@${currentContributor.login})`
+                    : currentContributor?.provider === 'google'
+                      ? 'Sign out of Google to use GitHub'
+                      : 'Sign in with GitHub'}
+                </button>
+                <p className="mt-2 text-[11px] text-slate-500 text-center">GitHub account only</p>
+              </div>
+            </section>
+
+            {/* 3. Restaurant Owner (Google ONLY) */}
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/90 p-6 flex flex-col justify-between shadow-lg hover:border-amber-500/50 transition-colors">
+              <div className="space-y-4">
+                <div className="w-11 h-11 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400">
+                  <Store className="w-5 h-5" />
+                </div>
+                <div className="space-y-1.5">
+                  <h2 className="text-lg font-semibold text-white">Restaurant Owner</h2>
+                  <p className="text-sm text-slate-400">Upload restaurant dish photos, manage menus, and use the Web API.</p>
+                </div>
+              </div>
+              <div className="pt-6">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isAdmin || currentContributor?.provider === 'google') {
+                      setRoleView('restaurant_owner');
+                      setActiveTab('restaurant_plan');
+                    } else if (googleSignInUrl) {
+                      beginSignIn('google', googleSignInUrl);
+                    }
+                  }}
+                  disabled={(!isAdmin && currentContributor?.provider === 'github') || (!isAdmin && currentContributor?.provider !== 'google' && !googleSignInUrl)}
+                  className="w-full min-h-12 px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+                >
+                  <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-white text-slate-900 text-[10px] font-bold">G</span>
+                  {isAdmin || currentContributor?.provider === 'google'
+                    ? 'Open Restaurant Dashboard'
+                    : currentContributor?.provider === 'github'
+                      ? 'Sign out of GitHub to use Google'
+                      : 'Sign in with Google'}
+                </button>
+                <p className="mt-2 text-[11px] text-slate-500 text-center">Google account only</p>
+              </div>
+            </section>
+          </main>
+        </div>
+
+        <footer className="max-w-5xl w-full mx-auto pt-10 text-center text-xs text-slate-500">
+          {adminAccessConfigured && !isAdmin && (
+            <button
+              type="button"
+              onClick={() => { setSignInModalMessage(null); setShowSignInModal(true); }}
+              className="text-slate-400 hover:text-slate-200 underline underline-offset-4"
+            >
+              Library Owner Access Code
+            </button>
+          )}
+        </footer>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans antialiased">
       {/* Top Header */}
       <header className="border-b border-slate-800 bg-slate-900/90 backdrop-blur-md sticky top-0 z-40">
         <div className="max-w-7xl mx-auto w-full px-3 sm:px-6 lg:px-8 min-h-16 py-2 sm:py-0 flex flex-col sm:flex-row sm:items-center gap-2 sm:justify-between">
           <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
-            <img src={chefHatLogo} alt="Acropin" className="h-10 w-10 shrink-0 object-contain" />
+            <button
+              type="button"
+              onClick={() => setRoleView('landing')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 hover:text-white transition-colors shrink-0"
+              title="Back to all roles"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Back
+            </button>
+            <img src={chefHatLogo} alt="Acropin" className="h-9 w-9 shrink-0 object-contain" />
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="font-bold text-base text-slate-100 tracking-tight">Acropin</h1>
                 <span className="hidden sm:inline px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[10px] font-mono font-semibold">
-                  Universal Food Library
+                  {roleView === 'restaurant_owner' ? 'Restaurant Owner' : roleView === 'contributor' ? 'Contributor' : 'Visitor'}
                 </span>
               </div>
-              <p className="hidden md:block truncate text-xs text-slate-400">Food image library and contributor tools</p>
+              <p className="hidden md:block truncate text-xs text-slate-400">
+                {roleView === 'restaurant_owner'
+                  ? 'Restaurant menu, dish photos & Web API'
+                  : roleView === 'contributor'
+                    ? 'Contributor photo studio & dish inventory'
+                    : 'Browse top-rated approved food images'}
+              </p>
             </div>
           </div>
 
           {/* Navigation Tabs */}
           <nav aria-label="Main navigation" className="flex max-w-full sm:w-auto overflow-x-auto items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs font-medium">
-            <button
-              type="button"
-              aria-label="Inventory"
-              title="Inventory"
-              onClick={() => {
-                if (accessState === 'authenticated') setActiveTab('inventory');
-                else {
-                  setSignInModalMessage('Sign in to open contributor inventory and editing tools.');
-                  setShowSignInModal(true);
-                }
-              }}
-              className={`min-h-10 shrink-0 px-3 sm:px-3.5 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors ${
-                activeTab === 'inventory'
-                  ? 'bg-emerald-600 text-white shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
-              }`}
-            >
-              <TableIcon className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">Inventory</span>
-            </button>
+            {roleView === 'restaurant_owner' && (
+              <button
+                type="button"
+                aria-label="Restaurant Plan and API"
+                title="Restaurant Plan & API"
+                onClick={() => setActiveTab('restaurant_plan')}
+                className={`min-h-10 shrink-0 px-3 sm:px-3.5 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors ${
+                  activeTab === 'restaurant_plan'
+                    ? 'bg-amber-600 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+                }`}
+              >
+                <Store className="w-3.5 h-3.5" />
+                <span className="hidden lg:inline">Plans &amp; Web API</span>
+              </button>
+            )}
+            {roleView === 'contributor' && (
+              <button
+                type="button"
+                aria-label="Inventory"
+                title="Inventory"
+                onClick={() => {
+                  if (accessState === 'authenticated') setActiveTab('inventory');
+                  else {
+                    setSignInModalMessage('Sign in with GitHub to open contributor inventory.');
+                    setShowSignInModal(true);
+                  }
+                }}
+                className={`min-h-10 shrink-0 px-3 sm:px-3.5 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors ${
+                  activeTab === 'inventory'
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+                }`}
+              >
+                <TableIcon className="w-3.5 h-3.5" />
+                <span className="hidden lg:inline">Inventory</span>
+              </button>
+            )}
 
-            <button
-              type="button"
-              aria-label="Process and contribute"
-              title="Process and contribute"
-              onClick={() => setActiveTab('processor')}
-              className={`min-h-10 shrink-0 px-3 sm:px-3.5 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors ${
-                activeTab === 'processor'
-                  ? 'bg-sky-600 text-white shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
-              }`}
-            >
-              <Upload className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">Contribute</span>
-            </button>
+            {(roleView === 'contributor' || roleView === 'restaurant_owner') && (
+              <button
+                type="button"
+                aria-label={roleView === 'restaurant_owner' ? 'Upload dish photos' : 'Process and contribute'}
+                title={roleView === 'restaurant_owner' ? 'Upload dish photos' : 'Process and contribute'}
+                onClick={() => setActiveTab('processor')}
+                className={`min-h-10 shrink-0 px-3 sm:px-3.5 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors ${
+                  activeTab === 'processor'
+                    ? 'bg-sky-600 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+                }`}
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span className="hidden lg:inline">{roleView === 'restaurant_owner' ? 'Upload Dish Photos' : 'Contribute'}</span>
+              </button>
+            )}
 
             {isAdmin && <button
               type="button"
@@ -724,22 +904,24 @@ export default function App() {
               }`}
             >
               <Layers className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">Assets ({catalog.length})</span>
+              <span className="hidden lg:inline">{roleView === 'restaurant_owner' ? `Image Library (${catalog.length})` : `Assets (${catalog.length})`}</span>
             </button>
-            <button
-              type="button"
-              aria-label="Contributor rewards"
-              title="Contributor rewards"
-              onClick={() => setActiveTab('leaderboard')}
-              className={`min-h-10 shrink-0 px-3 sm:px-3.5 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors ${
-                activeTab === 'leaderboard'
-                  ? 'bg-emerald-700 text-white shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
-              }`}
-            >
-              <Trophy className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">Rewards</span>
-            </button>
+            {roleView !== 'restaurant_owner' && (
+              <button
+                type="button"
+                aria-label="Contributor rewards"
+                title="Contributor rewards"
+                onClick={() => setActiveTab('leaderboard')}
+                className={`min-h-10 shrink-0 px-3 sm:px-3.5 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors ${
+                  activeTab === 'leaderboard'
+                    ? 'bg-emerald-700 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+                }`}
+              >
+                <Trophy className="w-3.5 h-3.5" />
+                <span className="hidden lg:inline">Rewards</span>
+              </button>
+            )}
             {isAdmin && <button
               type="button"
               aria-label="Contributor access"
@@ -759,15 +941,24 @@ export default function App() {
               disabled={signingOut}
               className="self-end sm:self-auto sm:ml-2 min-h-10 rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
             >
-              {signingOut ? 'Signing out…' : isAdmin ? 'Sign out of owner dashboard' : 'Sign out'}
+              {signingOut ? 'Signing out…' : isAdmin ? 'Sign out (Owner)' : `Sign out (${currentContributor?.provider === 'github' ? `@${currentContributor.login}` : currentContributor?.name || 'Google'})`}
             </button>
           )}
-          {(accessState === 'required' || accessState === 'unconfigured') && (
+          {roleView === 'contributor' && !isAdmin && !currentContributor && githubConfigured && (
             <button
-              onClick={() => { setSignInModalMessage(null); setShowSignInModal(true); }}
-              className="self-end sm:self-auto sm:ml-2 min-h-10 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+              onClick={() => beginSignIn('github', githubSignInUrl)}
+              className="self-end sm:self-auto sm:ml-2 min-h-10 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 flex items-center gap-1.5"
             >
-              Sign in to contribute
+              <Github className="w-3.5 h-3.5" />
+              Sign in with GitHub
+            </button>
+          )}
+          {roleView === 'restaurant_owner' && !isAdmin && !currentContributor && googleSignInUrl && (
+            <button
+              onClick={() => beginSignIn('google', googleSignInUrl)}
+              className="self-end sm:self-auto sm:ml-2 min-h-10 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-500"
+            >
+              Sign in with Google
             </button>
           )}
         </div>
@@ -787,6 +978,52 @@ export default function App() {
             This account cannot submit images. Contact the library owner if you think this is an error.
           </div>
         )}
+        {/* TAB: RESTAURANT OWNER PLANS & WEB API */}
+        {activeTab === 'restaurant_plan' && (
+          <div className="space-y-6">
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-6 space-y-2">
+              <h2 className="text-xl font-bold text-white">Restaurant Owner Plans &amp; Web API</h2>
+              <p className="text-sm text-slate-400">
+                Upload your restaurant&apos;s dish photos (reviewed &amp; optimized by our team before going live) and fetch top-rated images for your QR menu via Web API.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+              <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 space-y-3">
+                <span className="inline-block px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-300 text-xs font-semibold">Free Tier</span>
+                <h3 className="text-lg font-bold text-white">$0 / month</h3>
+                <ul className="text-xs text-slate-400 space-y-2">
+                  <li>• Top-rated food images via Web API</li>
+                  <li>• Watermarked preview delivery</li>
+                  <li>• Edge-cached for fast QR menu loads</li>
+                </ul>
+              </div>
+              <div className="rounded-2xl border border-amber-500/50 bg-slate-900/90 p-6 space-y-3">
+                <span className="inline-block px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 text-xs font-semibold">Monthly Pro</span>
+                <h3 className="text-lg font-bold text-white">Monthly Subscription</h3>
+                <ul className="text-xs text-slate-300 space-y-2">
+                  <li>• Clean, unwatermarked high-res WebP/AVIF</li>
+                  <li>• Custom restaurant dish photo uploads</li>
+                  <li>• Priority team quality review &amp; Web API key</li>
+                </ul>
+              </div>
+              <div className="rounded-2xl border border-emerald-500/50 bg-slate-900/90 p-6 space-y-3">
+                <span className="inline-block px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-xs font-semibold">Yearly Pro</span>
+                <h3 className="text-lg font-bold text-white">Yearly Subscription</h3>
+                <ul className="text-xs text-slate-300 space-y-2">
+                  <li>• Everything in Monthly Pro (discounted annual)</li>
+                  <li>• Multi-branch QR menu CDN caching</li>
+                  <li>• Dedicated API key &amp; custom limits</li>
+                </ul>
+              </div>
+            </div>
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 space-y-3">
+              <h3 className="text-sm font-semibold text-white">Web API Endpoint (Top-Rated Images First)</h3>
+              <pre className="rounded-xl bg-slate-950 border border-slate-800 p-4 text-xs text-sky-300 overflow-x-auto">{`GET https://food-img.acropin.com/api/v1/catalog
+Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
+            </div>
+          </div>
+        )}
+
         {/* TAB 1: EXCEL-LIKE SPREADSHEET INVENTORY */}
         {activeTab === 'inventory' && (
           <InventoryExcelTable
@@ -836,6 +1073,14 @@ export default function App() {
                     Upload / Drop
                   </button>
                   <button
+                    onClick={() => setInputMode('bulk')}
+                    className={`px-3 py-1 rounded-md transition-colors ${
+                      inputMode === 'bulk' ? 'bg-slate-800 text-white font-medium' : 'text-slate-400'
+                    }`}
+                  >
+                    Bulk Upload
+                  </button>
+                  <button
                     onClick={() => setInputMode('url')}
                     className={`px-3 py-1 rounded-md transition-colors ${
                       inputMode === 'url' ? 'bg-slate-800 text-white font-medium' : 'text-slate-400'
@@ -847,8 +1092,73 @@ export default function App() {
               </div>
 
               <form onSubmit={handleProcessAndSubmit} className="space-y-5">
-                {/* File Drop Zone or URL Input */}
-                {inputMode === 'upload' ? (
+                {/* File Drop Zone, Bulk Upload, or URL Input */}
+                {inputMode === 'bulk' ? (
+                  <div className="border-2 border-dashed border-slate-800 bg-slate-950 rounded-xl p-6 text-center space-y-4">
+                    <p className="text-sm font-medium text-slate-200">
+                      Select multiple dish photos to upload together
+                    </p>
+                    <label className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer">
+                      <Upload className="w-4 h-4" />
+                      Choose Multiple Images
+                      <input
+                        type="file"
+                        accept="image/*"
+                        multiple
+                        className="hidden"
+                        onChange={(e) => setBulkFiles(Array.from(e.target.files || []))}
+                      />
+                    </label>
+                    {bulkFiles.length > 0 && (
+                      <div className="space-y-3 text-left max-w-md mx-auto">
+                        <p className="text-xs text-slate-300 font-medium">{bulkFiles.length} image(s) selected:</p>
+                        <ul className="max-h-36 overflow-y-auto space-y-1 text-xs text-slate-400 bg-slate-900 rounded-lg p-3 border border-slate-800">
+                          {bulkFiles.map((f, idx) => (
+                            <li key={`${f.name}-${idx}`} className="truncate">
+                              {idx + 1}. {f.name.replace(/\.[^.]+$/u, '').replace(/[-_]+/g, ' ')} ({(f.size / 1024).toFixed(0)} KB)
+                            </li>
+                          ))}
+                        </ul>
+                        <button
+                          type="button"
+                          disabled={isProcessing}
+                          onClick={async () => {
+                            setIsProcessing(true);
+                            setErrorMessage(null);
+                            let done = 0;
+                            try {
+                              for (const item of bulkFiles) {
+                                const fd = new FormData();
+                                fd.append('image', item);
+                                const inferredName = item.name.replace(/\.[^.]+$/u, '').replace(/[-_]+/g, ' ').trim() || 'Food Dish';
+                                fd.append('dishTitle', inferredName);
+                                fd.append('licenseType', licenseType || 'CC0-1.0');
+                                const res = await apiFetch('/api/images/upload', { method: 'POST', body: fd });
+                                if (!res.ok) {
+                                  const err = await res.json().catch(() => ({})) as { error?: string };
+                                  throw new Error(err.error || `Failed on ${item.name}`);
+                                }
+                                done += 1;
+                                setBulkProgress(`Uploaded ${done} / ${bulkFiles.length} images (sent to team review queue).`);
+                              }
+                              setBulkFiles([]);
+                              void fetchCatalog();
+                              void fetchReviewQueue();
+                            } catch (err) {
+                              setErrorMessage(err instanceof Error ? err.message : 'Bulk upload failed.');
+                            } finally {
+                              setIsProcessing(false);
+                            }
+                          }}
+                          className="w-full min-h-11 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold"
+                        >
+                          {isProcessing ? (bulkProgress || 'Uploading…') : `Upload All ${bulkFiles.length} Photos`}
+                        </button>
+                        {bulkProgress && <p className="text-xs text-emerald-300">{bulkProgress}</p>}
+                      </div>
+                    )}
+                  </div>
+                ) : inputMode === 'upload' ? (
                   <div
                     onDragOver={(e) => {
                       e.preventDefault();
@@ -1247,8 +1557,9 @@ export default function App() {
             <div className="mb-4 flex items-center gap-3 pr-8">
               <img src={chefHatLogo} alt="Acropin" className="h-10 w-10 object-contain" />
               <div>
-                <h2 id="contributor-sign-in-title" className="text-base font-semibold text-white">Sign in to contribute</h2>
-
+                <h2 id="contributor-sign-in-title" className="text-base font-semibold text-white">
+                  {roleView === 'restaurant_owner' ? 'Restaurant Owner Sign-In' : roleView === 'contributor' ? 'Contributor Sign-In' : 'Library Owner Sign-In'}
+                </h2>
               </div>
             </div>
             {signInModalMessage && <p role="alert" className="mb-3 rounded-lg border border-amber-800 bg-amber-950/40 p-3 text-xs leading-relaxed text-amber-200">{signInModalMessage}</p>}
@@ -1256,14 +1567,14 @@ export default function App() {
               <p className="text-sm text-rose-200">This account cannot submit images. Contact the library owner if you think this is an error.</p>
             ) : (
               <div className="space-y-4">
-                {googleSignInUrl && (
-                  <button onClick={() => beginSignIn('google', googleSignInUrl)} className="flex min-h-12 w-full items-center justify-center rounded-lg bg-white px-4 py-3 text-sm font-semibold text-slate-950 hover:bg-slate-100">
-                    Continue with Google
+                {roleView !== 'contributor' && googleSignInUrl && (
+                  <button onClick={() => beginSignIn('google', googleSignInUrl)} className="flex min-h-12 w-full items-center justify-center rounded-lg bg-amber-600 px-4 py-3 text-sm font-semibold text-white hover:bg-amber-500">
+                    Restaurant Owner · Continue with Google
                   </button>
                 )}
-                {githubConfigured && (
-                  <button onClick={() => beginSignIn('github', githubSignInUrl)} className="flex min-h-12 w-full items-center justify-center gap-2 rounded-lg bg-white px-4 py-3 text-sm font-semibold text-slate-950 hover:bg-slate-100">
-                    <Github className="h-4 w-4" /> Continue with GitHub
+                {roleView !== 'restaurant_owner' && githubConfigured && (
+                  <button onClick={() => beginSignIn('github', githubSignInUrl)} className="flex min-h-12 w-full items-center justify-center gap-2 rounded-lg bg-sky-600 px-4 py-3 text-sm font-semibold text-white hover:bg-sky-500">
+                    <Github className="h-4 w-4" /> Contributor · Continue with GitHub
                   </button>
                 )}
                 {!githubConfigured && !googleSignInUrl && <p className="text-sm text-amber-200">Contributor sign-in is unavailable on this deployment.</p>}

@@ -2,11 +2,13 @@
 
 import { menuImageQuality, negotiatePhotoFormat } from '../src/lib/images/delivery-policy';
 import { previewWatermark, previewWatermarkWidth } from '../src/lib/images/preview-watermark';
+import { handleDashboardApi, type DashboardEnv } from './dashboard';
 
-interface Env {
+interface Env extends DashboardEnv {
   DB: D1Database;
   FOOD_ASSETS: R2Bucket;
   IMAGES: ImagesBinding;
+  ASSETS?: Fetcher;
   API_RATE_LIMITER: DurableObjectNamespace;
   OWNER_API_KEY: string;
   IMAGE_URL_SECRET: string;
@@ -41,6 +43,8 @@ interface FoodImageRow {
   source_url: string | null;
   license_evidence_url: string | null;
   variants_json: string;
+  rating_score: number;
+  rating_count: number;
 }
 
 interface AuthenticatedClient {
@@ -286,7 +290,7 @@ async function handleCatalogRequest(request: Request, env: Env, client: Authenti
   if (slug && !slugIsValid(slug)) return json({ error: 'Invalid food image slug.' }, 400);
 
   const canonicalDishId = (url.searchParams.get('dishId') ?? '').trim().slice(0, 100);
-  let query = `SELECT slug, dish_name, canonical_dish_id, category, creator, tags_json, license, attribution, source_url, license_evidence_url, variants_json
+  let query = `SELECT slug, dish_name, canonical_dish_id, category, creator, tags_json, license, attribution, source_url, license_evidence_url, variants_json, rating_score, rating_count
     FROM food_images WHERE approval_status = 'approved'`;
   const bindings: (string | number)[] = [];
   if (slug) {
@@ -306,7 +310,7 @@ async function handleCatalogRequest(request: Request, env: Env, client: Authenti
     const pattern = `%${search}%`;
     bindings.push(pattern, pattern, pattern);
   }
-  query += ' ORDER BY dish_name LIMIT ? OFFSET ?';
+  query += ' ORDER BY rating_score DESC, dish_name LIMIT ? OFFSET ?';
   bindings.push(limit + 1, offset);
 
   const results = await env.DB.prepare(query).bind(...bindings).all<FoodImageRow>();
@@ -438,7 +442,7 @@ async function handleSignedImage(request: Request, env: Env, url: URL, context: 
     if (!object?.body) return json({ error: 'Image file is missing from storage.' }, 404);
     const headers = {
       ...corsHeaders(),
-      'Cache-Control': 'public, max-age=300',
+      'Cache-Control': 'public, max-age=3600, s-maxage=86400',
       'X-Content-Type-Options': 'nosniff',
       'Cross-Origin-Resource-Policy': 'cross-origin',
       'X-Acropin-Watermarked': String(watermarked),
@@ -813,7 +817,19 @@ export class ApiKeyRateLimiter {
 export default {
   async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    if (!url.pathname.startsWith('/api/v1/')) return json({ error: 'This host serves the Acropin Food Images API only.' }, 404);
+    if (!url.pathname.startsWith('/api/')) {
+      if (env.ASSETS) return env.ASSETS.fetch(request);
+      return json({ error: 'Static assets are not configured.' }, 404);
+    }
+    if (!url.pathname.startsWith('/api/v1/')) {
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders() });
+      try {
+        return await handleDashboardApi(request, env, url);
+      } catch (error) {
+        console.error('Acropin dashboard API request failed:', error);
+        return json({ error: 'Internal API error.' }, 500);
+      }
+    }
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders() });
 
     try {
@@ -830,6 +846,29 @@ export default {
       if (url.pathname.startsWith('/api/v1/admin/')) return await handleAdmin(request, env, url);
 
       if (url.pathname === '/api/v1/catalog' || url.pathname.startsWith('/api/v1/catalog/')) {
+        const rateMatch = /^\/api\/v1\/catalog\/([a-z0-9]+(?:-[a-z0-9]+)*)\/rate$/u.exec(url.pathname);
+        if (rateMatch && request.method === 'POST') {
+          const client = await authenticate(request, env);
+          if (!client) return json({ error: 'API access requires an approved key.', contact: env.ACCESS_CONTACT_URL }, 401);
+          const limitResponse = await enforceCustomerLimit(client, env);
+          if (limitResponse) return limitResponse;
+          const body = (await request.json().catch(() => ({}))) as { rating?: unknown };
+          const rating = Number(body.rating);
+          if (!Number.isFinite(rating) || rating < 1 || rating > 5) {
+            return json({ error: 'rating must be a number between 1 and 5.' }, 400);
+          }
+          const updated = await env.DB.prepare(
+            `UPDATE food_images
+             SET rating_score = ((rating_score * rating_count) + ?) / (rating_count + 1),
+                 rating_count = rating_count + 1,
+                 updated_at = ?
+             WHERE slug = ? AND approval_status = 'approved'`
+          ).bind(rating, new Date().toISOString(), rateMatch[1]).run();
+          if (!updated.meta.changes) return json({ error: 'Food image not found.' }, 404);
+          const row = await env.DB.prepare('SELECT slug, rating_score, rating_count FROM food_images WHERE slug = ? LIMIT 1')
+            .bind(rateMatch[1]).first<{ slug: string; rating_score: number; rating_count: number }>();
+          return json({ success: true, slug: rateMatch[1], ratingScore: row?.rating_score ?? rating, ratingCount: row?.rating_count ?? 1 });
+        }
         if (request.method !== 'GET') return json({ error: 'Method not allowed.' }, 405, { Allow: 'GET, OPTIONS' });
         const client = await authenticate(request, env);
         if (!client) return json({ error: 'API access requires an approved key. Contact the owner to request access.', contact: env.ACCESS_CONTACT_URL }, 401);

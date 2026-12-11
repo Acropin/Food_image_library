@@ -42,6 +42,6 @@ Approved images earn points. Pending, rejected, revoked, or duplicate submission
 
 Create a **Web application** OAuth client in [Google Auth Platform](https://console.cloud.google.com/auth/clients). Register `https://food-img.acropin.com/api/auth/google/callback` as the authorized redirect URI. For local testing, register `http://localhost:3000/api/auth/google/callback` on the development client.
 
-Add `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, and `GOOGLE_OAUTH_CALLBACK_URL` to the **Vercel** project and redeploy. The website needs its existing private Blob store and a session signing secret (`CONTRIBUTOR_SESSION_SECRET` or the existing `GITHUB_SESSION_SECRET`). Keep the OAuth secret in server-side settings.
+Add `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, and `GOOGLE_OAUTH_CALLBACK_URL` as Cloudflare Worker secrets (`wrangler secret put`) and redeploy. The website uses Cloudflare D1, R2 (`FOOD_ASSETS`), and a session signing secret (`CONTRIBUTOR_SESSION_SECRET` or `GITHUB_SESSION_SECRET`). Keep the OAuth secret in server-side settings.
 
-Google and GitHub accounts have separate contributor identities. Both can submit photos for review. Owner access still uses the existing dashboard access code or configured GitHub owner account.
+Contributors sign in with GitHub, restaurant owners sign in with Google, and visitors can browse the public approved catalog without signing in.

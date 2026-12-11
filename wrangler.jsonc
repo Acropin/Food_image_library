@@ -3,8 +3,21 @@
   "name": "acropin-food-api",
   "main": "cloudflare/worker.ts",
   "account_id": "277e9a5ff18c63bed6e324cf7aa313e5",
+  "workers_dev": true,
+  "routes": [
+    {
+      "pattern": "food-img.acropin.com",
+      "custom_domain": true
+    }
+  ],
   "compatibility_date": "2026-10-23",
   "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
   "images": {
     "binding": "IMAGES"
   },

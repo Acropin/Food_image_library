@@ -36,3 +36,9 @@ CREATE INDEX IF NOT EXISTS food_images_approved_category_name
 
 CREATE INDEX IF NOT EXISTS food_images_approved_dish_id
   ON food_images (approval_status, canonical_dish_id);
+
+CREATE TABLE IF NOT EXISTS app_kv (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
