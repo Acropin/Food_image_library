@@ -267,13 +267,22 @@ export default function App() {
         setSignInModalMessage(null);
         if (status.contributor?.accessStatus === 'active' || status.administrator) {
           const account = status.contributor;
+          const isActualContributor = (account?.contributionCount ?? 0) > 0;
           const role = status.administrator
             ? 'library owner'
             : account?.provider === 'google'
               ? 'restaurant owner'
-              : 'contributor';
+              : isActualContributor
+                ? 'contributor'
+                : 'GitHub member';
           const name = account?.provider === 'github' ? `@${account.login}` : account?.name;
-          setAuthNotice(`Signed in as ${role}${name ? ` · ${name}` : ''}.`);
+          setAuthNotice(
+            `Signed in as ${role}${name ? ` · ${name}` : ''}.${
+              !status.administrator && account?.provider !== 'google' && !isActualContributor
+                ? ' Submit your first dish photo to become a Contributor.'
+                : ''
+            }`
+          );
         } else if (status.contributor?.accessStatus === 'blocked') {
           setAuthNotice('This account is blocked from submitting images. Contact the library owner for help.');
         }
@@ -967,7 +976,13 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <h1 className="font-bold text-base text-slate-100 tracking-tight">Acropin</h1>
                 <span className="hidden sm:inline px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[10px] font-mono font-semibold">
-                  {roleView === 'restaurant_owner' ? 'Restaurant Owner' : roleView === 'contributor' ? 'Contributor' : 'Visitor'}
+                  {isAdmin
+                    ? 'Library Owner'
+                    : roleView === 'restaurant_owner'
+                      ? 'Restaurant Owner'
+                      : roleView === 'contributor'
+                        ? ((currentContributor?.contributionCount ?? 0) > 0 ? 'Contributor' : 'GitHub Member')
+                        : 'Visitor'}
                 </span>
               </div>
               <p className="hidden md:block truncate text-xs text-slate-400">

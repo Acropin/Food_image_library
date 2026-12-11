@@ -37,6 +37,7 @@ export interface DashboardEnv {
   GOOGLE_OAUTH_CLIENT_ID?: string;
   GOOGLE_OAUTH_CLIENT_SECRET?: string;
   GOOGLE_OAUTH_CALLBACK_URL?: string;
+  GOOGLE_OWNER_EMAIL?: string;
   GEMINI_API_KEY?: string;
   CONTRIBUTOR_DAILY_LIMIT?: string;
   RAZORPAY_KEY_ID?: string;
@@ -100,10 +101,25 @@ function adminToken(env: DashboardEnv): string {
   return (env.ADMIN_API_TOKEN || env.OWNER_API_KEY || '').trim();
 }
 
-function isGitHubOwner(profile: ContributorProfile | undefined, env: DashboardEnv): boolean {
-  if (!profile || !profile.githubId) return false;
-  const ownerId = (env.GITHUB_OWNER_ID || DEFAULT_GITHUB_OWNER_ID).trim();
-  return profile.githubId === ownerId;
+type StoredContributorProfile = ContributorProfile & { email?: string };
+
+function isGitHubOwner(profile: StoredContributorProfile | undefined, env: DashboardEnv): boolean {
+  if (!profile) return false;
+  if (profile.githubId) {
+    const ownerId = (env.GITHUB_OWNER_ID || DEFAULT_GITHUB_OWNER_ID).trim();
+    return Boolean(ownerId) && profile.githubId === ownerId;
+  }
+  if (profile.id.startsWith('google_') && profile.email) {
+    const ownerEmail = (env.GOOGLE_OWNER_EMAIL || '').trim().toLowerCase();
+    return Boolean(ownerEmail) && safeEqual(profile.email.trim().toLowerCase(), ownerEmail);
+  }
+  return false;
+}
+
+function countUserContributions(profile: StoredContributorProfile, catalog: ImageAsset[]): number {
+  return catalog.filter(
+    (asset) => asset.contributorId === profile.id || (Boolean(profile.githubId) && asset.contributorGitHub === profile.login)
+  ).length;
 }
 
 function publicContributor(profile: ContributorProfile) {
@@ -148,11 +164,11 @@ async function writeKvJson<T>(env: DashboardEnv, key: string, value: T): Promise
     .run();
 }
 
-async function listContributors(env: DashboardEnv): Promise<ContributorProfile[]> {
-  return await readKvJson<ContributorProfile[]>(env, CONTRIBUTORS_KV_KEY, []);
+async function listContributors(env: DashboardEnv): Promise<StoredContributorProfile[]> {
+  return await readKvJson<StoredContributorProfile[]>(env, CONTRIBUTORS_KV_KEY, []);
 }
 
-async function getContributorById(env: DashboardEnv, id: string): Promise<ContributorProfile | undefined> {
+async function getContributorById(env: DashboardEnv, id: string): Promise<StoredContributorProfile | undefined> {
   const all = await listContributors(env);
   return all.find((c) => c.id === id);
 }
@@ -164,16 +180,18 @@ async function upsertContributor(
     githubId?: string;
     login: string;
     name?: string;
+    email?: string;
     avatarUrl: string;
     profileUrl: string;
   }
-): Promise<ContributorProfile> {
+): Promise<StoredContributorProfile> {
   const all = await listContributors(env);
   const now = new Date().toISOString();
   const existing = all.find((c) => c.id === input.id);
   if (existing) {
     existing.login = input.login;
     existing.name = input.name;
+    if (input.email) existing.email = input.email;
     existing.avatarUrl = input.avatarUrl;
     existing.profileUrl = input.profileUrl;
     existing.updatedAt = now;
@@ -181,11 +199,12 @@ async function upsertContributor(
     await writeKvJson(env, CONTRIBUTORS_KV_KEY, all);
     return existing;
   }
-  const created: ContributorProfile = {
+  const created: StoredContributorProfile = {
     id: input.id,
     githubId: input.githubId,
     login: input.login,
     name: input.name,
+    email: input.email,
     avatarUrl: input.avatarUrl,
     profileUrl: input.profileUrl,
     accessStatus: 'active',
@@ -363,6 +382,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const supplied = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
     const validToken = Boolean(expected) && safeEqual(supplied, expected);
     const contributor = await getSessionContributor(request, env);
+    const catalog = contributor ? await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []) : [];
+    const contributionCount = contributor ? countUserContributions(contributor, catalog) : 0;
     const adminAuthenticated = validToken || isGitHubOwner(contributor, env);
     const github = getGitHubConfig(env, url);
     const google = getGoogleConfig(env, url);
@@ -373,11 +394,12 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         authenticated: adminAuthenticated || contributor?.accessStatus === 'active',
         administrator: adminAuthenticated,
         administratorTokenAccepted: validToken,
+        isContributor: contributionCount > 0,
         githubConfigured: github.configured,
         githubSignInUrl: github.configured ? new URL('/api/auth/github', github.callbackUrl).href : null,
         googleSignInUrl: google.configured ? new URL('/api/auth/google', google.callbackUrl).href : null,
         dailyContributionLimit: contributorDailyLimit(env),
-        contributor: contributor ? publicContributor(contributor) : null,
+        contributor: contributor ? { ...publicContributor(contributor), contributionCount } : null,
       },
       200,
       { 'Cache-Control': 'private, no-store' }
@@ -547,6 +569,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         id: `google_${subHash}`,
         login,
         name: typeof user.name === 'string' ? user.name : undefined,
+        email,
         avatarUrl: typeof user.picture === 'string' ? user.picture : '',
         profileUrl: '',
       });
@@ -612,10 +635,17 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   if (accessOrResponse instanceof Response) return accessOrResponse;
   const access = accessOrResponse;
 
-  // Admin contributors
+  // Admin contributors (only users who have actually made at least 1 contribution)
   if (pathname === '/api/admin/contributors' && method === 'GET') {
     if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
-    return json({ contributors: (await listContributors(env)).map(publicContributor) });
+    const [allContributors, catalog] = await Promise.all([
+      listContributors(env),
+      readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []),
+    ]);
+    const actualContributors = allContributors
+      .map((c) => ({ ...publicContributor(c), contributionCount: countUserContributions(c, catalog) }))
+      .filter((c) => c.contributionCount > 0);
+    return json({ contributors: actualContributors });
   }
   const contributorAccessMatch = /^\/api\/admin\/contributors\/([^/]+)\/access$/u.exec(pathname);
   if (contributorAccessMatch && method === 'PATCH') {
