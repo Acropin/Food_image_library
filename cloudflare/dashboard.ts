@@ -38,7 +38,6 @@ export interface DashboardEnv {
   GOOGLE_OAUTH_CLIENT_SECRET?: string;
   GOOGLE_OAUTH_CALLBACK_URL?: string;
   GOOGLE_OWNER_EMAIL?: string;
-  GEMINI_API_KEY?: string;
   CONTRIBUTOR_DAILY_LIMIT?: string;
   RAZORPAY_KEY_ID?: string;
   RAZORPAY_KEY_SECRET?: string;

@@ -26,7 +26,6 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
-    "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vercel/blob": "^2.3.0",
     "@vitejs/plugin-react": "^6.1.1",
@@ -58,7 +57,6 @@
   },
   "allowScripts": {
     "esbuild@0.28.2": true,
-    "protobufjs": false,
-    "@google/genai": false
+    "protobufjs": false
   }
 }
