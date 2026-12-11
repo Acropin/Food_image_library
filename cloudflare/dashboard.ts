@@ -39,6 +39,9 @@ export interface DashboardEnv {
   GOOGLE_OAUTH_CALLBACK_URL?: string;
   GEMINI_API_KEY?: string;
   CONTRIBUTOR_DAILY_LIMIT?: string;
+  RAZORPAY_KEY_ID?: string;
+  RAZORPAY_KEY_SECRET?: string;
+  RAZORPAY_WEBHOOK_SECRET?: string;
 }
 
 const SESSION_COOKIE = 'acropin_github_session';
@@ -274,10 +277,10 @@ function computeDatasetStatus(approved: ImageAsset[], pending: ImageAsset[]) {
 
 function isAllowedContributorRequest(request: Request, pathname: string): boolean {
   const method = request.method.toUpperCase();
-  if (method === 'GET' && ['/api/dataset/targets', '/api/menu-tasks', '/api/images/catalog', '/api/canonical-dishes', '/api/contributors/leaderboard'].includes(pathname)) {
+  if (method === 'GET' && ['/api/dataset/targets', '/api/menu-tasks', '/api/images/catalog', '/api/canonical-dishes', '/api/contributors/leaderboard', '/api/restaurant/billing'].includes(pathname)) {
     return true;
   }
-  if (method === 'POST' && ['/api/images/upload', '/api/images/process-url', '/api/ml/inspect'].includes(pathname)) {
+  if (method === 'POST' && ['/api/images/upload', '/api/images/process-url', '/api/ml/inspect', '/api/dataset/targets/import', '/api/dataset/targets/add', '/api/restaurant/api-key/free', '/api/restaurant/checkout/order', '/api/restaurant/checkout/verify'].includes(pathname)) {
     return true;
   }
   return false;
@@ -736,20 +739,31 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const dishTitle = String(form.get('dishTitle') || form.get('dishName') || '').trim();
     if (!dishTitle) return json({ error: 'Dish name is required.' }, 400);
 
-    const stream = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(rawBytes)); c.close(); } });
-    const transformed = await env.IMAGES.input(stream)
-      .transform({ width: 1600, height: 1600, fit: 'scale-down' })
-      .output({ format: 'image/webp', quality: 85 });
-    const webpBytes = await new Response(transformed.image()).arrayBuffer();
-    const info = await env.IMAGES.info(new ReadableStream({ start(c) { c.enqueue(new Uint8Array(webpBytes)); c.close(); } })).catch(() => null);
-    const width = info && 'width' in info ? info.width : 1200;
-    const height = info && 'height' in info ? info.height : 900;
+    let webpBytes = rawBytes;
+    let width = 1200;
+    let height = 900;
+    let format: 'webp' | 'jpeg' | 'png' = 'webp';
+    try {
+      const stream = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(rawBytes)); c.close(); } });
+      const transformed = await env.IMAGES.input(stream)
+        .transform({ width: 1600, height: 1600, fit: 'scale-down' })
+        .output({ format: 'image/webp', quality: 85 });
+      webpBytes = await new Response(transformed.image()).arrayBuffer();
+      const info = await env.IMAGES.info(new ReadableStream({ start(c) { c.enqueue(new Uint8Array(webpBytes)); c.close(); } })).catch(() => null);
+      if (info && 'width' in info) {
+        width = info.width;
+        height = info.height;
+      }
+    } catch {
+      const mime = file.type.toLowerCase();
+      format = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpeg';
+    }
 
     const sha256Hash = createHash('sha256').update(new Uint8Array(webpBytes)).digest('hex');
     const assetId = crypto.randomUUID().replace(/-/g, '').slice(0, 16);
-    const storageKey = `food-assets/${assetId}/v1/480.webp`;
+    const storageKey = `food-assets/${assetId}/v1/480.${format}`;
     await env.FOOD_ASSETS.put(storageKey, webpBytes, {
-      httpMetadata: { contentType: 'image/webp', cacheControl: 'public, max-age=31536000, immutable' },
+      httpMetadata: { contentType: `image/${format}`, cacheControl: 'public, max-age=31536000, immutable' },
     });
 
     const match = matchCanonicalDish(dishTitle);
@@ -861,10 +875,12 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     }
     const existing = await readKvJson<DatasetTargetItem[]>(env, TARGETS_KV_KEY, []);
     const merged = [...existing];
+    const seenSlugs = new Set(existing.map((item) => item.universalSlug));
     let addedCount = 0;
     for (const row of imported) {
       const slug = toUniversalFoodName(row.name).universalName;
-      if (!merged.some((item) => item.universalSlug === slug)) {
+      if (!seenSlugs.has(slug)) {
+        seenSlugs.add(slug);
         addedCount += 1;
         merged.push({
           id: crypto.randomUUID(),
@@ -1029,6 +1045,210 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     }
     await writeKvJson(env, RESTAURANTS_KV_KEY, list);
     return json({ item });
+  }
+
+  // Restaurant Billing & Razorpay Checkout + API Key Provisioning
+  const sha256Hex = (value: string) => createHash('sha256').update(value).digest('hex');
+
+  interface OwnerBillingRecord {
+    keyId: string;
+    keyPrefix: string;
+    plan: 'free' | 'monthly' | 'yearly';
+    subscriptionExpiresAt: number | null;
+    lastPaymentId?: string;
+    updatedAt: string;
+  }
+
+  const issueOrUpgradeOwnerKey = async (
+    ownerId: string,
+    ownerLabel: string,
+    plan: 'free' | 'monthly' | 'yearly',
+    paymentId?: string,
+    forceRotate = false,
+  ): Promise<{ apiKey: string | null; billing: OwnerBillingRecord }> => {
+    const kvKey = `restaurant-billing:${ownerId}`;
+    const existing = await readKvJson<OwnerBillingRecord | null>(env, kvKey, null);
+    const durationMs = plan === 'yearly' ? 365 * 86_400_000 : plan === 'monthly' ? 30 * 86_400_000 : 0;
+    const subscriptionExpiresAt = durationMs > 0 ? Date.now() + durationMs : null;
+
+    if (existing && !forceRotate) {
+      const row = await env.DB.prepare('SELECT id FROM api_keys WHERE id = ? AND revoked_at IS NULL LIMIT 1')
+        .bind(existing.keyId)
+        .first<{ id: string }>();
+      if (row) {
+        if (subscriptionExpiresAt !== null) {
+          await env.DB.prepare('UPDATE api_keys SET subscription_expires_at = ? WHERE id = ?')
+            .bind(subscriptionExpiresAt, row.id)
+            .run();
+        }
+        const nextBilling: OwnerBillingRecord = {
+          ...existing,
+          plan: plan === 'free' && existing.plan !== 'free' ? existing.plan : plan,
+          subscriptionExpiresAt: subscriptionExpiresAt ?? existing.subscriptionExpiresAt,
+          lastPaymentId: paymentId || existing.lastPaymentId,
+          updatedAt: new Date().toISOString(),
+        };
+        await writeKvJson(env, kvKey, nextBilling);
+        return { apiKey: null, billing: nextBilling };
+      }
+    }
+
+    if (existing && forceRotate) {
+      await env.DB.prepare('UPDATE api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+        .bind(new Date().toISOString(), existing.keyId)
+        .run();
+    }
+
+    const keyId = crypto.randomUUID();
+    const rawKey = `acropin_live_${randomBytes(24).toString('hex')}`;
+    const keyHash = sha256Hex(rawKey);
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      'INSERT INTO api_keys (id, key_hash, label, requests_per_minute, requests_per_day, created_at, subscription_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    ).bind(keyId, keyHash, ownerLabel.slice(0, 80), 120, 5000, nowIso, subscriptionExpiresAt).run();
+
+    const nextBilling: OwnerBillingRecord = {
+      keyId,
+      keyPrefix: `${rawKey.slice(0, 16)}...`,
+      plan,
+      subscriptionExpiresAt,
+      lastPaymentId: paymentId,
+      updatedAt: nowIso,
+    };
+    await writeKvJson(env, kvKey, nextBilling);
+    return { apiKey: rawKey, billing: nextBilling };
+  };
+
+  if (pathname === '/api/restaurant/billing' && method === 'GET') {
+    const access = await resolveAccess(request, env);
+    if (access instanceof Response) return access;
+    const ownerId = access.role === 'contributor' ? access.profile.id : 'admin_owner';
+    const billing = await readKvJson<OwnerBillingRecord | null>(env, `restaurant-billing:${ownerId}`, null);
+    return json({
+      razorpayConfigured: Boolean(env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET),
+      razorpayKeyId: env.RAZORPAY_KEY_ID || null,
+      plans: { monthlyInr: 199, yearlyInr: 1999 },
+      billing,
+    });
+  }
+
+  if (pathname === '/api/restaurant/api-key/free' && method === 'POST') {
+    const access = await resolveAccess(request, env);
+    if (access instanceof Response) return access;
+    const body = (await request.json().catch(() => ({}))) as { rotate?: boolean };
+    const ownerId = access.role === 'contributor' ? access.profile.id : 'admin_owner';
+    const profile = access.role === 'contributor' ? await getContributorById(env, access.profile.id) : undefined;
+    const ownerLabel = profile
+      ? `restaurant:${profile.login}`
+      : 'restaurant:admin_owner';
+    const result = await issueOrUpgradeOwnerKey(ownerId, ownerLabel, 'free', undefined, Boolean(body.rotate));
+    return json(result, 201);
+  }
+
+  if (pathname === '/api/restaurant/checkout/order' && method === 'POST') {
+    const access = await resolveAccess(request, env);
+    if (access instanceof Response) return access;
+    if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) {
+      return json({
+        error: 'Razorpay API keys are not configured on Cloudflare Worker yet.',
+        code: 'RAZORPAY_NOT_CONFIGURED',
+      }, 503);
+    }
+    const body = (await request.json().catch(() => ({}))) as { plan?: string };
+    const plan = body.plan === 'yearly' ? 'yearly' : body.plan === 'monthly' ? 'monthly' : null;
+    if (!plan) return json({ error: 'Invalid subscription plan.' }, 400);
+
+    const amountPaise = plan === 'yearly' ? 199_900 : 19_900;
+    const ownerId = access.role === 'contributor' ? access.profile.id : 'admin_owner';
+    const profile = access.role === 'contributor' ? await getContributorById(env, access.profile.id) : undefined;
+    const receipt = `acr_${Date.now()}_${randomBytes(4).toString('hex')}`;
+    const authHeader = `Basic ${Buffer.from(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`).toString('base64')}`;
+
+    const orderRes = await fetch('https://api.razorpay.com/v1/orders', {
+      method: 'POST',
+      headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        amount: amountPaise,
+        currency: 'INR',
+        receipt,
+        notes: { ownerId, plan },
+      }),
+    });
+    const orderData = (await orderRes.json().catch(() => ({}))) as { id?: string; amount?: number; currency?: string; error?: { description?: string } };
+    if (!orderRes.ok || !orderData.id) {
+      return json({ error: orderData.error?.description || 'Failed to create Razorpay order.' }, 502);
+    }
+    return json({
+      orderId: orderData.id,
+      amount: orderData.amount ?? amountPaise,
+      currency: orderData.currency ?? 'INR',
+      keyId: env.RAZORPAY_KEY_ID,
+      plan,
+      prefill: {
+        name: profile ? (profile.name || profile.login || '') : 'Acropin Owner',
+        email: '',
+      },
+    });
+  }
+
+  if (pathname === '/api/restaurant/checkout/verify' && method === 'POST') {
+    const access = await resolveAccess(request, env);
+    if (access instanceof Response) return access;
+    if (!env.RAZORPAY_KEY_SECRET) {
+      return json({ error: 'Razorpay is not configured.' }, 503);
+    }
+    const body = (await request.json().catch(() => ({}))) as {
+      razorpay_order_id?: string;
+      razorpay_payment_id?: string;
+      razorpay_signature?: string;
+      plan?: string;
+    };
+    const orderId = String(body.razorpay_order_id || '');
+    const paymentId = String(body.razorpay_payment_id || '');
+    const signature = String(body.razorpay_signature || '');
+    const plan = body.plan === 'yearly' ? 'yearly' : body.plan === 'monthly' ? 'monthly' : null;
+    if (!orderId || !paymentId || !signature || !plan) {
+      return json({ error: 'Missing Razorpay verification fields.' }, 400);
+    }
+    const expected = createHmac('sha256', env.RAZORPAY_KEY_SECRET)
+      .update(`${orderId}|${paymentId}`)
+      .digest('hex');
+    if (!safeEqual(expected, signature)) {
+      return json({ error: 'Invalid Razorpay payment signature.' }, 403);
+    }
+
+    const ownerId = access.role === 'contributor' ? access.profile.id : 'admin_owner';
+    const profile = access.role === 'contributor' ? await getContributorById(env, access.profile.id) : undefined;
+    const ownerLabel = profile
+      ? `restaurant:${profile.login}`
+      : 'restaurant:admin_owner';
+    const result = await issueOrUpgradeOwnerKey(ownerId, ownerLabel, plan, paymentId, false);
+    return json({ verified: true, ...result });
+  }
+
+  if (pathname === '/api/webhooks/razorpay' && method === 'POST') {
+    if (!env.RAZORPAY_WEBHOOK_SECRET) {
+      return json({ error: 'Razorpay webhook secret not configured.' }, 503);
+    }
+    const signature = request.headers.get('X-Razorpay-Signature') || '';
+    const rawBody = await request.text();
+    const expected = createHmac('sha256', env.RAZORPAY_WEBHOOK_SECRET).update(rawBody).digest('hex');
+    if (!signature || !safeEqual(expected, signature)) {
+      return json({ error: 'Invalid webhook signature.' }, 403);
+    }
+    const event = JSON.parse(rawBody) as {
+      event?: string;
+      payload?: { payment?: { entity?: { id?: string; notes?: { ownerId?: string; plan?: string } } } };
+    };
+    if (event.event === 'payment.captured' || event.event === 'order.paid') {
+      const entity = event.payload?.payment?.entity;
+      const ownerId = entity?.notes?.ownerId;
+      const plan = entity?.notes?.plan === 'yearly' ? 'yearly' : entity?.notes?.plan === 'monthly' ? 'monthly' : null;
+      if (ownerId && plan) {
+        await issueOrUpgradeOwnerKey(ownerId, `restaurant:${ownerId}`, plan, entity?.id, false);
+      }
+    }
+    return json({ received: true });
   }
 
   return json({ error: `API route not found: ${method} ${pathname}` }, 404);

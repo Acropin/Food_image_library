@@ -144,8 +144,9 @@ export default function App() {
   const [filePreview, setFilePreview] = useState<string | null>(null);
   const [imageUrl, setImageUrl] = useState<string>('');
 
-  // Dish identity always comes from the imported menu inventory.
+  // Dish identity comes from the imported menu inventory or a custom dish name.
   const [selectedTargetId, setSelectedTargetId] = useState('');
+  const [customDishName, setCustomDishName] = useState('');
 
   // Contributor and rights metadata
   const [contributorGitHub, setContributorGitHub] = useState<string>(readContributorGitHub);
@@ -163,8 +164,22 @@ export default function App() {
   const [datasetData, setDatasetData] = useState<DatasetResponse | null>(null);
   const [isLoadingDataset, setIsLoadingDataset] = useState<boolean>(false);
   const selectedTarget = datasetData?.rows.find((row) => row.id === selectedTargetId);
-  const dishTitle = selectedTarget?.name ?? '';
-  const universalSlug = selectedTarget?.universalSlug ?? '';
+  const dishTitle = selectedTarget?.name ?? customDishName.trim();
+  const universalSlug = selectedTarget?.universalSlug ?? (dishTitle ? dishTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') : '');
+
+  // Restaurant Billing & Razorpay Checkout state
+  const [billingInfo, setBillingInfo] = useState<{
+    razorpayConfigured: boolean;
+    billing: {
+      keyPrefix: string;
+      plan: 'free' | 'monthly' | 'yearly';
+      subscriptionExpiresAt: number | null;
+      lastPaymentId?: string;
+    } | null;
+  } | null>(null);
+  const [checkoutBusy, setCheckoutBusy] = useState<'free' | 'monthly' | 'yearly' | null>(null);
+  const [checkoutNotice, setCheckoutNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [issuedApiKey, setIssuedApiKey] = useState<string | null>(null);
 
   // Review Queue state
   const [pendingAssets, setPendingAssets] = useState<ImageAsset[]>([]);
@@ -439,8 +454,8 @@ export default function App() {
       setErrorMessage('Please enter an image URL.');
       return;
     }
-    if (!selectedTarget || selectedTarget.status !== 'missing') {
-      setErrorMessage('Choose a missing dish from the imported menu inventory first.');
+    if (!dishTitle) {
+      setErrorMessage('Select a dish from the menu list or enter a dish name.');
       return;
     }
     if (!licenseType || !rightsAttested) {
@@ -624,6 +639,156 @@ export default function App() {
   const beginSignIn = (_provider: 'github' | 'google', url: string) => {
     setSignInModalMessage(null);
     window.location.assign(url);
+  };
+
+  const fetchBilling = useCallback(async () => {
+    if (accessState !== 'authenticated') return;
+    try {
+      const res = await apiFetch('/api/restaurant/billing', { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        setBillingInfo(data);
+      }
+    } catch {
+      // Ignore transient billing fetch errors.
+    }
+  }, [accessState]);
+
+  useEffect(() => {
+    if (activeTab === 'restaurant_plan' && accessState === 'authenticated') {
+      void fetchBilling();
+    }
+  }, [activeTab, accessState, fetchBilling]);
+
+  const loadRazorpayScript = (): Promise<boolean> => {
+    if (typeof window !== 'undefined' && (window as unknown as { Razorpay?: unknown }).Razorpay) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      const script = document.createElement('script');
+      script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+      script.async = true;
+      script.onload = () => resolve(true);
+      script.onerror = () => resolve(false);
+      document.body.appendChild(script);
+    });
+  };
+
+  const handleSelectPlan = async (plan: 'free' | 'monthly' | 'yearly') => {
+    setCheckoutNotice(null);
+    if (accessState !== 'authenticated') {
+      setSignInModalMessage('Sign in with Google first to activate your Restaurant API key or subscribe.');
+      setShowSignInModal(true);
+      return;
+    }
+
+    setCheckoutBusy(plan);
+    try {
+      if (plan === 'free') {
+        const res = await apiFetch('/api/restaurant/api-key/free', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rotate: false }),
+        });
+        const data = await res.json().catch(() => ({})) as { apiKey?: string | null; billing?: typeof billingInfo extends { billing: infer B } | null ? B : never; error?: string };
+        if (!res.ok) throw new Error(data.error || 'Could not generate Free Tier API key.');
+        if (data.apiKey) setIssuedApiKey(data.apiKey);
+        if (data.billing) {
+          setBillingInfo((prev) => ({ razorpayConfigured: prev?.razorpayConfigured ?? false, billing: data.billing! }));
+        }
+        setCheckoutNotice({
+          type: 'success',
+          text: data.apiKey
+            ? 'Free Tier API key generated! Copy and save it below.'
+            : `Your Free Tier API key (${data.billing?.keyPrefix || 'active'}) is already active.`,
+        });
+        return;
+      }
+
+      const orderRes = await apiFetch('/api/restaurant/checkout/order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plan }),
+      });
+      const orderData = await orderRes.json().catch(() => ({})) as {
+        orderId?: string;
+        amount?: number;
+        currency?: string;
+        keyId?: string;
+        prefill?: { name?: string; email?: string };
+        code?: string;
+        error?: string;
+      };
+      if (!orderRes.ok) {
+        if (orderData.code === 'RAZORPAY_NOT_CONFIGURED') {
+          throw new Error('Razorpay keys (RAZORPAY_KEY_ID & RAZORPAY_KEY_SECRET) are not uploaded to Cloudflare Worker yet.');
+        }
+        throw new Error(orderData.error || 'Could not start Razorpay checkout.');
+      }
+
+      const loaded = await loadRazorpayScript();
+      if (!loaded) {
+        throw new Error('Could not load Razorpay Checkout script. Check your network and try again.');
+      }
+
+      const RazorpayCtor = (window as unknown as {
+        Razorpay: new (options: Record<string, unknown>) => { open: () => void };
+      }).Razorpay;
+
+      const rzp = new RazorpayCtor({
+        key: orderData.keyId,
+        amount: orderData.amount,
+        currency: orderData.currency || 'INR',
+        name: 'Acropin Food Image API',
+        description: plan === 'yearly' ? 'Yearly Pro Plan (₹1,999/year)' : 'Monthly Pro Plan (₹199/month)',
+        order_id: orderData.orderId,
+        prefill: orderData.prefill,
+        theme: { color: plan === 'yearly' ? '#10b981' : '#f59e0b' },
+        handler: async (response: {
+          razorpay_order_id: string;
+          razorpay_payment_id: string;
+          razorpay_signature: string;
+        }) => {
+          try {
+            const verifyRes = await apiFetch('/api/restaurant/checkout/verify', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ...response, plan }),
+            });
+            const verifyData = await verifyRes.json().catch(() => ({})) as {
+              verified?: boolean;
+              apiKey?: string | null;
+              billing?: { keyPrefix: string; plan: 'free' | 'monthly' | 'yearly'; subscriptionExpiresAt: number | null; lastPaymentId?: string };
+              error?: string;
+            };
+            if (!verifyRes.ok || !verifyData.verified) {
+              throw new Error(verifyData.error || 'Payment verification failed.');
+            }
+            if (verifyData.apiKey) setIssuedApiKey(verifyData.apiKey);
+            if (verifyData.billing) {
+              setBillingInfo((prev) => ({ razorpayConfigured: prev?.razorpayConfigured ?? true, billing: verifyData.billing! }));
+            }
+            setCheckoutNotice({
+              type: 'success',
+              text: `${plan === 'yearly' ? 'Yearly Pro' : 'Monthly Pro'} activated! Clean unwatermarked WebP/AVIF delivery is now live on your API key.`,
+            });
+          } catch (err) {
+            setCheckoutNotice({
+              type: 'error',
+              text: err instanceof Error ? err.message : 'Payment verification failed.',
+            });
+          }
+        },
+      });
+      rzp.open();
+    } catch (err) {
+      setCheckoutNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to process plan selection.',
+      });
+    } finally {
+      setCheckoutBusy(null);
+    }
   };
 
   if (accessState === 'checking' || accessState === 'unavailable') {
@@ -1064,12 +1229,14 @@ export default function App() {
                     <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" /><span>Edge-cached for fast QR menu loads</span></li>
                   </ul>
                 </div>
-                <a
-                  href="mailto:manish.rathaur.dev@gmail.com?subject=Acropin%20Free%20Tier%20API%20Key%20Request"
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition-colors"
+                <button
+                  type="button"
+                  disabled={checkoutBusy !== null}
+                  onClick={() => void handleSelectPlan('free')}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 text-xs font-semibold transition-colors cursor-pointer"
                 >
-                  Request Free API Key
-                </a>
+                  {checkoutBusy === 'free' ? 'Generating Key…' : 'Get Free API Key'}
+                </button>
               </div>
 
               {/* Monthly Pro */}
@@ -1098,16 +1265,18 @@ export default function App() {
                     <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span>Priority team quality review &amp; Web API key</span></li>
                   </ul>
                 </div>
-                <a
-                  href="mailto:manish.rathaur.dev@gmail.com?subject=Acropin%20Monthly%20Pro%20(%E2%82%B9199%2Fmonth)%20Subscription"
-                  className={`w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold transition-colors ${
+                <button
+                  type="button"
+                  disabled={checkoutBusy !== null}
+                  onClick={() => void handleSelectPlan('monthly')}
+                  className={`w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
                     billingCycle === 'monthly'
                       ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
                       : 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40'
                   }`}
                 >
-                  Choose Monthly Pro (₹199/mo)
-                </a>
+                  {checkoutBusy === 'monthly' ? 'Opening Razorpay…' : 'Pay ₹199/mo with Razorpay'}
+                </button>
               </div>
 
               {/* Yearly Pro */}
@@ -1137,18 +1306,59 @@ export default function App() {
                     <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" /><span>Dedicated API key &amp; custom limits</span></li>
                   </ul>
                 </div>
-                <a
-                  href="mailto:manish.rathaur.dev@gmail.com?subject=Acropin%20Yearly%20Pro%20(%E2%82%B91%2C999%2Fyear)%20Subscription"
-                  className={`w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold transition-colors ${
+                <button
+                  type="button"
+                  disabled={checkoutBusy !== null}
+                  onClick={() => void handleSelectPlan('yearly')}
+                  className={`w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
                     billingCycle === 'yearly'
                       ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
                       : 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-500/40'
                   }`}
                 >
-                  Choose Yearly Pro (₹1,999/yr)
-                </a>
+                  {checkoutBusy === 'yearly' ? 'Opening Razorpay…' : 'Pay ₹1,999/yr with Razorpay'}
+                </button>
               </div>
             </div>
+
+            {checkoutNotice && (
+              <div className={`rounded-xl border px-4 py-3 text-xs ${
+                checkoutNotice.type === 'success'
+                  ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-200'
+                  : 'border-rose-500/40 bg-rose-950/30 text-rose-200'
+              }`}>
+                {checkoutNotice.text}
+              </div>
+            )}
+
+            {(issuedApiKey || billingInfo?.billing) && (
+              <div className="rounded-2xl border border-emerald-500/40 bg-slate-900/90 p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold text-white">Your Restaurant Web API Key</h3>
+                    <p className="text-xs text-slate-400">
+                      Plan: <span className="text-emerald-300 font-semibold uppercase">{billingInfo?.billing?.plan || 'free'}</span>
+                      {billingInfo?.billing?.subscriptionExpiresAt
+                        ? ` · Active until ${new Date(billingInfo.billing.subscriptionExpiresAt).toLocaleDateString()}`
+                        : ' · Preview (Watermarked) active'}
+                    </p>
+                  </div>
+                  {issuedApiKey && (
+                    <button
+                      type="button"
+                      onClick={() => void navigator.clipboard.writeText(issuedApiKey)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      Copy Key
+                    </button>
+                  )}
+                </div>
+                <pre className="rounded-xl bg-slate-950 border border-slate-800 p-3 text-xs text-emerald-300 overflow-x-auto">
+                  {issuedApiKey || `${billingInfo?.billing?.keyPrefix} (stored securely; keep your copied key safe)`}
+                </pre>
+              </div>
+            )}
 
             <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 space-y-3">
               <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -1372,11 +1582,11 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                   </div>
                 )}
 
-                {/* Dish identity comes from a selected imported menu row. */}
-                <div className="rounded-xl border border-slate-800 bg-slate-950 p-4">
+                {/* Dish identity comes from a selected imported menu row or custom dish name. */}
+                <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="min-w-0">
-                      <p className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Selected menu item</p>
+                      <p className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Dish / Menu Item *</p>
                       {selectedTarget ? (
                         <>
                           <p className="mt-1 truncate text-sm font-semibold text-slate-100">{selectedTarget.name}</p>
@@ -1384,7 +1594,7 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                           <p className="mt-1 text-[11px] text-slate-500">{selectedTarget.category}{selectedTarget.region ? ` · ${selectedTarget.region}` : ''}</p>
                         </>
                       ) : (
-                        <p className="mt-1 text-xs text-slate-400">Import your menu CSV, then choose a missing dish from Menu Inventory.</p>
+                        <p className="mt-1 text-xs text-slate-400">Choose a dish from the food list below or enter a dish name.</p>
                       )}
                     </div>
                     <button
@@ -1392,9 +1602,45 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                       onClick={() => setActiveTab('inventory')}
                       className="min-h-9 shrink-0 rounded-lg border border-slate-700 px-3 text-xs font-medium text-sky-300 hover:bg-slate-800"
                     >
-                      {selectedTarget ? 'Change dish' : 'Open Menu Inventory'}
+                      Open Menu Inventory
                     </button>
                   </div>
+
+                  {datasetData && datasetData.rows.length > 0 && (
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Select from Food List ({datasetData.missingCount} missing)</label>
+                      <select
+                        value={selectedTargetId}
+                        onChange={(e) => {
+                          setSelectedTargetId(e.target.value);
+                          if (e.target.value) setCustomDishName('');
+                        }}
+                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-hidden focus:border-sky-500"
+                      >
+                        <option value="">-- Choose a dish from inventory --</option>
+                        {datasetData.rows
+                          .filter((r) => r.status === 'missing')
+                          .map((r) => (
+                            <option key={r.id} value={r.id}>
+                              {r.name} ({r.category}{r.dietary !== 'unknown' ? ` · ${r.dietary}` : ''})
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {!selectedTarget && (
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Or enter dish name directly</label>
+                      <input
+                        type="text"
+                        placeholder="e.g., Paneer Butter Masala, Masala Dosa..."
+                        value={customDishName}
+                        onChange={(e) => setCustomDishName(e.target.value)}
+                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-hidden focus:border-sky-500"
+                      />
+                    </div>
+                  )}
                 </div>
 
                 {/* Contributor and rights metadata */}
