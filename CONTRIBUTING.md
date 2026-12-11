@@ -16,8 +16,8 @@ Thank you for helping grow the shared restaurant menu image library and Cloudfla
 ## Local Setup
 
 ```bash
-git clone https://github.com/Acropin/Acropin-SharpVips.git
-cd Acropin-SharpVips
+git clone https://github.com/Acropin/Food_image_library.git
+cd Food_image_library
 npm install
 ```
 
