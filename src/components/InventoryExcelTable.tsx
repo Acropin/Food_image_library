@@ -472,9 +472,9 @@ export function InventoryExcelTable({
 
                       {/* Resolution Variants */}
                       <td className="py-2.5 px-3.5 border-r border-slate-800/60 font-mono text-[11px]">
-                        {row.variantsAvailable.length > 0 ? (
+                        {(row.variantsAvailable ?? []).length > 0 ? (
                           <div className="flex flex-wrap gap-1">
-                            {row.variantsAvailable.map((v) => (
+                            {(row.variantsAvailable ?? []).map((v) => (
                               <span
                                 key={v}
                                 className="px-1.5 py-0.5 bg-slate-800 border border-slate-700 rounded text-sky-300 text-[10px]"
@@ -535,7 +535,7 @@ export function InventoryExcelTable({
                               title="View available image sizes"
                             >
                               <Eye className="w-3 h-3" />
-                              {row.asset?.acropinMetadata?.variantsAvailable.length ?? 2} Sizes
+                              {row.asset?.acropinMetadata?.variantsAvailable?.length ?? 2} Sizes
                             </button>
                           )}
 

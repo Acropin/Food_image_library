@@ -838,7 +838,12 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         ...t,
         status,
         assetId: asset?.id,
+        asset,
         previewUrl: asset?.publicUrl,
+        variantsAvailable: asset?.acropinMetadata?.variantsAvailable ?? [],
+        sizeKb: asset ? Math.round(asset.byteSize / 1024) : undefined,
+        cleanExif: asset?.acropinMetadata?.cleanExif ?? false,
+        mlVerified: asset?.acropinMetadata?.mlVerified ?? false,
       };
     });
     const completedCount = rows.filter((r) => r.status === 'approved').length;
