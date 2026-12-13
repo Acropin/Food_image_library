@@ -21,7 +21,10 @@ import type {
   RestaurantMenu,
 } from '../src/lib/images/types';
 
-export interface DashboardEnv {
+import { downloadDashboardImage, ImageInputError, MAX_UPLOAD_BYTES, readLimited } from './dashboard-image-input';
+import { requestImageProcessing, type ImageProcessorEnv } from './dashboard-processor';
+
+export interface DashboardEnv extends ImageProcessorEnv {
   DB: D1Database;
   FOOD_ASSETS: R2Bucket;
   IMAGES: ImagesBinding;
@@ -49,7 +52,7 @@ const OAUTH_STATE_COOKIE = 'acropin_github_oauth_state';
 const GOOGLE_OAUTH_STATE_COOKIE = 'acropin_google_oauth_state';
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
 const DEFAULT_GITHUB_OWNER_ID = '116822525';
-const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+
 const CATALOG_KV_KEY = 'app-data/catalog.json';
 const TARGETS_KV_KEY = 'app-data/dataset-targets.json';
 const RESTAURANTS_KV_KEY = 'app-data/restaurants.json';
@@ -777,226 +780,71 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     });
   }
 
-  if (pathname === '/api/images/upload' && method === 'POST') {
-    const form = await request.formData();
-    const file = form.get('image');
-    if (!(file instanceof File)) return json({ error: 'Image file is required.' }, 400);
-    const rawBytes = await file.arrayBuffer();
-    if (rawBytes.byteLength > MAX_UPLOAD_BYTES) return json({ error: 'Image exceeds 20 MB limit.' }, 400);
-
-    const dishTitle = String(form.get('dishTitle') || form.get('dishName') || '').trim();
-    if (!dishTitle) return json({ error: 'Dish name is required.' }, 400);
-
-    let webpBytes = rawBytes;
-    let width = 1200;
-    let height = 900;
-    let format: 'webp' | 'jpeg' | 'png' = 'webp';
+  if (method === 'POST' && (pathname === '/api/images/upload' || pathname === '/api/images/process-url')) {
     try {
-      const stream = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(rawBytes)); c.close(); } });
-      const transformed = await env.IMAGES.input(stream)
-        .transform({ width: 1600, height: 1600, fit: 'scale-down' })
-        .output({ format: 'image/webp', quality: 85 });
-      webpBytes = await new Response(transformed.image()).arrayBuffer();
-      const info = await env.IMAGES.info(new ReadableStream({ start(c) { c.enqueue(new Uint8Array(webpBytes)); c.close(); } })).catch(() => null);
-      if (info && 'width' in info) {
-        width = info.width;
-        height = info.height;
+      const remote = pathname.endsWith('/process-url');
+      const bounded = await readLimited(request.body, remote ? 64 * 1024 : MAX_UPLOAD_BYTES + 64 * 1024);
+      const payload = new Response(bounded, { headers: { 'Content-Type': request.headers.get('Content-Type') || '' } });
+      const body = remote ? await payload.json() as Record<string, unknown> : Object.fromEntries(await payload.formData());
+      const dishTitle = String(body.dishTitle || body.dishName || '').trim();
+      if (!dishTitle) return json({ error: 'Dish name is required.' }, 400);
+      const rawUrl = String(body.imageUrl || '').trim();
+      const file = body.image;
+      if (!remote && (!(file instanceof File) || !file.size || file.size > MAX_UPLOAD_BYTES)) {
+        return json({ error: 'Choose a non-empty image no larger than 20 MiB.' }, 400);
       }
-    } catch {
-      const mime = file.type.toLowerCase();
-      format = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpeg';
-    }
-
-    const sha256Hash = createHash('sha256').update(new Uint8Array(webpBytes)).digest('hex');
-    const assetId = crypto.randomUUID().replace(/-/g, '').slice(0, 16);
-    const storageKey = `food-assets/${assetId}/v1/480.${format}`;
-    await env.FOOD_ASSETS.put(storageKey, webpBytes, {
-      httpMetadata: { contentType: `image/${format}`, cacheControl: 'public, max-age=31536000, immutable' },
-    });
-
-    const match = matchCanonicalDish(dishTitle);
-    const now = new Date().toISOString();
-    const naming = toUniversalFoodName(dishTitle);
-    const contributorProfile = access.role === 'contributor' ? await getContributorById(env, access.profile.id) : undefined;
-    const isGoogleRestaurant = access.role === 'contributor' && access.profile.id.startsWith('google_');
-    const allowPublicRaw = String(form.get('allowPublicUse') ?? '');
-    const visibility: 'public' | 'private' = isGoogleRestaurant
-      ? (allowPublicRaw === 'true' ? 'public' : 'private')
-      : (allowPublicRaw === 'false' ? 'private' : 'public');
-    const status: AssetApprovalStatus = access.role === 'admin' && String(form.get('submitDirect') || '') === 'true'
-      ? 'approved'
-      : 'pending_review';
-    const record: ImageAsset & { visibility?: 'public' | 'private' } = {
-      id: assetId,
-      canonicalDishId: match.canonicalDish?.id,
-      storageKey,
-      publicUrl: `/api/images/${storageKey}`,
-      width,
-      height,
-      format: 'webp',
-      byteSize: webpBytes.byteLength,
-      sha256Hash,
-      sourceProvider: 'cloudflare-upload',
-      licenseType: (String(form.get('licenseType') || 'CC0-1.0') as LicenseType),
-      licenseEvidence: String(form.get('licenseEvidence') || ''),
-      rightsAttested: true,
-      rightsAttestedAt: now,
-      processingVersion: 'v3-on-demand',
-      processingQuality: 85,
-      focalPoint: { x: 0.5, y: 0.5 },
-      approvalStatus: status,
-      visibility,
-      tags: [String(form.get('category') || match.canonicalDish?.category || 'Uncategorized'), String(form.get('dietary') || match.canonicalDish?.dietary || 'veg')].filter(Boolean),
-      dishName: dishTitle,
-      universalName: naming.universalName,
-      filename: naming.filename,
-      contributorId: access.role === 'contributor' ? access.profile.id : undefined,
-      contributorGitHub: contributorProfile?.login || String(form.get('contributorGitHub') || 'owner'),
-      acropinMetadata: {
-        publisher: 'acropin',
-        universalName: naming.universalName,
-        cleanExif: true,
-        schemaVersion: '1.0',
-        variantsAvailable: ['480'],
-        license: String(form.get('licenseType') || 'CC0-1.0'),
-        contributorGitHub: contributorProfile?.login,
-        rightsAttested: true,
-        mlVerified: true,
-        timestamp: now,
-      },
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    const all = await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []);
-    all.unshift(record);
-    await writeKvJson(env, CATALOG_KV_KEY, all);
-    return json({ success: true, asset: record });
-  }
-
-  if (pathname === '/api/images/process-url' && method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as {
-      imageUrl?: string;
-      dishName?: string;
-      dishTitle?: string;
-      licenseType?: string;
-      requiredAttribution?: string;
-      submitDirect?: boolean;
-      contributorGitHub?: string;
-    };
-    const rawUrl = String(body.imageUrl || '').trim();
-    const dishTitle = String(body.dishTitle || body.dishName || '').trim();
-    if (!rawUrl || !dishTitle) return json({ error: 'Image URL and dish name are required.' }, 400);
-
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(rawUrl);
-    } catch {
-      return json({ error: 'Invalid image URL.' }, 400);
-    }
-    if (parsedUrl.protocol !== 'https:' || parsedUrl.username || parsedUrl.password) {
-      return json({ error: 'Only public HTTPS image URLs without credentials are allowed.' }, 400);
-    }
-    const host = parsedUrl.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host.endsWith('.local') ||
-      host.endsWith('.internal') ||
-      /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|0\.)/u.test(host)
-    ) {
-      return json({ error: 'Private or local network URLs are not allowed.' }, 400);
-    }
-
-    const remoteRes = await fetch(parsedUrl.toString(), { redirect: 'follow' });
-    if (!remoteRes.ok) return json({ error: `Could not fetch remote image (${remoteRes.status}).` }, 400);
-    const contentType = (remoteRes.headers.get('content-type') || '').toLowerCase();
-    if (!contentType.startsWith('image/')) return json({ error: 'Remote URL did not return an image.' }, 400);
-
-    const rawBytes = await remoteRes.arrayBuffer();
-    if (rawBytes.byteLength > MAX_UPLOAD_BYTES) return json({ error: 'Remote image exceeds 20 MB limit.' }, 400);
-
-    let webpBytes = rawBytes;
-    let width = 1200;
-    let height = 900;
-    let format: 'webp' | 'jpeg' | 'png' = 'webp';
-    try {
-      const stream = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(rawBytes)); c.close(); } });
-      const transformed = await env.IMAGES.input(stream)
-        .transform({ width: 1600, height: 1600, fit: 'scale-down' })
-        .output({ format: 'image/webp', quality: 85 });
-      webpBytes = await new Response(transformed.image()).arrayBuffer();
-      const info = await env.IMAGES.info(new ReadableStream({ start(c) { c.enqueue(new Uint8Array(webpBytes)); c.close(); } })).catch(() => null);
-      if (info && 'width' in info) {
-        width = info.width;
-        height = info.height;
+      const raw = remote ? await downloadDashboardImage(rawUrl) : await (file as File).arrayBuffer();
+      const { master, preview, cleanExif } = await requestImageProcessing(env, raw);
+      if (!master) throw new ImageInputError('Image processor did not return a master.', 502);
+      const sha256Hash = createHash('sha256').update(master.bytes).digest('hex');
+      const assetId = crypto.randomUUID().replace(/-/g, '').slice(0, 16);
+      const storageKey = `food-assets/${assetId}/v1/master.webp`;
+      const preview480Key = `food-assets/${assetId}/v1/preview-480.webp`;
+      const match = matchCanonicalDish(dishTitle);
+      const now = new Date().toISOString();
+      const naming = toUniversalFoodName(dishTitle);
+      const contributor = access.role === 'contributor' ? await getContributorById(env, access.profile.id) : undefined;
+      const visibility = contributor?.id.startsWith('google_')
+        ? String(body.allowPublicUse) === 'true' ? 'public' : 'private'
+        : String(body.allowPublicUse) === 'false' ? 'private' : 'public';
+      const approvalStatus = access.role === 'admin' && String(body.submitDirect ?? body.autoApprove) === 'true'
+        ? 'approved' : 'pending_review';
+      const license = String(body.licenseType || 'CC0-1.0') as LicenseType;
+      const record: ImageAsset & { visibility: 'public' | 'private' } = {
+        id: assetId, canonicalDishId: match.canonicalDish?.id, storageKey, preview480Key,
+        publicUrl: `/api/images/${storageKey}`,
+        width: master.width, height: master.height, format: 'webp', byteSize: master.bytes.length,
+        originalByteSize: raw.byteLength, preview480ByteSize: preview.bytes.length,
+        sha256Hash, encodingResult: 'optimized-webp', sourceProvider: remote ? 'cloudflare-url' : 'cloudflare-upload',
+        licenseType: license, licenseEvidence: remote ? rawUrl : String(body.licenseEvidence || ''),
+        requiredAttribution: String(body.requiredAttribution || '').trim() || undefined,
+        rightsAttested: true, rightsAttestedAt: now, processingVersion: 'v3-on-demand', processingQuality: master.quality,
+        focalPoint: { x: 0.5, y: 0.5 }, approvalStatus, visibility,
+        tags: [String(body.category || match.canonicalDish?.category || 'Uncategorized'),
+          String(body.dietary || match.canonicalDish?.dietary || 'veg')],
+        dishName: dishTitle, universalName: naming.universalName, filename: naming.filename,
+        contributorId: contributor?.id, contributorGitHub: contributor?.login || String(body.contributorGitHub || 'owner'),
+        acropinMetadata: { publisher: 'acropin', universalName: naming.universalName, cleanExif,
+          schemaVersion: '1.0', variantsAvailable: ['480'], license,
+          contributorGitHub: contributor?.login, rightsAttested: true, mlVerified: false, timestamp: now },
+        createdAt: now, updatedAt: now,
+      };
+      await env.FOOD_ASSETS.put(storageKey, master.bytes, { httpMetadata: { contentType: 'image/webp' } });
+      try {
+        await env.FOOD_ASSETS.put(preview480Key, preview.bytes, { httpMetadata: { contentType: 'image/webp' } });
+        const all = await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []);
+        all.unshift(record);
+        await writeKvJson(env, CATALOG_KV_KEY, all);
+      } catch (error) {
+        await Promise.allSettled([env.FOOD_ASSETS.delete(storageKey), env.FOOD_ASSETS.delete(preview480Key)]);
+        throw error;
       }
-    } catch {
-      format = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpeg';
+      return json({ success: true, asset: record });
+    } catch (error) {
+      if (error instanceof ImageInputError) return json({ error: error.message }, error.status);
+      if (error instanceof SyntaxError || error instanceof TypeError) return json({ error: 'Invalid image submission.' }, 400);
+      throw error;
     }
-
-    const sha256Hash = createHash('sha256').update(new Uint8Array(webpBytes)).digest('hex');
-    const assetId = crypto.randomUUID().replace(/-/g, '').slice(0, 16);
-    const storageKey = `food-assets/${assetId}/v1/480.${format}`;
-    await env.FOOD_ASSETS.put(storageKey, webpBytes, {
-      httpMetadata: { contentType: `image/${format}`, cacheControl: 'public, max-age=31536000, immutable' },
-    });
-
-    const match = matchCanonicalDish(dishTitle);
-    const now = new Date().toISOString();
-    const naming = toUniversalFoodName(dishTitle);
-    const contributorProfile = access.role === 'contributor' ? await getContributorById(env, access.profile.id) : undefined;
-    const isGoogleRestaurant = access.role === 'contributor' && access.profile.id.startsWith('google_');
-    const allowPublicRaw = (body as { allowPublicUse?: boolean | string }).allowPublicUse;
-    const visibility: 'public' | 'private' = isGoogleRestaurant
-      ? (allowPublicRaw === true || allowPublicRaw === 'true' ? 'public' : 'private')
-      : (allowPublicRaw === false || allowPublicRaw === 'false' ? 'private' : 'public');
-    const status: AssetApprovalStatus = access.role === 'admin' && Boolean(body.submitDirect) ? 'approved' : 'pending_review';
-    const record: ImageAsset & { visibility?: 'public' | 'private' } = {
-      id: assetId,
-      canonicalDishId: match.canonicalDish?.id,
-      storageKey,
-      publicUrl: `/api/images/${storageKey}`,
-      width,
-      height,
-      format: 'webp',
-      byteSize: webpBytes.byteLength,
-      sha256Hash,
-      sourceProvider: 'cloudflare-url',
-      licenseType: (String(body.licenseType || 'CC0-1.0') as LicenseType),
-      licenseEvidence: rawUrl,
-      rightsAttested: true,
-      rightsAttestedAt: now,
-      processingVersion: 'v3-on-demand',
-      processingQuality: 85,
-      focalPoint: { x: 0.5, y: 0.5 },
-      approvalStatus: status,
-      visibility,
-      tags: [match.canonicalDish?.category || 'Uncategorized', match.canonicalDish?.dietary || 'veg'].filter(Boolean),
-      dishName: dishTitle,
-      universalName: naming.universalName,
-      filename: naming.filename,
-      contributorId: access.role === 'contributor' ? access.profile.id : undefined,
-      contributorGitHub: contributorProfile?.login || String(body.contributorGitHub || 'owner'),
-      acropinMetadata: {
-        publisher: 'acropin',
-        universalName: naming.universalName,
-        cleanExif: true,
-        schemaVersion: '1.0',
-        variantsAvailable: ['480'],
-        license: String(body.licenseType || 'CC0-1.0'),
-        contributorGitHub: contributorProfile?.login,
-        rightsAttested: true,
-        mlVerified: true,
-        timestamp: now,
-      },
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    const all = await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []);
-    all.unshift(record);
-    await writeKvJson(env, CATALOG_KV_KEY, all);
-    return json({ success: true, asset: record });
   }
 
   // Dataset targets & menu tasks

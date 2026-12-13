@@ -162,6 +162,9 @@ export interface ImageAsset {
   universalName: string; // clean universal slug, e.g. "margherita-pizza"
   filename: string; // default single name format, e.g. "margherita-pizza.webp"
   originalByteSize?: number;
+  preview480Key?: string;
+  preview480ByteSize?: number;
+  encodingResult?: 'optimized-webp';
   // Contributor DCO & GitHub Info
   contributorGitHub?: string;
   contributorId?: string;
