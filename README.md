@@ -45,3 +45,38 @@ Create a **Web application** OAuth client in [Google Auth Platform](https://cons
 Add `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, and `GOOGLE_OAUTH_CALLBACK_URL` as Cloudflare Worker secrets (`wrangler secret put`) and redeploy. The website uses Cloudflare D1, R2 (`FOOD_ASSETS`), and a session signing secret (`CONTRIBUTOR_SESSION_SECRET` or `GITHUB_SESSION_SECRET`). Keep the OAuth secret in server-side settings.
 
 Contributors sign in with GitHub, restaurant owners sign in with Google, and visitors can browse the public approved catalog without signing in.
+
+### Restaurant image lookup API
+
+Use an approved Food Images API key as a Bearer token. The library lookup shares
+the existing API key rate limit. These endpoints return public, watermarked menu photos.
+
+```bash
+curl -H "Authorization: Bearer $FOOD_API_KEY" \
+  'https://food-img.acropin.com/api/v1/library?q=dal&license=cc0&w=320&format=webp'
+curl -H "Authorization: Bearer $FOOD_API_KEY" \
+  'https://food-img.acropin.com/api/v1/library?slug=dal-fry'
+curl -H "Authorization: Bearer $FOOD_API_KEY" \
+  'https://food-img.acropin.com/api/v1/library?dishId=your-canonical-dish-id'
+curl -X POST -H "Authorization: Bearer $FOOD_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"dishNames":["Dal Fry","Paneer Tikka"]}' \
+  'https://food-img.acropin.com/api/v1/library/match?license=cc0'
+```
+
+Search returns `{ assets, nextOffset }`. Batch matching accepts up to 100 exact
+dish names and returns `{ matches: [{ dishName, asset }] }`, with `null` for no
+match. Each asset has `id`, `dishName`, `slug`, `canonicalDishId`, `imageUrl`,
+`width`, `format`, `license`, and `attribution`. Widths are 160, 320 and 480.
+Formats are WebP, AVIF and JPEG. The existing dashboard and signed catalog URLs
+remain available. Legacy dashboard catalog reads without paging still return the
+full result. Callers can request `limit` and `offset` for paged reads.
+
+Apply D1 migration `0005_dashboard_rows.sql` before deploying this Worker.
+It backfills the existing catalog, contributor and target JSON records while
+preserving image IDs and object keys. Do not resume writes with an old Worker
+against the retired JSON catalog after the cutover without reconciling row data.
+A Cloudflare cron trigger is needed for automatic retention. Pending submissions
+default to 90 days (`PENDING_RETENTION_DAYS`), rejected submissions to 30 days.
+Published or historically imported assets are protected because external QR
+snapshots may still reference them. Public preview bytes are cached internally
+while callers revalidate access on each image request.
