@@ -2,6 +2,8 @@
 
 import { menuImageQuality, negotiatePhotoFormat } from '../src/lib/images/delivery-policy';
 import { previewWatermark, previewWatermarkWidth } from '../src/lib/images/preview-watermark';
+import { cleanDashboardImages, reserveUpload } from './dashboard-catalog';
+import { lookupDashboardImages } from './dashboard-public-api';
 import { handleDashboardApi, type DashboardEnv } from './dashboard';
 
 interface Env extends DashboardEnv {
@@ -631,6 +633,9 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
 
   const sourceUploadMatch = /^\/api\/v1\/admin\/catalog\/([a-z0-9]+(?:-[a-z0-9]+)*)\/source\.webp$/u.exec(url.pathname);
   if (request.method === 'PUT' && sourceUploadMatch) {
+    const limit = Math.max(1, Math.floor(Number(env.CONTRIBUTOR_DAILY_LIMIT) || 250));
+    if (!await reserveUpload(env.DB, 'v1-owner-key', limit)) return json({ error: 'Daily image upload limit reached.' }, 429);
+
     const slug = sourceUploadMatch[1];
     if (!request.headers.get('Content-Type')?.toLowerCase().startsWith('image/webp')) {
       return json({ error: 'Upload the normalized high-resolution master as image/webp.' }, 415);
@@ -680,6 +685,9 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
 
   const uploadMatch = /^\/api\/v1\/admin\/catalog\/([a-z0-9]+(?:-[a-z0-9]+)*)\/variants\/(480|960|1600)\.webp$/u.exec(url.pathname);
   if (request.method === 'PUT' && uploadMatch) {
+    const limit = Math.max(1, Math.floor(Number(env.CONTRIBUTOR_DAILY_LIMIT) || 250));
+    if (!await reserveUpload(env.DB, 'v1-owner-key', limit)) return json({ error: 'Daily image upload limit reached.' }, 429);
+
     const [, slug, size] = uploadMatch;
     if (!request.headers.get('Content-Type')?.toLowerCase().startsWith('image/webp')) {
       return json({ error: 'Upload a processed image/webp file.' }, 415);
@@ -815,6 +823,9 @@ export class ApiKeyRateLimiter {
 }
 
 export default {
+  async scheduled(_controller: ScheduledController, env: Env) {
+    await cleanDashboardImages(env);
+  },
   async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (!url.pathname.startsWith('/api/')) {
@@ -824,7 +835,7 @@ export default {
     if (!url.pathname.startsWith('/api/v1/')) {
       if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders() });
       try {
-        return await handleDashboardApi(request, env, url);
+        return await handleDashboardApi(request, env, url, context);
       } catch (error) {
         console.error('Acropin dashboard API request failed:', error);
         return json({ error: 'Internal API error.' }, 500);
@@ -844,6 +855,18 @@ export default {
 
       if (url.pathname.startsWith('/api/v1/images/')) return await handleSignedImage(request, env, url, context);
       if (url.pathname.startsWith('/api/v1/admin/')) return await handleAdmin(request, env, url);
+
+      if (url.pathname === '/api/v1/library' || url.pathname === '/api/v1/library/match') {
+        const client = await authenticate(request, env);
+        if (!client) return json({ error: 'API access requires an approved key.' }, 401);
+        const limit = await enforceCustomerLimit(client, env);
+        if (limit) return limit;
+        const response = await lookupDashboardImages(request, env.DB);
+        const headers = new Headers(response.headers);
+        for (const [name, value] of Object.entries(corsHeaders())) headers.set(name, value);
+        headers.set('Cache-Control', 'private, no-store');
+        return new Response(response.body, { status: response.status, headers });
+      }
 
       if (url.pathname === '/api/v1/catalog' || url.pathname.startsWith('/api/v1/catalog/')) {
         const rateMatch = /^\/api\/v1\/catalog\/([a-z0-9]+(?:-[a-z0-9]+)*)\/rate$/u.exec(url.pathname);
