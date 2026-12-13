@@ -9,7 +9,7 @@ if (!response.ok) throw new Error('Could not read the owner catalog.');
 const catalog = await response.json() as { assets: { id: string; preview480Key?: string }[] };
 let failures = 0;
 for (const asset of catalog.assets) {
-  if (asset.preview480Key) continue;
+  if (asset.preview480Key && process.env.PUBLISH_ALL !== "1") continue;
   try {
     const result = await fetch(new URL('/api/images/collection/' + encodeURIComponent(asset.id) + '/preview', origin), {
       method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(45_000),
