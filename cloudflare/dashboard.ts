@@ -354,6 +354,15 @@ async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL
     return json({ error: 'Image is not publicly available.' }, 403);
   }
 
+  if (!access && asset?.preview480Key) {
+    const preview = await env.FOOD_ASSETS.get(asset.preview480Key);
+    if (!preview) return json({ error: 'Image preview not found.' }, 404);
+    return new Response(request.method === 'HEAD' ? null : preview.body, { headers: {
+      'Content-Type': 'image/webp', 'Cache-Control': 'private, no-store',
+      'X-Acropin-Watermarked': '1', 'X-Content-Type-Options': 'nosniff',
+    } });
+  }
+
   const obj = await env.FOOD_ASSETS.get(key);
   if (!obj) {
     return json({ error: 'Image not found.' }, 404);
@@ -687,6 +696,34 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   // Canonical dishes
   if (pathname === '/api/canonical-dishes' && method === 'GET') {
     return json({ dishes: CANONICAL_DISHES });
+  }
+
+  const backfill = /^\/api\/images\/collection\/([^/]+)\/preview$/u.exec(pathname);
+  if (backfill && method === 'POST') {
+    if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
+    const assetId = decodeURIComponent(backfill[1]);
+    const all = await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []);
+    const asset = all.find((entry) => entry.id === assetId);
+    if (!asset) return json({ error: 'Image not found in catalog.' }, 404);
+    if (asset.preview480Key) return json({ id: asset.id, status: 'already-ready' });
+    const object = await env.FOOD_ASSETS.get(asset.storageKey);
+    if (!object) return json({ error: 'Source image not found.' }, 404);
+    try {
+      const bytes = await readLimited(object.body, MAX_UPLOAD_BYTES);
+      const { preview } = await requestImageProcessing(env, bytes, true);
+      const destination = `food-assets/${asset.id}/v1/preview-480.webp`;
+      await env.FOOD_ASSETS.put(destination, preview.bytes, { httpMetadata: { contentType: 'image/webp' } });
+      const latest = await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []);
+      const entry = latest.find((item) => item.id === asset.id && item.storageKey === asset.storageKey);
+      if (!entry) return json({ error: 'Source image changed.' }, 409);
+      entry.preview480Key = destination;
+      entry.preview480ByteSize = preview.bytes.length;
+      await writeKvJson(env, CATALOG_KV_KEY, latest);
+      return json({ id: asset.id, status: 'ready' });
+    } catch (error) {
+      if (error instanceof ImageInputError) return json({ error: error.message }, error.status);
+      throw error;
+    }
   }
 
   const deleteCatalogMatch = /^\/api\/images\/collection\/([^/]+)$/u.exec(pathname);
