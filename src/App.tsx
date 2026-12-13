@@ -1814,7 +1814,9 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                 <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                   <div className="flex items-center gap-2 text-emerald-400 font-semibold text-sm">
                     <CheckCircle2 className="w-5 h-5" />
-                    <span>One source image stored · {lastResult.asset.acropinMetadata?.variantsAvailable?.length ?? 2} sizes rendered on demand.</span>
+                    <span>{lastResult.asset.preview480Key
+                      ? 'Optimized WebP master and watermarked preview stored.'
+                      : 'Preview generation is pending for this image.'}</span>
                   </div>
                   <span className="text-xs font-mono text-slate-400">
                     Status:{' '}

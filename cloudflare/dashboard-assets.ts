@@ -37,12 +37,21 @@ export async function assetById(db: D1Database, id: string) {
 }
 
 export async function changeAssetStatus(db: D1Database, id: string, status: AssetApprovalStatus, reason?: string,
-  visibility?: 'public' | 'private') {
-  return decode(await db.prepare(`UPDATE dashboard_assets
-    SET data = json_patch(data, ?), ever_published = max(ever_published, ?)
-    WHERE id = ? AND deleting = 0 RETURNING data`).bind(JSON.stringify({
-    approvalStatus: status, rejectionReason: reason ?? null, visibility, updatedAt: new Date().toISOString(),
-  }), Number(status === 'approved'), id).first<{ data: string }>());
+  visibility?: 'public' | 'private', beforeChange?: (asset: DashboardAsset) => Promise<unknown>) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const previous = await assetById(db, id);
+    if (!previous) return undefined;
+    await beforeChange?.(previous);
+    const oldTime = Date.parse(previous.updatedAt);
+    const updatedAt = new Date(Math.max(Date.now(), Number.isFinite(oldTime) ? oldTime + 1 : 0)).toISOString();
+    const current = decode(await db.prepare(`UPDATE dashboard_assets
+      SET data = json_patch(data, ?), ever_published = max(ever_published, ?)
+      WHERE id = ? AND updated_at IS ? AND deleting = 0 RETURNING data`).bind(JSON.stringify({
+      approvalStatus: status, rejectionReason: reason ?? null, visibility, updatedAt,
+    }), Number(status === 'approved'), id, previous.updatedAt ?? null).first<{ data: string }>());
+    if (current) return { previous, current };
+  }
+  throw new Error('The image status changed concurrently. Retry the review decision.');
 }
 
 export async function setAssetPreview(db: D1Database, id: string, source: string, key: string, size: number) {
@@ -73,6 +82,11 @@ export async function claimAssetDeletion(db: D1Database, id: string, retention?:
 export async function finishAssetDeletion(db: D1Database, bucket: R2Bucket, asset: DashboardAsset) {
   await bucket.delete([asset.storageKey, ...(asset.preview480Key ? [asset.preview480Key] : [])]);
   await db.prepare('DELETE FROM dashboard_assets WHERE id = ? AND deleting = 1').bind(asset.id).run();
+}
+
+export async function protectMenuAsset(db: D1Database, id: string) {
+  const result = await db.prepare('UPDATE dashboard_assets SET ever_published = 1 WHERE id = ? AND deleting = 0').bind(id).run();
+  return result.meta.changes === 1;
 }
 
 export async function expiredAssets(db: D1Database, rejectedDays: number, pendingDays: number) {

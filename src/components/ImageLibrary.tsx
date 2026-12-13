@@ -164,7 +164,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
 
       setUploadFeedback({
         type: 'success',
-        message: `Stored one full-frame original. ${data.asset.width}×${data.asset.height} WebP is generated on demand at quality ${data.asset.processingQuality}.`,
+        message: `Stored a ${data.asset.width}×${data.asset.height} WebP master and a watermarked preview.`,
       });
 
       fetchAssets();

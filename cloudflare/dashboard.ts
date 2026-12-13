@@ -25,9 +25,9 @@ import { downloadDashboardImage, ImageInputError, MAX_UPLOAD_BYTES, readLimited 
 import { requestImageProcessing, type ImageProcessorEnv } from './dashboard-processor';
 
 import { assetById, changeAssetStatus, claimAssetDeletion, expiredAssets, findAsset, finishAssetDeletion,
-  listAssets, saveAsset, setAssetPreview } from './dashboard-assets';
+  listAssets, protectMenuAsset, saveAsset, setAssetPreview } from './dashboard-assets';
 
-import { canReadImage, edgeCache, isAnonymousImageRequest, isPublicImage, mirrorUrl, previewHeaders,
+import { canReadImage, edgeCache, LEGACY_CACHE, isAnonymousImageRequest, isPublicImage, mirrorUrl, previewHeaders,
   previewResponse, previewVersion, publishPreview, purgePreview, queuePreviewPurge, retryPreviewPurges, versionPath,
   type ImageCacheEnv } from './dashboard-image-cache';
 
@@ -383,7 +383,7 @@ async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL
   if (asset.preview480Key) {
     const external = anonymous && !versioned ? mirrorUrl(env, asset) : undefined;
     if (external && await env.PUBLIC_PREVIEWS?.head(new URL(external).pathname.slice(1))) {
-      return new Response(null, { status: 302, headers: { Location: external, 'Cache-Control': 'no-store' } });
+      return new Response(null, { status: 302, headers: { Location: external, 'Cache-Control': LEGACY_CACHE, Vary: 'Cookie, Authorization' } });
     }
     const object = await env.FOOD_ASSETS.get(asset.preview480Key);
     if (!object) return fail('Image preview not found.', 404);
@@ -393,7 +393,15 @@ async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL
     if (cache && ctx && request.method === 'GET') {
       const edge = response.clone();
       edge.headers.set('Cache-Control', 'public, max-age=86400');
-      ctx.waitUntil(cache.put(requestKey, edge).catch(() => undefined));
+      ctx.waitUntil((async () => {
+        const current = await assetById(env.DB, asset.id);
+        if (!current || !isPublicImage(current) || previewVersion(current) !== previewVersion(asset)) return;
+        await cache.put(requestKey, edge);
+        const latest = await assetById(env.DB, asset.id);
+        if (!latest || !isPublicImage(latest) || previewVersion(latest) !== previewVersion(asset)) {
+          await purgePreview(env, await queuePreviewPurge(env, url.origin, asset));
+        }
+      })().catch(() => console.error('Preview cache update failed', asset.id)));
     }
     return previewResponse(request, response, false);
   }
@@ -747,6 +755,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   if (deleteCatalogMatch && method === 'DELETE') {
     if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
     const id = decodeURIComponent(deleteCatalogMatch[1]);
+    const beforeDelete = await assetById(env.DB, id);
+    if (beforeDelete) await queuePreviewPurge(env, url.origin, beforeDelete);
     const removed = await claimAssetDeletion(env.DB, id);
     if (!removed) return json({ error: 'Image not found in catalog.' }, 404);
     await purgePreview(env, await queuePreviewPurge(env, url.origin, removed));
@@ -770,11 +780,11 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     if (body.decision !== 'approve' && body.decision !== 'reject') {
       return json({ error: 'Decision must be "approve" or "reject".' }, 400);
     }
-    const previous = await assetById(env.DB, id);
-    const purge = previous && await queuePreviewPurge(env, url.origin, previous);
-    const asset = await changeAssetStatus(env.DB, id, body.decision === 'approve' ? 'approved' : 'rejected', body.rejectionReason);
-    if (!asset) return json({ error: 'Asset not found in review queue.' }, 404);
-    await purgePreview(env, purge);
+    const change = await changeAssetStatus(env.DB, id, body.decision === 'approve' ? 'approved' : 'rejected', body.rejectionReason, undefined,
+      (previous) => queuePreviewPurge(env, url.origin, previous));
+    if (!change) return json({ error: 'Asset not found in review queue.' }, 404);
+    const asset = change.current;
+    await purgePreview(env, await queuePreviewPurge(env, url.origin, change.previous));
     await publishDashboardPreview(env, asset);
     const all = await listAssets(env.DB);
     const datasetStatus = computeDatasetStatus(
@@ -800,11 +810,11 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     if (body.visibility !== undefined && body.visibility !== 'public' && body.visibility !== 'private') {
       return json({ error: 'Invalid visibility provided.' }, 400);
     }
-    const previous = await assetById(env.DB, id);
-    const purge = previous && await queuePreviewPurge(env, url.origin, previous);
-    const asset = await changeAssetStatus(env.DB, id, body.status, body.reason, body.visibility);
-    if (!asset) return json({ error: 'Asset not found.' }, 404);
-    await purgePreview(env, purge);
+    const change = await changeAssetStatus(env.DB, id, body.status, body.reason, body.visibility,
+      (previous) => queuePreviewPurge(env, url.origin, previous));
+    if (!change) return json({ error: 'Asset not found.' }, 404);
+    const asset = change.current;
+    await purgePreview(env, await queuePreviewPurge(env, url.origin, change.previous));
     await publishDashboardPreview(env, asset);
     return json({ asset });
   }
@@ -1118,6 +1128,13 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const now = new Date().toISOString();
     for (const item of items) {
       const override = body.userOverrides?.[item.id];
+      const imageId = override || item.proposedAsset?.id;
+      if (imageId) {
+        const selected = await assetById(env.DB, imageId);
+        if (!selected || !canReadImage(selected, access) || !await protectMenuAsset(env.DB, imageId)) {
+          return json({ error: 'The selected image is no longer available.' }, 409);
+        }
+      }
       const nextItem: MenuItem = {
         id: item.id,
         name: item.name,
@@ -1130,7 +1147,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
           id: crypto.randomUUID(),
           restaurantId: tenant.restaurantId,
           menuItemId: item.id,
-          imageAssetId: override || item.proposedAsset?.id,
+          imageAssetId: imageId,
           assignmentMethod: override ? 'manual_owner' : 'automatic_exact',
           matchConfidence: item.canonicalMatch?.confidence || 0,
           assignedAt: now,
@@ -1157,6 +1174,12 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     if (!tenant || !item) return json({ error: 'Menu item or restaurant not found.' }, 404);
     if (!canAccessRestaurant(tenant)) return json({ error: 'Forbidden: restaurant belongs to another owner.' }, 403);
     if (item.imageAssignment) {
+      if (body.assetId) {
+        const selected = await assetById(env.DB, body.assetId);
+        if (!selected || !canReadImage(selected, access) || !await protectMenuAsset(env.DB, body.assetId)) {
+          return json({ error: 'The selected image is no longer available.' }, 409);
+        }
+      }
       item.imageAssignment.imageAssetId = body.assetId;
       item.imageAssignment.assignmentMethod = 'manual_owner';
       item.imageAssignment.assignedAt = new Date().toISOString();

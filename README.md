@@ -86,7 +86,8 @@ and need no API key or catalog request once the URL is known.
    `PUBLIC_PREVIEW_ORIGIN=https://preview-images.acropin.com`.
 5. In that zone, add a Cache Rule for the preview hostname and paths starting
    with `/previews/`. Mark those requests eligible for cache, set edge TTL
-   to one day, and respect origin browser TTL (five minutes). Restrict the
+   to one day for successful image responses only, bypass caching for 4xx/5xx,
+   and respect origin browser TTL (five minutes). Restrict the
    hostname to preview traffic. Set `IMAGE_PUBLIC_ORIGIN=https://food-img.acropin.com`,
    `IMAGE_CACHE_ZONE_ID`, and the Worker secret `IMAGE_CACHE_PURGE_TOKEN`
    with **Zone → Cache Purge → Purge** scoped to that zone. The mirror stays

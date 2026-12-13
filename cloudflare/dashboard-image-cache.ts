@@ -65,7 +65,9 @@ export async function publishPreview(env: ImageCacheEnv, asset: DashboardAsset, 
   const preview = await env.FOOD_ASSETS.get(asset.preview480Key);
   if (!preview || !await stillCurrent()) return;
   await mirror.bucket.put(key, preview.body, { httpMetadata: { contentType: 'image/webp', cacheControl: BROWSER_CACHE } });
-  if (!await stillCurrent()) await mirror.bucket.delete(key);
+  if (!await stillCurrent()) {
+    await purgePreview(env, await queuePreviewPurge(env, env.IMAGE_PUBLIC_ORIGIN || mirror.origin, asset));
+  }
 }
 
 interface Purge { version_url: string; legacy_url: string; mirror_url: string | null; mirror_key: string | null }
@@ -115,7 +117,7 @@ export function previewHeaders(asset: DashboardAsset, versioned: boolean, anonym
   const headers = new Headers({
     'Content-Type': 'image/webp', 'X-Acropin-Watermarked': '1', 'X-Content-Type-Options': 'nosniff',
     'Cache-Control': anonymous ? versioned ? BROWSER_CACHE : LEGACY_CACHE : 'private, no-store',
-    ETag: '"' + previewVersion(asset) + '"',
+    ETag: '"' + previewVersion(asset) + '"', Vary: 'Cookie, Authorization',
   });
   if (versioned && anonymous) headers.set('CDN-Cache-Control', CDN_CACHE);
   return headers;
