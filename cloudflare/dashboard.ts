@@ -3,13 +3,13 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { CANONICAL_DISHES } from '../src/lib/catalog/canonical-dishes';
 import { matchCanonicalDish } from '../src/lib/catalog/matcher';
-import { menuImageQuality, negotiatePhotoFormat } from '../src/lib/images/delivery-policy';
+import { menuImageQuality } from '../src/lib/images/delivery-policy';
 import { previewWatermark, previewWatermarkWidth } from '../src/lib/images/preview-watermark';
 import { toUniversalFoodName } from '../src/lib/images/universal-naming';
 import { parseDatasetTargetImport } from '../src/lib/import/dataset-target-import';
 import { buildMonthlyContributorLeaderboard } from '../src/lib/server/contributor-rewards';
 import type { ContributorAccessStatus, ContributorProfile } from '../src/lib/server/contributor-store';
-import { canReadImageAsset, type ImageRequestAccess } from '../src/lib/server/image-authorization';
+import type { ImageRequestAccess } from '../src/lib/server/image-authorization';
 import type {
   AssetApprovalStatus,
   DatasetTargetDietary,
@@ -27,7 +27,11 @@ import { requestImageProcessing, type ImageProcessorEnv } from './dashboard-proc
 import { assetById, changeAssetStatus, claimAssetDeletion, expiredAssets, findAsset, finishAssetDeletion,
   listAssets, saveAsset, setAssetPreview } from './dashboard-assets';
 
-export interface DashboardEnv extends ImageProcessorEnv {
+import { canReadImage, edgeCache, isAnonymousImageRequest, isPublicImage, mirrorUrl, previewHeaders,
+  previewResponse, previewVersion, publishPreview, purgePreview, queuePreviewPurge, retryPreviewPurges, versionPath,
+  type ImageCacheEnv } from './dashboard-image-cache';
+
+export interface DashboardEnv extends ImageProcessorEnv, ImageCacheEnv {
   DB: D1Database;
   FOOD_ASSETS: R2Bucket;
   IMAGES: ImagesBinding;
@@ -346,62 +350,78 @@ async function resolveAccess(request: Request, env: DashboardEnv): Promise<Image
   return json({ error: expected ? 'Sign in or enter the administrator access code.' : 'Admin access is not configured. Sign in to use contributor access.' }, expected ? 401 : 503);
 }
 
-async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL, access?: ImageRequestAccess): Promise<Response> {
-  const key = decodeURIComponent(url.pathname.slice('/api/images/'.length));
-  if (!key || key.includes('..') || !key.startsWith('food-assets/')) {
-    return json({ error: 'Invalid image path.' }, 400);
+async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL,
+  access?: ImageRequestAccess, ctx?: ExecutionContext): Promise<Response> {
+  const fail = (error: string, status: number) => json({ error }, status, { 'Cache-Control': 'private, no-store' });
+  const versioned = /^\/api\/images\/preview\/([a-f0-9]{20})\/([a-zA-Z0-9_-]+)\.webp$/u.exec(url.pathname);
+  const anonymous = isAnonymousImageRequest(request);
+  const cache = versioned && anonymous ? edgeCache() : undefined;
+  const requestKey = new Request(new URL(url.pathname, url.origin));
+  const cached = await cache?.match(requestKey).catch(() => undefined);
+  if (cached) return previewResponse(request, cached, true);
+  let key = '';
+  if (!versioned) {
+    try { key = decodeURIComponent(url.pathname.slice('/api/images/'.length)); } catch {
+      return fail('Invalid image path.', 400);
+    }
+    if (!key.startsWith('food-assets/') || key.includes('..')) return fail('Invalid image path.', 400);
+  }
+  const asset = versioned ? await assetById(env.DB, versioned[2]) : await findAsset(env.DB, key, url.pathname);
+  if (!asset) return fail('Image not found.', 404);
+  if (!canReadImage(asset, access)) return fail('Image is not publicly available.', 403);
+  if (versioned && (!isPublicImage(asset) || !asset.preview480Key || versioned[1] !== previewVersion(asset))) {
+    return fail('Image not found.', 404);
+  }
+  if (access && !versioned) {
+    const source = await env.FOOD_ASSETS.get(asset.storageKey);
+    return source ? new Response(request.method === 'HEAD' ? null : source.body, { headers: {
+      'Content-Type': source.httpMetadata?.contentType || 'image/webp', 'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+    } }) : fail('Image not found.', 404);
   }
 
-  const asset = await findAsset(env.DB, key, url.pathname);
-  if (asset && !canReadImageAsset(asset.approvalStatus, asset.contributorId, access)) {
-    return json({ error: 'Image is not publicly available.' }, 403);
+  if (asset.preview480Key) {
+    const external = anonymous && !versioned ? mirrorUrl(env, asset) : undefined;
+    if (external && await env.PUBLIC_PREVIEWS?.head(new URL(external).pathname.slice(1))) {
+      return new Response(null, { status: 302, headers: { Location: external, 'Cache-Control': 'no-store' } });
+    }
+    const object = await env.FOOD_ASSETS.get(asset.preview480Key);
+    if (!object) return fail('Image preview not found.', 404);
+    const headers = previewHeaders(asset, Boolean(versioned), anonymous);
+    if (anonymous && !versioned) headers.set('Link', `<${versionPath(asset)}>; rel="canonical"`);
+    const response = new Response(object.body, { headers });
+    if (cache && ctx && request.method === 'GET') {
+      const edge = response.clone();
+      edge.headers.set('Cache-Control', 'public, max-age=86400');
+      ctx.waitUntil(cache.put(requestKey, edge).catch(() => undefined));
+    }
+    return previewResponse(request, response, false);
   }
 
-  if (!access && asset?.preview480Key) {
-    const preview = await env.FOOD_ASSETS.get(asset.preview480Key);
-    if (!preview) return json({ error: 'Image preview not found.' }, 404);
-    return new Response(request.method === 'HEAD' ? null : preview.body, { headers: {
-      'Content-Type': 'image/webp', 'Cache-Control': 'private, no-store',
-      'X-Acropin-Watermarked': '1', 'X-Content-Type-Options': 'nosniff',
-    } });
-  }
-
-  const obj = await env.FOOD_ASSETS.get(key);
-  if (!obj) {
-    return json({ error: 'Image not found.' }, 404);
-  }
-
-  if (!access) {
-    const requestedWidth = Math.min(Number(url.searchParams.get('w')) || 480, 480);
-    const formatShort = negotiatePhotoFormat(request.headers.get('Accept') || '');
-    const formatMime = (`image/${formatShort}` as 'image/avif' | 'image/webp' | 'image/jpeg');
-    const watermarkWidth = previewWatermarkWidth(asset?.width || requestedWidth, asset?.height || requestedWidth);
-    const watermark = env.IMAGES.input(new Blob([previewWatermark()]).stream()).transform({ width: watermarkWidth });
-    const transformed = await env.IMAGES.input(obj.body)
-      .transform({ width: requestedWidth, fit: 'scale-down' })
-      .draw(watermark, { top: 0, left: 0 })
-      .output({ format: formatMime, quality: menuImageQuality(requestedWidth) });
-    const bytes = await new Response(transformed.image()).arrayBuffer();
-    return new Response(bytes, {
-      status: 200,
-      headers: {
-        'Content-Type': transformed.contentType() || formatMime,
-        'Cache-Control': 'private, no-store',
-        'X-Acropin-Watermarked': '1',
-        'X-Content-Type-Options': 'nosniff',
-      },
+  // Only unmigrated legacy assets retain the temporary live watermark path.
+  const object = await env.FOOD_ASSETS.get(asset.storageKey);
+  if (!object) return fail('Image not found.', 404);
+  try {
+    const watermark = env.IMAGES.input(new Blob([previewWatermark()]).stream()).transform({
+      width: previewWatermarkWidth(Math.min(asset.width || 480, 480), Math.min(asset.height || 480, 480)),
     });
+    const transformed = await env.IMAGES.input(object.body).transform({ width: 480, fit: 'scale-down' })
+      .draw(watermark, { top: 0, left: 0 }).output({ format: 'image/webp', quality: menuImageQuality(480) });
+    return previewResponse(request, new Response(await new Response(transformed.image()).arrayBuffer(), {
+      headers: previewHeaders(asset, false, anonymous),
+    }), false);
+  } catch {
+    return fail('The watermarked image could not be generated.', 502);
   }
-
-  const headers = new Headers({
-    'Content-Type': obj.httpMetadata?.contentType || 'image/webp',
-    'Cache-Control': 'public, max-age=31536000, immutable',
-    'X-Content-Type-Options': 'nosniff',
-  });
-  return new Response(request.method === 'HEAD' ? null : obj.body, { status: 200, headers });
 }
 
-export async function handleDashboardApi(request: Request, env: DashboardEnv, url: URL): Promise<Response> {
+async function publishDashboardPreview(env: DashboardEnv, asset: Awaited<ReturnType<typeof assetById>>) {
+  if (asset) await publishPreview(env, asset, () => assetById(env.DB, asset.id)).catch(() => {
+    console.error('Public preview publication deferred', asset.id);
+  });
+}
+
+export async function handleDashboardApi(request: Request, env: DashboardEnv, url: URL, ctx?: ExecutionContext): Promise<Response> {
   const pathname = url.pathname;
   const method = request.method.toUpperCase();
 
@@ -609,7 +629,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   }
 
   // Public image delivery & leaderboard
-  if ((method === 'GET' || method === 'HEAD') && pathname.startsWith('/api/images/food-assets/')) {
+  if ((method === 'GET' || method === 'HEAD') && (pathname.startsWith('/api/images/food-assets/') || pathname.startsWith('/api/images/preview/'))) {
     const expected = adminToken(env);
     const supplied = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
     let access: ImageRequestAccess | undefined;
@@ -619,7 +639,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       if (isGitHubOwner(profile, env)) access = { role: 'admin' };
       else if (profile?.accessStatus === 'active') access = { role: 'contributor', profile };
     }
-    return await handleImageDelivery(request, env, url, access);
+    return await handleImageDelivery(request, env, url, access, ctx);
   }
 
   if (pathname === '/api/contributors/leaderboard' && method === 'GET') {
@@ -648,13 +668,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const search = (url.searchParams.get('search') || '').trim().toLowerCase();
     const all = await listAssets(env.DB);
     const filtered = all.filter((asset) => {
-      if (!canReadImageAsset(asset.approvalStatus, asset.contributorId, readAccess)) {
-        return false;
-      }
-      const visibility = (asset as ImageAsset & { visibility?: 'public' | 'private' }).visibility;
-      if (visibility === 'private' && readAccess?.role !== 'admin' && (readAccess?.role !== 'contributor' || readAccess.profile.id !== asset.contributorId)) {
-        return false;
-      }
+      if (!canReadImage(asset, readAccess)) return false;
       if (status && asset.approvalStatus !== status) return false;
       if (category && !asset.tags.includes(category)) return false;
       if (search && !asset.dishName.toLowerCase().includes(search) && !asset.universalName.toLowerCase().includes(search)) return false;
@@ -707,7 +721,10 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const assetId = decodeURIComponent(backfill[1]);
     const asset = await assetById(env.DB, assetId);
     if (!asset) return json({ error: 'Image not found in catalog.' }, 404);
-    if (asset.preview480Key) return json({ id: asset.id, status: 'already-ready' });
+    if (asset.preview480Key) {
+      await publishDashboardPreview(env, asset);
+      return json({ id: asset.id, status: 'already-ready' });
+    }
     const object = await env.FOOD_ASSETS.get(asset.storageKey);
     if (!object) return json({ error: 'Source image not found.' }, 404);
     try {
@@ -718,6 +735,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       if (!await setAssetPreview(env.DB, asset.id, asset.storageKey, destination, preview.bytes.length)) {
         return json({ error: 'Source image changed.' }, 409);
       }
+      await publishDashboardPreview(env, await assetById(env.DB, asset.id));
       return json({ id: asset.id, status: 'ready' });
     } catch (error) {
       if (error instanceof ImageInputError) return json({ error: error.message }, error.status);
@@ -731,6 +749,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const id = decodeURIComponent(deleteCatalogMatch[1]);
     const removed = await claimAssetDeletion(env.DB, id);
     if (!removed) return json({ error: 'Image not found in catalog.' }, 404);
+    await purgePreview(env, await queuePreviewPurge(env, url.origin, removed));
     await finishAssetDeletion(env.DB, env.FOOD_ASSETS, removed);
     return json({ success: true });
   }
@@ -751,8 +770,12 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     if (body.decision !== 'approve' && body.decision !== 'reject') {
       return json({ error: 'Decision must be "approve" or "reject".' }, 400);
     }
+    const previous = await assetById(env.DB, id);
+    const purge = previous && await queuePreviewPurge(env, url.origin, previous);
     const asset = await changeAssetStatus(env.DB, id, body.decision === 'approve' ? 'approved' : 'rejected', body.rejectionReason);
     if (!asset) return json({ error: 'Asset not found in review queue.' }, 404);
+    await purgePreview(env, purge);
+    await publishDashboardPreview(env, asset);
     const all = await listAssets(env.DB);
     const datasetStatus = computeDatasetStatus(
       all.filter((a) => a.approvalStatus === 'approved'),
@@ -770,12 +793,19 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   if (catalogStatusMatch && method === 'PATCH') {
     if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
     const id = decodeURIComponent(catalogStatusMatch[1]);
-    const body = (await request.json().catch(() => ({}))) as { status?: AssetApprovalStatus; reason?: string };
+    const body = (await request.json().catch(() => ({}))) as { status?: AssetApprovalStatus; reason?: string; visibility?: 'public' | 'private' };
     if (!body.status || !['approved', 'pending_review', 'rejected', 'revoked'].includes(body.status)) {
       return json({ error: 'Invalid approval status provided.' }, 400);
     }
-    const asset = await changeAssetStatus(env.DB, id, body.status, body.reason);
+    if (body.visibility !== undefined && body.visibility !== 'public' && body.visibility !== 'private') {
+      return json({ error: 'Invalid visibility provided.' }, 400);
+    }
+    const previous = await assetById(env.DB, id);
+    const purge = previous && await queuePreviewPurge(env, url.origin, previous);
+    const asset = await changeAssetStatus(env.DB, id, body.status, body.reason, body.visibility);
     if (!asset) return json({ error: 'Asset not found.' }, 404);
+    await purgePreview(env, purge);
+    await publishDashboardPreview(env, asset);
     return json({ asset });
   }
 
@@ -861,6 +891,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         await Promise.allSettled([env.FOOD_ASSETS.delete(storageKey), env.FOOD_ASSETS.delete(preview480Key)]);
         throw error;
       }
+      await publishDashboardPreview(env, record);
       return json({ success: true, asset: record });
     } catch (error) {
       if (error instanceof ImageInputError) return json({ error: error.message }, error.status);
@@ -1342,6 +1373,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
 }
 
 export async function expireDashboardAssets(env: DashboardEnv) {
+  await retryPreviewPurges(env);
   const days = (value: string | undefined, fallback: number) => Math.max(1, Math.min(365, Number(value) || fallback));
   const assets = await expiredAssets(env.DB, days(env.REJECTED_RETENTION_DAYS, 30), days(env.PENDING_RETENTION_DAYS, 90));
   for (const candidate of assets) {

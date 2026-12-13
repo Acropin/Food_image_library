@@ -825,7 +825,7 @@ export default {
     if (!url.pathname.startsWith('/api/v1/')) {
       if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders() });
       try {
-        return await handleDashboardApi(request, env, url);
+        return await handleDashboardApi(request, env, url, context);
       } catch (error) {
         console.error('Acropin dashboard API request failed:', error);
         return json({ error: 'Internal API error.' }, 500);
