@@ -154,6 +154,7 @@ export interface ImageAsset {
   processingQuality: number;
   focalPoint: FocalPoint;
   approvalStatus: AssetApprovalStatus;
+  visibility?: 'public' | 'private';
   rejectionReason?: string;
   createdAt: string;
   updatedAt: string;
@@ -162,6 +163,7 @@ export interface ImageAsset {
   universalName: string; // clean universal slug, e.g. "margherita-pizza"
   filename: string; // default single name format, e.g. "margherita-pizza.webp"
   originalByteSize?: number;
+  encodingResult?: 'optimized-webp';
   // Contributor DCO & GitHub Info
   contributorGitHub?: string;
   contributorId?: string;
