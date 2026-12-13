@@ -2,7 +2,7 @@
 
 import { menuImageQuality, negotiatePhotoFormat } from '../src/lib/images/delivery-policy';
 import { previewWatermark, previewWatermarkWidth } from '../src/lib/images/preview-watermark';
-import { handleDashboardApi, type DashboardEnv } from './dashboard';
+import { expireDashboardAssets, handleDashboardApi, type DashboardEnv } from './dashboard';
 
 interface Env extends DashboardEnv {
   DB: D1Database;
@@ -815,6 +815,7 @@ export class ApiKeyRateLimiter {
 }
 
 export default {
+  async scheduled(_event: ScheduledController, env: Env) { await expireDashboardAssets(env); },
   async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (!url.pathname.startsWith('/api/')) {

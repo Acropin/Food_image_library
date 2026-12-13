@@ -24,6 +24,9 @@ import type {
 import { downloadDashboardImage, ImageInputError, MAX_UPLOAD_BYTES, readLimited } from './dashboard-image-input';
 import { requestImageProcessing, type ImageProcessorEnv } from './dashboard-processor';
 
+import { assetById, changeAssetStatus, claimAssetDeletion, expiredAssets, findAsset, finishAssetDeletion,
+  listAssets, saveAsset, setAssetPreview } from './dashboard-assets';
+
 export interface DashboardEnv extends ImageProcessorEnv {
   DB: D1Database;
   FOOD_ASSETS: R2Bucket;
@@ -42,6 +45,8 @@ export interface DashboardEnv extends ImageProcessorEnv {
   GOOGLE_OAUTH_CALLBACK_URL?: string;
   GOOGLE_OWNER_EMAIL?: string;
   CONTRIBUTOR_DAILY_LIMIT?: string;
+  REJECTED_RETENTION_DAYS?: string;
+  PENDING_RETENTION_DAYS?: string;
   RAZORPAY_KEY_ID?: string;
   RAZORPAY_KEY_SECRET?: string;
   RAZORPAY_WEBHOOK_SECRET?: string;
@@ -53,7 +58,6 @@ const GOOGLE_OAUTH_STATE_COOKIE = 'acropin_google_oauth_state';
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
 const DEFAULT_GITHUB_OWNER_ID = '116822525';
 
-const CATALOG_KV_KEY = 'app-data/catalog.json';
 const TARGETS_KV_KEY = 'app-data/dataset-targets.json';
 const RESTAURANTS_KV_KEY = 'app-data/restaurants.json';
 const CONTRIBUTORS_KV_KEY = 'app-data/contributors.json';
@@ -348,8 +352,7 @@ async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL
     return json({ error: 'Invalid image path.' }, 400);
   }
 
-  const catalog = await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []);
-  const asset = catalog.find((item) => item.storageKey === key || item.publicUrl === url.pathname);
+  const asset = await findAsset(env.DB, key, url.pathname);
   if (asset && !canReadImageAsset(asset.approvalStatus, asset.contributorId, access)) {
     return json({ error: 'Image is not publicly available.' }, 403);
   }
@@ -408,7 +411,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const supplied = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
     const validToken = Boolean(expected) && safeEqual(supplied, expected);
     const contributor = await getSessionContributor(request, env);
-    const catalog = contributor ? await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []) : [];
+    const catalog = contributor ? await listAssets(env.DB) : [];
     const contributionCount = contributor ? countUserContributions(contributor, catalog) : 0;
     const adminAuthenticated = validToken || isGitHubOwner(contributor, env);
     const github = getGitHubConfig(env, url);
@@ -622,7 +625,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   if (pathname === '/api/contributors/leaderboard' && method === 'GET') {
     const [contributors, catalog] = await Promise.all([
       listContributors(env),
-      readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []),
+      listAssets(env.DB),
     ]);
     return json(buildMonthlyContributorLeaderboard(contributors, catalog), 200, {
       'Cache-Control': 'public, max-age=30, s-maxage=60',
@@ -643,7 +646,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const status = url.searchParams.get('status') as AssetApprovalStatus | null;
     const category = url.searchParams.get('category');
     const search = (url.searchParams.get('search') || '').trim().toLowerCase();
-    const all = await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []);
+    const all = await listAssets(env.DB);
     const filtered = all.filter((asset) => {
       if (!canReadImageAsset(asset.approvalStatus, asset.contributorId, readAccess)) {
         return false;
@@ -670,7 +673,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
     const [allContributors, catalog] = await Promise.all([
       listContributors(env),
-      readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []),
+      listAssets(env.DB),
     ]);
     const actualContributors = allContributors
       .map((c) => ({ ...publicContributor(c), contributionCount: countUserContributions(c, catalog) }))
@@ -702,8 +705,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   if (backfill && method === 'POST') {
     if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
     const assetId = decodeURIComponent(backfill[1]);
-    const all = await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []);
-    const asset = all.find((entry) => entry.id === assetId);
+    const asset = await assetById(env.DB, assetId);
     if (!asset) return json({ error: 'Image not found in catalog.' }, 404);
     if (asset.preview480Key) return json({ id: asset.id, status: 'already-ready' });
     const object = await env.FOOD_ASSETS.get(asset.storageKey);
@@ -713,12 +715,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       const { preview } = await requestImageProcessing(env, bytes, true);
       const destination = `food-assets/${asset.id}/v1/preview-480.webp`;
       await env.FOOD_ASSETS.put(destination, preview.bytes, { httpMetadata: { contentType: 'image/webp' } });
-      const latest = await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []);
-      const entry = latest.find((item) => item.id === asset.id && item.storageKey === asset.storageKey);
-      if (!entry) return json({ error: 'Source image changed.' }, 409);
-      entry.preview480Key = destination;
-      entry.preview480ByteSize = preview.bytes.length;
-      await writeKvJson(env, CATALOG_KV_KEY, latest);
+      if (!await setAssetPreview(env.DB, asset.id, asset.storageKey, destination, preview.bytes.length)) {
+        return json({ error: 'Source image changed.' }, 409);
+      }
       return json({ id: asset.id, status: 'ready' });
     } catch (error) {
       if (error instanceof ImageInputError) return json({ error: error.message }, error.status);
@@ -730,21 +729,16 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   if (deleteCatalogMatch && method === 'DELETE') {
     if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
     const id = decodeURIComponent(deleteCatalogMatch[1]);
-    const all = await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []);
-    const idx = all.findIndex((a) => a.id === id);
-    if (idx < 0) return json({ error: 'Image not found in catalog.' }, 404);
-    const [removed] = all.splice(idx, 1);
-    if (removed.storageKey) {
-      await env.FOOD_ASSETS.delete(removed.storageKey).catch(() => undefined);
-    }
-    await writeKvJson(env, CATALOG_KV_KEY, all);
+    const removed = await claimAssetDeletion(env.DB, id);
+    if (!removed) return json({ error: 'Image not found in catalog.' }, 404);
+    await finishAssetDeletion(env.DB, env.FOOD_ASSETS, removed);
     return json({ success: true });
   }
 
   // Review queue
   if (pathname === '/api/images/review-queue' && method === 'GET') {
     if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
-    const all = await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []);
+    const all = await listAssets(env.DB);
     const pending = all.filter((a) => a.approvalStatus === 'pending_review');
     return json({ pending, count: pending.length });
   }
@@ -757,13 +751,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     if (body.decision !== 'approve' && body.decision !== 'reject') {
       return json({ error: 'Decision must be "approve" or "reject".' }, 400);
     }
-    const all = await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []);
-    const asset = all.find((a) => a.id === id);
+    const asset = await changeAssetStatus(env.DB, id, body.decision === 'approve' ? 'approved' : 'rejected', body.rejectionReason);
     if (!asset) return json({ error: 'Asset not found in review queue.' }, 404);
-    asset.approvalStatus = body.decision === 'approve' ? 'approved' : 'rejected';
-    asset.rejectionReason = body.rejectionReason;
-    asset.updatedAt = new Date().toISOString();
-    await writeKvJson(env, CATALOG_KV_KEY, all);
+    const all = await listAssets(env.DB);
     const datasetStatus = computeDatasetStatus(
       all.filter((a) => a.approvalStatus === 'approved'),
       all.filter((a) => a.approvalStatus === 'pending_review')
@@ -784,13 +774,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     if (!body.status || !['approved', 'pending_review', 'rejected', 'revoked'].includes(body.status)) {
       return json({ error: 'Invalid approval status provided.' }, 400);
     }
-    const all = await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []);
-    const asset = all.find((a) => a.id === id);
+    const asset = await changeAssetStatus(env.DB, id, body.status, body.reason);
     if (!asset) return json({ error: 'Asset not found.' }, 404);
-    asset.approvalStatus = body.status;
-    asset.rejectionReason = body.reason;
-    asset.updatedAt = new Date().toISOString();
-    await writeKvJson(env, CATALOG_KV_KEY, all);
     return json({ asset });
   }
 
@@ -869,9 +854,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       await env.FOOD_ASSETS.put(storageKey, master.bytes, { httpMetadata: { contentType: 'image/webp' } });
       try {
         await env.FOOD_ASSETS.put(preview480Key, preview.bytes, { httpMetadata: { contentType: 'image/webp' } });
-        const all = await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []);
-        all.unshift(record);
-        await writeKvJson(env, CATALOG_KV_KEY, all);
+        if (!await saveAsset(env.DB, record)) {
+          throw new ImageInputError('This image has already been uploaded.', 409);
+        }
       } catch (error) {
         await Promise.allSettled([env.FOOD_ASSETS.delete(storageKey), env.FOOD_ASSETS.delete(preview480Key)]);
         throw error;
@@ -887,7 +872,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   // Dataset targets & menu tasks
   if (pathname === '/api/dataset/targets' && method === 'GET') {
     const targets = await readKvJson<DatasetTargetItem[]>(env, TARGETS_KV_KEY, []);
-    const catalog = await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []);
+    const catalog = await listAssets(env.DB);
     const approvedSlugs = new Set(catalog.filter((a) => a.approvalStatus === 'approved').map((a) => a.universalName));
     const pendingSlugs = new Set(catalog.filter((a) => a.approvalStatus === 'pending_review').map((a) => a.universalName));
     const rows = targets.map((t) => {
@@ -996,7 +981,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   }
 
   if (pathname === '/api/dataset/export-csv' && method === 'GET') {
-    const catalog = await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []);
+    const catalog = await listAssets(env.DB);
     const lines = ['id,dishName,category,approvalStatus,publicUrl'];
     for (const item of catalog) {
       lines.push([item.id, JSON.stringify(item.dishName), JSON.stringify(item.tags[0] || ''), item.approvalStatus, item.publicUrl || ''].join(','));
@@ -1060,7 +1045,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   if (previewMatch && method === 'POST') {
     const body = (await request.json().catch(() => ({}))) as { menuJson?: unknown };
     const rawItems = Array.isArray(body.menuJson) ? body.menuJson : [];
-    const catalog = await readKvJson<ImageAsset[]>(env, CATALOG_KV_KEY, []);
+    const catalog = await listAssets(env.DB);
     const items: ImportPreviewItem[] = rawItems.map((raw) => {
       const entry = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
       const name = String(entry.name || entry.dishName || '').trim();
@@ -1354,4 +1339,17 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   }
 
   return json({ error: `API route not found: ${method} ${pathname}` }, 404);
+}
+
+export async function expireDashboardAssets(env: DashboardEnv) {
+  const days = (value: string | undefined, fallback: number) => Math.max(1, Math.min(365, Number(value) || fallback));
+  const assets = await expiredAssets(env.DB, days(env.REJECTED_RETENTION_DAYS, 30), days(env.PENDING_RETENTION_DAYS, 90));
+  for (const candidate of assets) {
+    try {
+      const claimed = await claimAssetDeletion(env.DB, candidate.id, candidate);
+      if (claimed) await finishAssetDeletion(env.DB, env.FOOD_ASSETS, claimed);
+    } catch {
+      console.error('Image retention deferred', candidate.id);
+    }
+  }
 }
