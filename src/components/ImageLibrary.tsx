@@ -148,7 +148,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
     formData.append('licenseType', licenseTypeInput);
     formData.append('licenseEvidence', licenseEvidenceInput || 'Internal studio production');
     formData.append('requiredAttribution', attributionInput);
-    formData.append('autoApprove', autoApproveInput ? 'true' : 'false');
+    formData.append('submitDirect', autoApproveInput ? 'true' : 'false');
 
     try {
       const res = await apiFetch('/api/images/upload', {
@@ -164,7 +164,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
 
       setUploadFeedback({
         type: 'success',
-        message: `Stored one full-frame original. ${data.asset.width}×${data.asset.height} WebP is generated on demand at quality ${data.asset.processingQuality}.`,
+        message: `Stored one optimized ${data.asset.width}×${data.asset.height} WebP.`,
       });
 
       fetchAssets();
