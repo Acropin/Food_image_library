@@ -30,7 +30,10 @@ interface MenuImportReviewProps {
 
 
 
-export const MenuImportReview: React.FC<MenuImportReviewProps> = ({
+export const MenuImportReview: React.FC<MenuImportReviewProps> = (props) =>
+  <RestaurantImport key={props.currentRestaurantId} {...props} />;
+
+const RestaurantImport: React.FC<MenuImportReviewProps> = ({
   currentRestaurantId,
   onImportComplete,
 }) => {
@@ -43,15 +46,27 @@ export const MenuImportReview: React.FC<MenuImportReviewProps> = ({
 
   // Manual Override Modal
   const [activeOverrideItem, setActiveOverrideItem] = useState<ImportPreviewItem | null>(null);
-  const [approvedAssets, setApprovedAssets] = useState<ImageAsset[]>([]);
+  const [approvedAssets, setApprovedAssets] = useState<ImageAsset[] | null>(null);
+  const [pickerError, setPickerError] = useState(false);
   const [userOverrides, setUserOverrides] = useState<Record<string, string | null>>({});
 
   useEffect(() => {
-    apiFetch('/api/images/catalog?status=approved')
-      .then((r) => r.json())
-      .then((d) => setApprovedAssets(d.assets || []))
-      .catch(console.error);
-  }, []);
+    if (!activeOverrideItem || approvedAssets !== null) return;
+    const controller = new AbortController();
+    setPickerError(false);
+    apiFetch('/api/images/catalog?status=approved', { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('Image catalog unavailable');
+        const { assets } = await response.json();
+        if (!Array.isArray(assets)) throw new Error('Invalid image catalog');
+        if (!controller.signal.aborted) {
+          setApprovedAssets(assets.filter((asset) => asset.approvalStatus === 'approved' &&
+            (asset.visibility ?? 'public') === 'public'));
+        }
+      })
+      .catch(() => { if (!controller.signal.aborted) setPickerError(true); });
+    return () => controller.abort();
+  }, [activeOverrideItem, approvedAssets]);
 
   const handleRunPreview = async () => {
     setIsPreviewing(true);
@@ -70,7 +85,11 @@ export const MenuImportReview: React.FC<MenuImportReviewProps> = ({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Preview failed');
 
-      setPreviewItems(data.previewItems);
+      const items = data.previewItems ?? data.items;
+      if (!Array.isArray(items)) throw new Error('The server did not return a menu preview.');
+      setUserOverrides({});
+      setApprovedAssets(null);
+      setPreviewItems(items);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Invalid JSON or server error');
     } finally {
@@ -97,7 +116,16 @@ export const MenuImportReview: React.FC<MenuImportReviewProps> = ({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Commit failed');
 
-      setSummaryReport(data.summary);
+      setSummaryReport(data.summary ?? {
+        totalProcessed: previewItems.length,
+        automaticallyAssigned: previewItems.filter((item) => item.status === 'new_assignment').length,
+        preservedExisting: previewItems.filter((item) => item.status === 'preserved_existing').length,
+        noImageMatched: previewItems.filter((item) => item.status === 'no_image_match').length,
+        needsReview: previewItems.filter((item) => item.status === 'needs_review').length,
+        failedCount: 0, timestamp: new Date().toISOString(),
+      });
+      setPreviewItems(null);
+      setUserOverrides({});
       if (onImportComplete) onImportComplete();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Error committing menu import');
@@ -118,12 +146,12 @@ export const MenuImportReview: React.FC<MenuImportReviewProps> = ({
       prev
         ? prev.map((item) => {
             if (item.id === activeOverrideItem.id) {
-              const matchedAsset = assetId ? approvedAssets.find((a) => a.id === assetId) : undefined;
+              const matchedAsset = assetId ? approvedAssets?.find((a) => a.id === assetId) : undefined;
               return {
                 ...item,
                 proposedAsset: matchedAsset,
                 status: assetId ? 'manual_locked' : 'no_image_match',
-                isLocked: Boolean(assetId),
+                isLocked: true,
               };
             }
             return item;
@@ -162,7 +190,8 @@ export const MenuImportReview: React.FC<MenuImportReviewProps> = ({
         <textarea
           rows={9}
           value={jsonText}
-          onChange={(e) => setJsonText(e.target.value)}
+          disabled={isPreviewing || isCommitting}
+          onChange={(e) => { setJsonText(e.target.value); setPreviewItems(null); setUserOverrides({}); }}
           className="w-full p-3.5 bg-slate-950 border border-slate-800 rounded-xl font-mono text-xs text-slate-200 focus:outline-none focus:border-amber-500 mb-4"
         />
 
@@ -429,13 +458,17 @@ export const MenuImportReview: React.FC<MenuImportReviewProps> = ({
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-              {approvedAssets.map((asset) => (
+              {pickerError && <p role="alert">Could not load photos. Reopen the picker to retry.</p>}
+              {!pickerError && !approvedAssets && <p role="status">Loading photos…</p>}
+              {approvedAssets?.length === 0 && <p>No approved public photos yet.</p>}
+              {approvedAssets?.map((asset) => (
                 <div
                   key={asset.id}
                   onClick={() => handleApplyOverride(asset.id)}
                   className="cursor-pointer bg-slate-950 border border-slate-800 hover:border-amber-500 rounded-xl p-2 transition group"
                 >
                   <img
+                    loading="lazy" decoding="async"
                     src={asset.publicUrl}
                     alt={asset.dishName}
                     className="w-full aspect-square object-contain rounded-lg bg-black mb-1.5"

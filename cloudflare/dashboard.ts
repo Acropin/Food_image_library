@@ -25,11 +25,15 @@ import { downloadDashboardImage, ImageInputError, MAX_UPLOAD_BYTES, readLimited 
 import { requestImageProcessing, type ImageProcessorEnv } from './dashboard-processor';
 
 import { assetById, changeAssetStatus, claimAssetDeletion, expiredAssets, findAsset, finishAssetDeletion,
-  listAssets, protectMenuAsset, saveAsset, setAssetPreview } from './dashboard-assets';
+  listAssets, saveAsset, setAssetPreview } from './dashboard-assets';
 
+import { normalizeMenuInput } from '../src/lib/import/menu-input';
+import { menuPhotos } from './dashboard-assets';
 import { canReadImage, edgeCache, LEGACY_CACHE, isAnonymousImageRequest, isPublicImage, mirrorUrl, previewHeaders,
   previewResponse, previewVersion, publishPreview, purgePreview, queuePreviewPurge, retryPreviewPurges, versionPath,
   type ImageCacheEnv } from './dashboard-image-cache';
+
+import { approvedMissingMetadata, isPrebuiltOnly, previewExists, recordPreviewCheck, setDeliveryMode } from './dashboard-rollout';
 
 export interface DashboardEnv extends ImageProcessorEnv, ImageCacheEnv {
   DB: D1Database;
@@ -372,7 +376,9 @@ async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL
   if (versioned && (!isPublicImage(asset) || !asset.preview480Key || versioned[1] !== previewVersion(asset))) {
     return fail('Image not found.', 404);
   }
-  if (access && !versioned) {
+  const ownsImage = access?.role === 'admin' ||
+    (access?.role === 'contributor' && Boolean(asset.contributorId) && asset.contributorId === access.profile.id);
+  if (ownsImage && !versioned) {
     const source = await env.FOOD_ASSETS.get(asset.storageKey);
     return source ? new Response(request.method === 'HEAD' ? null : source.body, { headers: {
       'Content-Type': source.httpMetadata?.contentType || 'image/webp', 'Cache-Control': 'private, no-store',
@@ -407,6 +413,7 @@ async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL
   }
 
   // Only unmigrated legacy assets retain the temporary live watermark path.
+  if (await isPrebuiltOnly(env.DB)) return fail('Image preview not found.', 404);
   const object = await env.FOOD_ASSETS.get(asset.storageKey);
   if (!object) return fail('Image not found.', 404);
   try {
@@ -662,6 +669,13 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
 
   // Public catalog read (approved assets for visitors; own pending + approved for signed-in users)
   if (pathname === '/api/images/catalog' && method === 'GET') {
+    // Opt-in projection for the native menu picker. Never include contributor
+    // metadata, storage keys, session details or subscription credentials.
+    if (url.searchParams.get('view') === 'menu') {
+      const search = (url.searchParams.get('search') || '').trim().slice(0, 120).toLowerCase();
+      const assets = await menuPhotos(env.DB, search);
+      return json({ assets, count: assets.length }, 200, { 'Cache-Control': 'private, no-store' });
+    }
     const expected = adminToken(env);
     const supplied = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
     let readAccess: ImageRequestAccess | undefined;
@@ -678,11 +692,11 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const filtered = all.filter((asset) => {
       if (!canReadImage(asset, readAccess)) return false;
       if (status && asset.approvalStatus !== status) return false;
-      if (category && !asset.tags.includes(category)) return false;
-      if (search && !asset.dishName.toLowerCase().includes(search) && !asset.universalName.toLowerCase().includes(search)) return false;
+      if (category && !asset.tags?.includes(category)) return false;
+      if (search && !asset.dishName?.toLowerCase().includes(search) && !asset.universalName?.toLowerCase().includes(search)) return false;
       return true;
     });
-    return json({ assets: filtered, count: filtered.length });
+    return json({ assets: filtered, count: filtered.length }, 200, { 'Cache-Control': 'private, no-store' });
   }
 
   // Require auth for all remaining /api/* routes
@@ -723,13 +737,57 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     return json({ dishes: CANONICAL_DISHES });
   }
 
+  if (pathname === '/api/admin/preview-rollout/check' && method === 'POST') {
+    if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
+    const body = await request.json<{ ids?: unknown[] }>().catch(() => null);
+    if (!Array.isArray(body?.ids) || !body.ids.length || body.ids.length > 12 ||
+        body.ids.some((id) => typeof id !== 'string' || !/^[a-z0-9_-]{1,128}$/i.test(id))) {
+      return json({ error: 'Provide 1–12 image IDs.' }, 400);
+    }
+    const missing: string[] = [];
+    for (const id of new Set(body.ids as string[])) {
+      const asset = await assetById(env.DB, id);
+      if (asset?.approvalStatus !== 'approved') continue;
+      if (!asset.preview480Key || !await previewExists(env.FOOD_ASSETS, asset.preview480Key)) {
+        missing.push(id);
+      } else {
+        await recordPreviewCheck(env.DB, id, asset.preview480Key);
+      }
+    }
+    return json({ missing }, missing.length ? 409 : 200, { 'Cache-Control': 'private, no-store' });
+  }
+
+  if (pathname === '/api/admin/preview-rollout' && (method === 'GET' || method === 'PUT')) {
+    if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
+    if (method === 'PUT') {
+      const body = await request.json<{ mode?: unknown }>().catch(() => null);
+      if (body?.mode !== 'legacy' && body?.mode !== 'prebuilt') {
+        return json({ error: 'Select legacy or prebuilt delivery.' }, 400);
+      }
+      if (!await setDeliveryMode(env.DB, body.mode === 'prebuilt')) {
+        return json({ error: 'Approved assets are missing prebuilt previews or recent R2 checks.' }, 409);
+      }
+    }
+    return json({
+      mode: await isPrebuiltOnly(env.DB) ? 'prebuilt' : 'legacy',
+      approvedMissingMetadata: await approvedMissingMetadata(env.DB),
+      processorConfigured: Boolean(env.IMAGE_PROCESSOR_URL && env.IMAGE_PROCESSOR_TOKEN),
+      mirrorConfigured: Boolean(env.PUBLIC_PREVIEWS && env.PUBLIC_PREVIEW_ORIGIN),
+      purgeConfigured: Boolean(env.IMAGE_CACHE_ZONE_ID && env.IMAGE_CACHE_PURGE_TOKEN),
+      queuedPurges: await env.DB.prepare('SELECT count(*) AS total FROM dashboard_preview_purges').first<number>('total'),
+    }, 200, { 'Cache-Control': 'private, no-store' });
+  }
+
   const backfill = /^\/api\/images\/collection\/([^/]+)\/preview$/u.exec(pathname);
-  if (backfill && method === 'POST') {
+  if (backfill && (method === 'POST' || method === 'HEAD')) {
     if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
     const assetId = decodeURIComponent(backfill[1]);
     const asset = await assetById(env.DB, assetId);
     if (!asset) return json({ error: 'Image not found in catalog.' }, 404);
-    if (asset.preview480Key) {
+    const ready = await previewExists(env.FOOD_ASSETS, asset.preview480Key);
+    if (method === 'HEAD') return new Response(null, { status: ready ? 204 : 404,
+      headers: { 'Cache-Control': 'private, no-store' } });
+    if (ready) {
       await publishDashboardPreview(env, asset);
       return json({ id: asset.id, status: 'already-ready' });
     }
@@ -782,7 +840,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     }
     const change = await changeAssetStatus(env.DB, id, body.decision === 'approve' ? 'approved' : 'rejected', body.rejectionReason, undefined,
       (previous) => queuePreviewPurge(env, url.origin, previous));
-    if (!change) return json({ error: 'Asset not found in review queue.' }, 404);
+    if (!change) return json({ error: 'Asset not found or its prebuilt preview is missing.' }, 409);
     const asset = change.current;
     await purgePreview(env, await queuePreviewPurge(env, url.origin, change.previous));
     await publishDashboardPreview(env, asset);
@@ -812,7 +870,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     }
     const change = await changeAssetStatus(env.DB, id, body.status, body.reason, body.visibility,
       (previous) => queuePreviewPurge(env, url.origin, previous));
-    if (!change) return json({ error: 'Asset not found.' }, 404);
+    if (!change) return json({ error: 'Asset not found or its prebuilt preview is missing.' }, 409);
     const asset = change.current;
     await purgePreview(env, await queuePreviewPurge(env, url.origin, change.previous));
     await publishDashboardPreview(env, asset);
@@ -913,7 +971,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   // Dataset targets & menu tasks
   if (pathname === '/api/dataset/targets' && method === 'GET') {
     const targets = await readKvJson<DatasetTargetItem[]>(env, TARGETS_KV_KEY, []);
-    const catalog = await listAssets(env.DB);
+    const catalog = (await listAssets(env.DB)).filter((asset) => canReadImage(asset, access));
     const approvedSlugs = new Set(catalog.filter((a) => a.approvalStatus === 'approved').map((a) => a.universalName));
     const pendingSlugs = new Set(catalog.filter((a) => a.approvalStatus === 'pending_review').map((a) => a.universalName));
     const rows = targets.map((t) => {
@@ -1041,6 +1099,34 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   const canAccessRestaurant = (tenant: OwnedRestaurantMenu): boolean =>
     access.role === 'admin' || (access.role === 'contributor' && tenant.ownerId === access.profile.id);
 
+  // Compare the original JSON in the same statement that checks the new
+  // assignments. A concurrent write to another venue cannot be silently lost.
+  const saveRestaurants = async (list: OwnedRestaurantMenu[], previous: string | null, images: Set<string>) => {
+    const now = new Date().toISOString();
+    const next = JSON.stringify(list);
+    if (previous === null) {
+      const result = await env.DB.prepare('INSERT OR IGNORE INTO app_kv VALUES (?, ?, ?)').bind(RESTAURANTS_KV_KEY, next, now).run();
+      return result.meta.changes === 1;
+    }
+    const result = await env.DB.prepare(`UPDATE app_kv SET value_json = ?, updated_at = ?
+      WHERE key = ? AND value_json = ? AND NOT EXISTS (
+        SELECT 1 FROM json_each(?) selected WHERE NOT EXISTS (
+          SELECT 1 FROM dashboard_assets a WHERE a.id = selected.value AND a.deleting = 0
+            AND a.status = 'approved' AND coalesce(a.visibility, 'public') = 'public'
+        )
+      )`).bind(next, now, RESTAURANTS_KV_KEY, previous, JSON.stringify([...images])).run();
+    return result.meta.changes === 1;
+  };
+  const loadRestaurants = async () => {
+    const record = await env.DB.prepare('SELECT value_json FROM app_kv WHERE key = ?').bind(RESTAURANTS_KV_KEY)
+      .first<{ value_json: string }>();
+    const previous = record?.value_json ?? null;
+    const list = (previous === null ? [] : JSON.parse(previous)) as OwnedRestaurantMenu[];
+    if (!Array.isArray(list)) throw new Error('Invalid restaurant catalog.');
+    return { previous, list };
+  };
+  const conflict = () => json({ error: 'The menu or selected image changed. Reload and try again.' }, 409);
+
   if (pathname === '/api/restaurants' && method === 'GET') {
     const list = await readKvJson<OwnedRestaurantMenu[]>(env, RESTAURANTS_KV_KEY, []);
     const visible = access.role === 'admin'
@@ -1066,9 +1152,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       items: [],
       updatedAt: now,
     };
-    const list = await readKvJson<OwnedRestaurantMenu[]>(env, RESTAURANTS_KV_KEY, []);
+    const { previous, list } = await loadRestaurants();
     list.unshift(created);
-    await writeKvJson(env, RESTAURANTS_KV_KEY, list);
+    if (!await saveRestaurants(list, previous, new Set())) return conflict();
     return json({ restaurant: created }, 201);
   }
 
@@ -1084,23 +1170,40 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
 
   const previewMatch = /^\/api\/restaurants\/([^/]+)\/import-preview$/u.exec(pathname);
   if (previewMatch && method === 'POST') {
+    const id = decodeURIComponent(previewMatch[1]);
+    const list = await readKvJson<OwnedRestaurantMenu[]>(env, RESTAURANTS_KV_KEY, []);
+    const tenant = list.find((r) => r.restaurantId === id || r.id === id);
+    if (!tenant) return json({ error: 'Restaurant not found.' }, 404);
+    if (!canAccessRestaurant(tenant)) return json({ error: 'Forbidden: restaurant belongs to another owner.' }, 403);
     const body = (await request.json().catch(() => ({}))) as { menuJson?: unknown };
-    const rawItems = Array.isArray(body.menuJson) ? body.menuJson : [];
-    const catalog = await listAssets(env.DB);
-    const items: ImportPreviewItem[] = rawItems.map((raw) => {
-      const entry = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-      const name = String(entry.name || entry.dishName || '').trim();
-      const matched = matchCanonicalDish(name);
-      const proposedAsset = matched.canonicalDish
-        ? catalog.find((a) => a.approvalStatus === 'approved' && a.canonicalDishId === matched.canonicalDish?.id)
-        : undefined;
+    let rawItems;
+    try { rawItems = normalizeMenuInput(body.menuJson); }
+    catch (error) { return json({ error: error instanceof Error ? error.message : 'Invalid menu.' }, 400); }
+    if (!rawItems.length || rawItems.length > 250) return json({ error: 'Import 1 to 250 items at once.' }, 400);
+    const byDish = new Map<string, ImageAsset>();
+    const byId = new Map<string, ImageAsset>();
+    for (const asset of await listAssets(env.DB)) {
+      if (!isPublicImage(asset)) continue;
+      byId.set(asset.id, asset);
+      if (asset.canonicalDishId && !byDish.has(asset.canonicalDishId)) byDish.set(asset.canonicalDishId, asset);
+    }
+    const dishKey = (item: { name: string; category: string }) => JSON.stringify([item.name.toLowerCase(), item.category]);
+    const currentById = new Map(tenant.items.map((item) => [item.id, item]));
+    const currentByName = new Map(tenant.items.map((item) => [dishKey(item), item]));
+    const items: ImportPreviewItem[] = rawItems.map((entry) => {
+      const existing = entry.id ? currentById.get(entry.id) : currentByName.get(dishKey(entry));
+      const assignment = existing?.imageAssignment;
+      const retain = Boolean(assignment?.isLocked || assignment?.imageAssetId || existing?.resolvedImageUrl);
+      const matched = matchCanonicalDish(entry.name);
+      const proposedAsset = retain ? byId.get(assignment?.imageAssetId ?? '') :
+        matched.canonicalDish && matched.confidence >= 0.85 && !matched.requiresReview
+          ? byDish.get(matched.canonicalDish.id) : undefined;
       return {
-        id: String(entry.id || crypto.randomUUID()),
-        name,
-        category: String(entry.category || matched.canonicalDish?.category || 'Uncategorized'),
-        price: Number(entry.price || 0),
-        description: String(entry.description || ''),
-        status: proposedAsset ? 'new_assignment' : matched.canonicalDish ? 'needs_review' : 'no_image_match',
+        ...entry,
+        id: existing?.id || entry.id || crypto.randomUUID(),
+        description: entry.description || '',
+        status: retain ? 'preserved_existing' : proposedAsset ? 'new_assignment' : matched.canonicalDish ? 'needs_review' : 'no_image_match',
+        existingAssetId: assignment?.imageAssetId,
         canonicalMatch: matched.canonicalDish
           ? {
               dishId: matched.canonicalDish.id,
@@ -1110,56 +1213,55 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
             }
           : undefined,
         proposedAsset,
-        isLocked: false,
+        isLocked: assignment?.isLocked ?? false,
       };
     });
-    return json({ items, summary: { totalProcessed: items.length, automaticallyAssigned: items.filter((i) => i.proposedAsset).length, preservedExisting: 0, needsReview: items.filter((i) => !i.proposedAsset).length } });
+    return json({ items, summary: { totalProcessed: items.length, automaticallyAssigned: items.filter((i) => i.status === 'new_assignment').length, preservedExisting: items.filter((i) => i.status === 'preserved_existing').length, needsReview: items.filter((i) => i.status === 'needs_review').length } });
   }
 
   const commitMatch = /^\/api\/restaurants\/([^/]+)\/import-commit$/u.exec(pathname);
   if (commitMatch && method === 'POST') {
     const id = decodeURIComponent(commitMatch[1]);
-    const body = (await request.json().catch(() => ({}))) as { previewItems?: ImportPreviewItem[]; userOverrides?: Record<string, string>; actor?: string };
-    const list = await readKvJson<OwnedRestaurantMenu[]>(env, RESTAURANTS_KV_KEY, []);
+    const body = (await request.json().catch(() => ({}))) as { previewItems?: ImportPreviewItem[]; userOverrides?: Record<string, string | null> };
+    const { previous, list } = await loadRestaurants();
     const tenant = list.find((r) => r.restaurantId === id || r.id === id);
     if (!tenant) return json({ error: 'Restaurant not found.' }, 404);
     if (!canAccessRestaurant(tenant)) return json({ error: 'Forbidden: restaurant belongs to another owner.' }, 403);
     const items = Array.isArray(body.previewItems) ? body.previewItems : [];
+    if (!items.length || items.length > 250 || items.some((item) => !item || typeof item.id !== 'string' || !item.id.trim())
+        || new Set(items.map((item) => item.id)).size !== items.length) return json({ error: 'Use distinct menu item IDs.' }, 400);
+    let validated;
+    try { validated = normalizeMenuInput(items); }
+    catch { return json({ error: 'Invalid menu items.' }, 400); }
     const now = new Date().toISOString();
-    for (const item of items) {
-      const override = body.userOverrides?.[item.id];
-      const imageId = override || item.proposedAsset?.id;
-      if (imageId) {
-        const selected = await assetById(env.DB, imageId);
-        if (!selected || !canReadImage(selected, access) || !await protectMenuAsset(env.DB, imageId)) {
-          return json({ error: 'The selected image is no longer available.' }, 409);
-        }
-      }
+    const selected = new Set<string>();
+    const current = new Map(tenant.items.map((item) => [item.id, item]));
+    for (const [index, item] of items.entries()) {
+      const existing = current.get(item.id);
+      const manual = Object.prototype.hasOwnProperty.call(body.userOverrides ?? {}, item.id);
+      const keep = !manual && (existing?.imageAssignment?.imageAssetId || existing?.imageAssignment?.isLocked || existing?.resolvedImageUrl);
+      const imageId = manual ? body.userOverrides![item.id] : item.proposedAsset?.id;
       const nextItem: MenuItem = {
-        id: item.id,
-        name: item.name,
-        category: item.category,
-        price: item.price,
-        description: item.description,
-        dietary: item.dietary,
-        isAvailable: true,
-        imageAssignment: {
-          id: crypto.randomUUID(),
-          restaurantId: tenant.restaurantId,
-          menuItemId: item.id,
-          imageAssetId: imageId,
-          assignmentMethod: override ? 'manual_owner' : 'automatic_exact',
-          matchConfidence: item.canonicalMatch?.confidence || 0,
-          assignedAt: now,
-          assignedBy: body.actor || 'owner',
-          isLocked: Boolean(override),
-          auditTrail: [],
-        },
+        ...existing, ...validated[index], id: item.id, description: validated[index].description || '',
+        isAvailable: existing?.isAvailable ?? validated[index].isAvailable ?? true,
       };
-      tenant.items.push(nextItem);
+      if (!keep && (manual || imageId)) {
+        if (imageId != null && (typeof imageId !== 'string' || !imageId)) return json({ error: 'Invalid asset ID.' }, 400);
+        if (imageId) selected.add(imageId);
+        delete nextItem.resolvedImageUrl;
+        delete nextItem.attribution;
+        nextItem.imageAssignment = {
+          id: crypto.randomUUID(), restaurantId: tenant.restaurantId, menuItemId: item.id, imageAssetId: imageId ?? undefined,
+          assignmentMethod: manual ? 'manual_owner' : 'automatic_exact', matchConfidence: item.canonicalMatch?.confidence || 0,
+          assignedAt: now, assignedBy: access.role === 'admin' ? 'admin_owner' : access.profile.id,
+          isLocked: manual, auditTrail: existing?.imageAssignment?.auditTrail ?? [],
+        };
+      }
+      current.set(item.id, nextItem);
     }
+    tenant.items = [...current.values()];
     tenant.updatedAt = now;
-    await writeKvJson(env, RESTAURANTS_KV_KEY, list);
+    if (!await saveRestaurants(list, previous, selected)) return conflict();
     return json({ success: true, menu: tenant });
   }
 
@@ -1168,23 +1270,23 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const id = decodeURIComponent(assignMatch[1]);
     const itemId = decodeURIComponent(assignMatch[2]);
     const body = (await request.json().catch(() => ({}))) as { assetId?: string };
-    const list = await readKvJson<OwnedRestaurantMenu[]>(env, RESTAURANTS_KV_KEY, []);
+    const { previous, list } = await loadRestaurants();
     const tenant = list.find((r) => r.restaurantId === id || r.id === id);
     const item = tenant?.items.find((m: MenuItem) => m.id === itemId);
     if (!tenant || !item) return json({ error: 'Menu item or restaurant not found.' }, 404);
     if (!canAccessRestaurant(tenant)) return json({ error: 'Forbidden: restaurant belongs to another owner.' }, 403);
-    if (item.imageAssignment) {
-      if (body.assetId) {
-        const selected = await assetById(env.DB, body.assetId);
-        if (!selected || !canReadImage(selected, access) || !await protectMenuAsset(env.DB, body.assetId)) {
-          return json({ error: 'The selected image is no longer available.' }, 409);
-        }
-      }
-      item.imageAssignment.imageAssetId = body.assetId;
-      item.imageAssignment.assignmentMethod = 'manual_owner';
-      item.imageAssignment.assignedAt = new Date().toISOString();
-    }
-    await writeKvJson(env, RESTAURANTS_KV_KEY, list);
+    if (body.assetId !== null && (typeof body.assetId !== 'string' || !body.assetId)) return json({ error: 'Invalid asset ID.' }, 400);
+    const now = new Date().toISOString();
+    item.imageAssignment = {
+      id: item.imageAssignment?.id ?? crypto.randomUUID(), restaurantId: tenant.restaurantId, menuItemId: itemId,
+      imageAssetId: body.assetId ?? undefined, assignmentMethod: 'manual_owner', matchConfidence: 1,
+      assignedAt: now, assignedBy: access.role === 'admin' ? 'admin_owner' : access.profile.id,
+      isLocked: true, auditTrail: item.imageAssignment?.auditTrail ?? [],
+    };
+    delete item.resolvedImageUrl;
+    delete item.attribution;
+    tenant.updatedAt = now;
+    if (!await saveRestaurants(list, previous, new Set(body.assetId ? [body.assetId] : []))) return conflict();
     return json({ item });
   }
 

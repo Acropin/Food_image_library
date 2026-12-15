@@ -104,3 +104,6 @@ Cache API hits on the Worker route still count as Worker requests. Legacy URLs
 still enter the Worker when a browser has to resolve them. Revocation removes
 the mirror object and requests an exact-URL, zone-wide purge; already cached
 browser copies may remain readable for up to the browser TTL.
+
+For ordered production steps, verification probes, rollback commands, and
+revocation timing, see the [food image rollout runbook](docs/food-image-rollout.md).

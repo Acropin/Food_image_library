@@ -35,4 +35,4 @@ application.post('/process', (request, response, next) => {
 application.use((error: { status?: number }, _request: express.Request, response: express.Response, _next: express.NextFunction) => {
   response.status(error.status === 413 ? 413 : 400).json({ error: 'Invalid image request or input exceeds 20 MiB.' });
 });
-application.listen(Number(process.env.PORT || 8788));
+application.listen(Number(process.env.PORT || 8788), process.env.BIND_HOST || '127.0.0.1');

@@ -13,3 +13,5 @@ coverage/
 .wrangler/
 .dev.vars*
 .local-data/
+
+.food-rollout-*.json

@@ -21,6 +21,35 @@ export async function listAssets(db: D1Database): Promise<DashboardAsset[]> {
   }
 }
 
+export async function menuPhotos(db: D1Database, search: string) {
+  // SQLite lower() is ASCII only. Preserve the full Unicode search semantics
+  // below when the query includes non-ASCII letters.
+  const simple = /^[\x00-\x7f]*$/.test(search);
+  try {
+    const { results } = await db.prepare(`SELECT json_extract(data, '$.dishName') AS dishName,
+      universal_name AS universalName, public_url AS publicUrl, status AS approvalStatus,
+      coalesce(visibility, 'public') AS visibility, json_extract(data, '$.licenseType') AS licenseType
+      FROM dashboard_assets WHERE deleting = 0 AND status = 'approved'
+        AND coalesce(visibility, 'public') = 'public'
+        AND json_extract(data, '$.licenseType') IN ('CC0', 'CC0-1.0')
+        AND coalesce(trim(json_extract(data, '$.requiredAttribution')), '') = ''
+        AND (? = '' OR instr(lower(json_extract(data, '$.dishName')), ?) > 0 OR instr(lower(universal_name), ?) > 0)
+      ORDER BY updated_at DESC, id LIMIT ?`)
+      .bind(simple ? search : '', search, search, search && simple ? 20 : -1)
+      .all<{ dishName: string; universalName: string; publicUrl: string; approvalStatus: string; visibility: string; licenseType: string }>();
+    return simple ? results : results.filter((row) => row.dishName?.toLowerCase().includes(search) ||
+      row.universalName?.toLowerCase().includes(search)).slice(0, 20);
+  } catch (error) {
+    if (!missingTable(error)) throw error;
+    const matches = (await oldCatalog(db)).filter((asset) => asset.approvalStatus === 'approved' &&
+      (asset.visibility ?? 'public') === 'public' && ['CC0', 'CC0-1.0'].includes(asset.licenseType) &&
+      !asset.requiredAttribution?.trim() && (!search || asset.dishName?.toLowerCase().includes(search) ||
+        asset.universalName?.toLowerCase().includes(search)));
+    return (search ? matches.slice(0, 20) : matches).map(({ dishName, universalName, publicUrl, approvalStatus, visibility, licenseType }) =>
+      ({ dishName, universalName, publicUrl, approvalStatus, visibility, licenseType }));
+  }
+}
+
 export async function findAsset(db: D1Database, key: string, pathname: string): Promise<DashboardAsset | undefined> {
   try {
     return decode(await db.prepare(`SELECT data FROM dashboard_assets
@@ -46,10 +75,17 @@ export async function changeAssetStatus(db: D1Database, id: string, status: Asse
     const updatedAt = new Date(Math.max(Date.now(), Number.isFinite(oldTime) ? oldTime + 1 : 0)).toISOString();
     const current = decode(await db.prepare(`UPDATE dashboard_assets
       SET data = json_patch(data, ?), ever_published = max(ever_published, ?)
-      WHERE id = ? AND updated_at IS ? AND deleting = 0 RETURNING data`).bind(JSON.stringify({
+      WHERE id = ? AND updated_at IS ? AND deleting = 0
+      AND (? <> 'approved' OR coalesce(json_extract(data, '$.preview480Key'), '') <> ''
+        OR NOT EXISTS (SELECT 1 FROM app_kv WHERE key = 'app-data/preview-rollout' AND value_json = 'true'))
+      RETURNING data`).bind(JSON.stringify({
       approvalStatus: status, rejectionReason: reason ?? null, visibility, updatedAt,
-    }), Number(status === 'approved'), id, previous.updatedAt ?? null).first<{ data: string }>());
+    }), Number(status === 'approved'), id, previous.updatedAt ?? null, status).first<{ data: string }>());
     if (current) return { previous, current };
+    if (status === 'approved' && !previous.preview480Key) {
+      const mode = await db.prepare("SELECT value_json FROM app_kv WHERE key = 'app-data/preview-rollout'").first<string>('value_json');
+      if (mode === 'true') return undefined;
+    }
   }
   throw new Error('The image status changed concurrently. Retry the review decision.');
 }
@@ -82,11 +118,6 @@ export async function claimAssetDeletion(db: D1Database, id: string, retention?:
 export async function finishAssetDeletion(db: D1Database, bucket: R2Bucket, asset: DashboardAsset) {
   await bucket.delete([asset.storageKey, ...(asset.preview480Key ? [asset.preview480Key] : [])]);
   await db.prepare('DELETE FROM dashboard_assets WHERE id = ? AND deleting = 1').bind(asset.id).run();
-}
-
-export async function protectMenuAsset(db: D1Database, id: string) {
-  const result = await db.prepare('UPDATE dashboard_assets SET ever_published = 1 WHERE id = ? AND deleting = 0').bind(id).run();
-  return result.meta.changes === 1;
 }
 
 export async function expiredAssets(db: D1Database, rejectedDays: number, pendingDays: number) {

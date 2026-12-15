@@ -1,7 +1,7 @@
 import sharp from 'sharp';
 import { previewWatermark, previewWatermarkWidth } from './preview-watermark';
 
-const sharpInput = { failOn: 'error' as const, limitInputPixels: 48_000_000 };
+const sharpInput = { failOn: 'error' as const, limitInputPixels: 50_000_000 };
 
 async function encode(frame: Buffer, limit: number, target: number, overlay?: Buffer) {
   let best: { bytes: Buffer; quality: number } | undefined;

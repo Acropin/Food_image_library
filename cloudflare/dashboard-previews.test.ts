@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
@@ -42,6 +43,10 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
   let transforms = 0;
   const bucket = {
     async put(key: string, bytes: Uint8Array) { objects.set(key, bytes); },
+    async head(key: string) {
+      const bytes = objects.get(key);
+      return bytes ? { size: bytes.length, httpMetadata: { contentType: 'image/webp' } } : null;
+    },
     async get(key: string) { return objects.has(key) ? { body: new Blob([Uint8Array.from(objects.get(key)!)]).stream() } : null; },
     async delete(keys: string | string[]) { for (const key of [keys].flat()) objects.delete(key); },
   } as unknown as R2Bucket;
@@ -173,4 +178,107 @@ test('revocation sends a global URL purge and stops delivery from the compatibil
   assert.equal(f.entries.size, 0);
   assert.equal((await f.call(current)).status, 403);
   assert.equal((await f.call(asset.publicUrl)).status, 403);
+});
+
+test('rollout refuses cutover until every approved preview has a recent physical R2 check', async (t) => {
+  const built = sample('rollout-ready', { preview480Key: 'food-assets/rollout-ready/v1/preview-480.webp' });
+  const legacy = sample('rollout-missing');
+  const f = fixture(t, [built, legacy]);
+  const mode = (value: string) => f.call('/api/admin/preview-rollout', {
+    method: 'PUT', headers: admin, body: JSON.stringify({ mode: value }),
+  });
+  const verify = (ids: string[]) => f.call('/api/admin/preview-rollout/check', {
+    method: 'POST', headers: admin, body: JSON.stringify({ ids }),
+  });
+  assert.equal((await mode('prebuilt')).status, 409);
+  assert.equal((await f.call('/api/images/collection/rollout-ready/preview', { method: 'HEAD', headers: admin })).status, 404);
+  assert.equal((await verify([built.id])).status, 409);
+  f.objects.set(built.preview480Key!, fakeWebp);
+  assert.equal((await f.call('/api/images/collection/rollout-ready/preview', { method: 'HEAD', headers: admin })).status, 204);
+  assert.equal((await verify([built.id])).status, 200);
+  assert.equal((await mode('prebuilt')).status, 409);
+  await changeAssetStatus(f.db, legacy.id, 'pending_review');
+  const switched = await mode('prebuilt');
+  assert.equal(switched.status, 200);
+  assert.equal((await switched.json() as { mode: string }).mode, 'prebuilt');
+  assert.equal(await changeAssetStatus(f.db, legacy.id, 'approved'), undefined);
+  assert.equal(await (await f.call(built.publicUrl)).text(), fakeWebp.toString());
+  assert.equal(f.transforms(), 0);
+  assert.equal((await mode('legacy')).status, 200);
+  assert.ok(await changeAssetStatus(f.db, legacy.id, 'approved'));
+});
+
+test('menu picker projects only public CC0 assets without private storage or contributor metadata', async (t) => {
+  const photo = sample('dal', { licenseType: 'CC0-1.0', universalName: 'dal-fry', contributorId: 'uploader' });
+  const f = fixture(t, [photo, { ...photo, id: 'private', visibility: 'private' },
+    { ...photo, id: 'pending', approvalStatus: 'pending_review' },
+    { ...photo, id: 'credit', requiredAttribution: 'credit needed' },
+    { ...photo, id: 'licensed', licenseType: 'CC-BY-4.0' }]);
+  const path = '/api/images/catalog?status=approved&view=menu';
+  const picker = await f.call(path + '&search=FRY');
+  assert.equal(picker.headers.get('Cache-Control'), 'private, no-store');
+  assert.deepEqual(await picker.json(), { count: 1, assets: [{
+    dishName: 'Dal', universalName: 'dal-fry', approvalStatus: 'approved', visibility: 'public',
+    publicUrl: photo.publicUrl, licenseType: 'CC0-1.0',
+  }] });
+  assert.deepEqual(await (await f.call(path + '&search=missing')).json(), { count: 0, assets: [] });
+  await changeAssetStatus(f.db, 'dal', 'rejected');
+  assert.deepEqual(await (await f.call(path)).json(), { count: 0, assets: [] });
+});
+
+test('contributors see watermarked previews of other uploads and cannot preview another tenant’s import', async (t) => {
+  const asset = sample('dal', { contributorId: 'uploader', preview480Key: 'preview-dal' });
+  const f = fixture(t, [asset]);
+  f.objects.set(asset.storageKey, Buffer.from('master'));
+  f.objects.set(asset.preview480Key!, Buffer.from('preview'));
+  const secret = 'local-test-only';
+  const settings = { ...f.env, CONTRIBUTOR_SESSION_SECRET: secret };
+  const save = (key: string, value: object) => f.db.prepare('INSERT INTO app_kv VALUES (?, ?, ?)')
+    .bind('app-data/' + key + '.json', JSON.stringify(value), '').run();
+  await save('contributors', ['uploader', 'reader'].map((id) => ({ id, accessStatus: 'active' })));
+  await save('restaurants', [{ id: 'venue', restaurantId: 'venue', ownerId: 'uploader', items: [] }]);
+  const auth = (id: string) => {
+    const payload = Buffer.from(JSON.stringify({ id, exp: Date.now() / 1000 + 60 })).toString('base64url');
+    return { Cookie: 'acropin_github_session=' + payload + '.' + createHmac('sha256', secret).update(payload).digest('base64url') };
+  };
+  const read = (id: string) => f.call(asset.publicUrl, { headers: auth(id) }, settings);
+  assert.equal(await (await read('uploader')).text(), 'master');
+  const preview = await read('reader');
+  assert.equal(await preview.text(), 'preview');
+  assert.equal(preview.headers.get('Cache-Control'), 'private, no-store');
+  const post = (id: string) => f.call('/api/restaurants/venue/import-preview', {
+    method: 'POST', headers: auth(id), body: JSON.stringify({ menuJson: [{ name: 'Dal', category: 'Mains', price: 100 }] }),
+  }, settings);
+  assert.equal((await post('reader')).status, 403);
+  assert.equal((await post('uploader')).status, 200);
+});
+
+test('menu imports keep one row per dish, preserve manual choices and reject unavailable images', async (t) => {
+  const f = fixture(t, [sample('dal'), sample('hidden', { visibility: 'private' })]);
+  const post = (path: string, body: object, method = 'POST') => f.call('/api/restaurants' + path,
+    { method, headers: admin, body: JSON.stringify(body) });
+  const created = await post('', { name: 'Restaurant A' });
+  assert.equal(created.status, 201);
+  const path = '/' + (await created.json() as { restaurant: { id: string } }).restaurant.id;
+  const menuJson = { sections: [{ category: 'Mains', items: [{ id: 'dish', name: 'Dal', price: 70 }] }] };
+  const preview = await post(path + '/import-preview', { menuJson });
+  assert.equal(preview.status, 200);
+  const { items } = await preview.json() as { items: { id: string; category: string }[] };
+  assert.equal(items[0].category, 'Mains');
+  const commit = (userOverrides = {}) => post(path + '/import-commit', { previewItems: items, userOverrides });
+  assert.equal((await post(path + '/import-commit', { previewItems: [...items, ...items] })).status, 400);
+  assert.equal((await commit({ dish: 'hidden' })).status, 409);
+  assert.equal((await commit({ dish: 'dal' })).status, 200);
+  const repeat = await commit();
+  assert.equal(repeat.status, 200);
+  const { menu } = await repeat.json() as { menu: { items: { imageAssignment: { imageAssetId: string } }[] } };
+  assert.equal(menu.items.length, 1);
+  assert.equal(menu.items[0].imageAssignment.imageAssetId, 'dal');
+  const cleared = await commit({ dish: null });
+  assert.equal(cleared.status, 200);
+  const clearedMenu = await cleared.json() as { menu: typeof menu };
+  assert.equal(clearedMenu.menu.items[0].imageAssignment.imageAssetId, undefined);
+  await changeAssetStatus(f.db, 'dal', 'rejected');
+  assert.equal((await post(path + '/assignments/dish', { assetId: 'dal' }, 'PATCH')).status, 409);
+  assert.equal((await commit({ dish: 'dal' })).status, 409);
 });
