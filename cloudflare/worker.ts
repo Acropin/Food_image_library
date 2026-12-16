@@ -172,10 +172,12 @@ function ownerClient(): AuthenticatedClient {
 
 function customerClient(row: ApiKeyRow): AuthenticatedClient {
   const limits = TIER_LIMITS[row.tier ?? 'free'];
-  const subscriptionActive = row.subscription_id
-    ? ['active', 'resumed'].includes(row.subscription_status || '') &&
-      (row.subscription_current_end == null || row.subscription_current_end >= Math.floor(Date.now() / 1000))
-    : (row.subscription_expires_at ?? 0) > Date.now() && row.tier === 'premium';
+  // Customer API keys from the previous one-time/free tier model are not
+  // grandfathered into recurring access. Every customer key must be linked to
+  // a current Razorpay subscription; the internal OWNER_API_KEY is separate.
+  const subscriptionActive = Boolean(row.subscription_id) &&
+    ['active', 'resumed'].includes(row.subscription_status || '') &&
+    (row.subscription_current_end == null || row.subscription_current_end >= Math.floor(Date.now() / 1000));
   return {
     id: row.id,
     label: row.label,
