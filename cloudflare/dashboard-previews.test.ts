@@ -308,7 +308,8 @@ test('approved previews use the existing private R2 object and a versioned Worke
 
   const preview = await f.call(body.assets[0].publicUrl);
   assert.equal(await preview.text(), fakeWebp.toString());
-  assert.equal(preview.headers.get('Cache-Control'), 'public, max-age=31536000, immutable');
+  assert.equal(preview.headers.get('Cache-Control'), 'public, max-age=300, stale-while-revalidate=60');
+  assert.equal(preview.headers.get('Cloudflare-CDN-Cache-Control'), 'public, max-age=31536000');
   assert.equal(preview.headers.get('Cache-Tag'), 'food-image-dal');
   assert.equal(f.objects.size, 1, 'preview remains in the existing FOOD_ASSETS bucket');
   assert.equal('PUBLIC_PREVIEWS' in f.env, false, 'no second R2 binding is required');
@@ -364,10 +365,11 @@ test('legacy URLs retain watermarking until backfill; prebuilt public previews u
   assert.match(unversioned.headers.get('Cache-Control') || '', /stale-while-revalidate=60/);
   const current = versionPath(built);
   const first = await f.call(current);
-  assert.equal(first.headers.get('Cache-Control'), 'public, max-age=31536000, immutable');
+  assert.equal(first.headers.get('Cache-Control'), 'public, max-age=300, stale-while-revalidate=60');
+  assert.equal(first.headers.get('Cloudflare-CDN-Cache-Control'), 'public, max-age=31536000');
   assert.equal(first.headers.get('Cache-Tag'), 'food-image-built');
   const cached = await f.call(current);
-  assert.equal(cached.headers.get('Cache-Control'), 'public, max-age=31536000, immutable');
+  assert.equal(cached.headers.get('Cache-Control'), 'public, max-age=300, stale-while-revalidate=60');
   assert.equal(f.entries.size, 1, 'the Worker response is stored in the edge cache');
   assert.equal((await f.call(current, { headers: { 'If-None-Match': cached.headers.get('ETag')! } })).status, 304);
   assert.equal(await (await f.call(current, { method: 'HEAD' })).text(), '');
