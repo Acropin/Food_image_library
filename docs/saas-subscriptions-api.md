@@ -126,6 +126,7 @@ Do not re-run SQL manually if Wrangler reports the migration as already applied.
 ## Operational notes
 
 - API keys are stored as SHA-256 hashes. The full key is returned only once at creation/rotation.
-- Revoking or expiring a subscription blocks API access even if the API key remains in D1.
+- Keys created under the previous free or one-time-payment model are not grandfathered into this recurring plan. After rollout, customers must activate a Razorpay subscription and generate a new subscription-linked key.
+- Revoking, halting, pausing or expiring a subscription blocks API access even if the API key remains in D1.
 - The Worker keeps the existing private R2 bucket `acropin-food-images`; no separate public R2 bucket is required.
 - Never expose original/master R2 object URLs. Customer API responses use signed Worker URLs.
