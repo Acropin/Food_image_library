@@ -852,6 +852,14 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
         total_count: 120, notes: { ownerId: 'admin_owner' },
       }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
+    if (url.endsWith('/subscriptions/' + subscriptionId + '/cancel') && init?.method === 'POST') {
+      return new Response(JSON.stringify({
+        id: subscriptionId, plan_id: planId, status: 'cancelled',
+        current_start: cycleStart, current_end: cycleEnd,
+        start_at: cycleStart, charge_at: cycleEnd, paid_count: 1, total_count: 120,
+        notes: { ownerId: 'admin_owner' },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
     if (url.endsWith('/subscriptions/' + subscriptionId)) {
       return new Response(JSON.stringify({
         id: subscriptionId, plan_id: planId, status: 'active',
@@ -1009,6 +1017,22 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   const usageAfterLimit = await f.db.prepare('SELECT api_request_count FROM customer_usage WHERE owner_id = ? AND period_start = ?')
     .bind('admin_owner', cycleStart).first<{ api_request_count: number }>();
   assert.equal(usageAfterLimit?.api_request_count, 2, 'rejected requests do not increment monthly usage');
+
+  await f.db.prepare('UPDATE acropin_subscriptions SET status = ? WHERE razorpay_subscription_id = ?')
+    .bind('halted', subscriptionId).run();
+  const failedCancel = await f.call('/api/restaurant/subscription/cancel', {
+    method: 'POST', headers: admin,
+  });
+  assert.equal(failedCancel.status, 200);
+  assert.deepEqual(await failedCancel.json(), {
+    success: true,
+    cancelAtCycleEnd: false,
+    cancelledImmediately: true,
+    status: 'cancelled',
+    currentEnd: cycleEnd,
+  });
+  const afterCancellation = await authorizedLookup();
+  assert.equal(afterCancellation.status, 402, 'a cancelled or halted subscription no longer authorizes API requests');
 });
 
 test('Razorpay subscription webhook rejects invalid signatures and never activates an unverified event', async (t) => {
