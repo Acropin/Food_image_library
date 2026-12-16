@@ -16,6 +16,16 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - name: Report dependency audit details
+        run: |
+          npm audit --json > /tmp/npm-audit.json || true
+          node - <<'NODE'
+          const audit = require('/tmp/npm-audit.json');
+          console.log('AUDIT_SUMMARY', JSON.stringify(audit.metadata?.vulnerabilities ?? {}));
+          for (const [name, item] of Object.entries(audit.vulnerabilities ?? {})) {
+            console.log('AUDIT_ITEM', JSON.stringify({ name, severity: item.severity, isDirect: item.isDirect, range: item.range, fixAvailable: item.fixAvailable, via: item.via }));
+          }
+          NODE
       - run: npm run build:food-images
       - run: npm test
       - run: npm run lint

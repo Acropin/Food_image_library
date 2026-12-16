@@ -962,6 +962,11 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         return json({ error: 'Attribution is required for CC-BY-4.0 contributions.' }, 400);
       }
       if (requiredAttribution.length > 1000) return json({ error: 'Attribution must be 1,000 characters or fewer.' }, 400);
+      const file = body.image;
+      if (!remote && file instanceof File && file.size > PHOTO_LIMIT_BYTES) return json({ error: PHOTO_LIMIT_MESSAGE }, 413);
+      if (!remote && (!(file instanceof File) || !file.size)) {
+        return json({ error: 'Choose a non-empty image.' }, 400);
+      }
       const raw = remote ? await downloadDashboardImage(rawUrl) : await (file as File).arrayBuffer();
       const { master, preview, cleanExif } = await requestImageProcessing(env, raw);
       if (!master) throw new ImageInputError('Image processor did not return a master.', 502);
