@@ -1564,14 +1564,36 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     }
     if (existing?.status === 'created' || existing?.status === 'authenticated') {
       const provider = await razorpayRequest<RazorpaySubscription>(env, `/subscriptions/${encodeURIComponent(existing.razorpay_subscription_id)}`);
-      if (provider.id === existing.razorpay_subscription_id && provider.status === 'created') {
-        return json({
-          subscriptionId: provider.id,
-          keyId: env.RAZORPAY_KEY_ID,
-          firstMonthInr: (ACROPIN_MONTHLY_AMOUNT_PAISE + ACROPIN_FIRST_MONTH_UPFRONT_PAISE) / 100,
-          recurringInr: ACROPIN_MONTHLY_AMOUNT_PAISE / 100,
-          reused: true,
-        });
+      if (provider.id === existing.razorpay_subscription_id && provider.plan_id === existing.razorpay_plan_id) {
+        if (provider.status === 'created') {
+          return json({
+            subscriptionId: provider.id,
+            keyId: env.RAZORPAY_KEY_ID,
+            firstMonthInr: (ACROPIN_MONTHLY_AMOUNT_PAISE + ACROPIN_FIRST_MONTH_UPFRONT_PAISE) / 100,
+            recurringInr: ACROPIN_MONTHLY_AMOUNT_PAISE / 100,
+            reused: true,
+          });
+        }
+        if (provider.status === 'authenticated' || provider.status === 'active' || provider.status === 'resumed') {
+          const now = new Date().toISOString();
+          await env.DB.prepare(`UPDATE acropin_subscriptions SET status = ?, current_start = ?,
+            current_end = ?, charge_at = ?, start_at = ?, end_at = ?, paid_count = ?,
+            total_count = ?, updated_at = ? WHERE razorpay_subscription_id = ? AND owner_id = ?`)
+            .bind(provider.status, provider.current_start ?? existing.current_start,
+              provider.current_end ?? existing.current_end, provider.charge_at ?? existing.charge_at,
+              provider.start_at ?? existing.start_at, provider.end_at ?? existing.end_at,
+              provider.paid_count ?? existing.paid_count, provider.total_count ?? existing.total_count,
+              now, existing.razorpay_subscription_id, ownerId).run();
+          return json({
+            error: provider.status === 'authenticated'
+              ? 'Razorpay has already authorized this subscription. Acropin is waiting for the activation event; do not create another subscription.'
+              : 'This subscription is already active. Refresh the billing page to continue.',
+            code: provider.status === 'authenticated' ? 'SUBSCRIPTION_AUTH_PENDING' : 'SUBSCRIPTION_ALREADY_ACTIVE',
+            status: provider.status,
+          }, 409);
+        }
+        await env.DB.prepare('UPDATE acropin_subscriptions SET status = ?, updated_at = ? WHERE razorpay_subscription_id = ? AND owner_id = ?')
+          .bind(provider.status || 'expired', new Date().toISOString(), existing.razorpay_subscription_id, ownerId).run();
       }
     }
 
