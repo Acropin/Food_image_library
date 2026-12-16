@@ -378,7 +378,7 @@ test('GitHub and Google sessions submit photos at the size limit for review and 
     const headers = { Cookie: 'acropin_github_session=' + payload + '.' + createHmac('sha256', secret).update(payload).digest('base64url') };
     const form = new FormData();
     form.set('image', file);
-    form.set('dishName', 'Dal');
+    form.set('dishName', index ? 'Chole' : 'Dal');
     form.set('submitDirect', 'true');
     form.set('rightsAttested', 'true');
     form.set('licenseType', 'CC0-1.0');

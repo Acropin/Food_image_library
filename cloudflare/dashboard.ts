@@ -944,6 +944,12 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       const body = remote ? await payload.json() as Record<string, unknown> : Object.fromEntries(await payload.formData());
       const dishTitle = String(body.dishTitle || body.dishName || '').trim();
       if (!dishTitle) return json({ error: 'Dish name is required.' }, 400);
+      const rawUrl = String(body.imageUrl || '').trim();
+      const file = body.image;
+      if (!remote && file instanceof File && file.size > PHOTO_LIMIT_BYTES) return json({ error: PHOTO_LIMIT_MESSAGE }, 413);
+      if (!remote && (!(file instanceof File) || !file.size)) {
+        return json({ error: 'Choose a non-empty image.' }, 400);
+      }
       const requestedLicense = String(body.licenseType || '').trim();
       const license = requestedLicense === 'CC0-1.0' ? 'CC0' : requestedLicense;
       if (license !== 'CC0' && license !== 'CC-BY-4.0') {
@@ -956,7 +962,6 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         return json({ error: 'Attribution is required for CC-BY-4.0 contributions.' }, 400);
       }
       if (requiredAttribution.length > 1000) return json({ error: 'Attribution must be 1,000 characters or fewer.' }, 400);
-      const rawUrl = String(body.imageUrl || '').trim();
       const file = body.image;
       if (!remote && file instanceof File && file.size > PHOTO_LIMIT_BYTES) return json({ error: PHOTO_LIMIT_MESSAGE }, 413);
       if (!remote && (!(file instanceof File) || !file.size)) {
