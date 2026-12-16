@@ -190,6 +190,7 @@ export async function finishAssetDeletion(db: D1Database, bucket: R2Bucket, asse
   await bucket.delete([asset.storageKey, ...(asset.preview480Key ? [asset.preview480Key] : [])]);
   // The live-asset check in claimDish still protects the slug if deletion later fails.
   await db.prepare('DELETE FROM dashboard_dish_claims WHERE asset_id = ?').bind(asset.id).run();
+  await db.prepare('DELETE FROM customer_dish_claims WHERE asset_id = ?').bind(asset.id).run();
   await db.prepare('DELETE FROM dashboard_assets WHERE id = ? AND deleting = 1').bind(asset.id).run();
 }
 

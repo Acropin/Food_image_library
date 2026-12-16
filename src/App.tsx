@@ -14,6 +14,7 @@ import {
   CheckCircle2,
   AlertCircle,
   Copy,
+  CreditCard,
   ExternalLink,
   Download,
   RefreshCw,
@@ -67,7 +68,7 @@ interface DatasetResponse {
   rows: InventoryTableRow[];
 }
 
-type ContributionLicense = '' | 'CC0' | 'CC-BY-4.0';
+type ContributionLicense = '' | 'CC0' | 'CC-BY-4.0' | 'CUSTOMER_PRIVATE';
 
 type AccessState = 'checking' | 'required' | 'unconfigured' | 'authenticated' | 'blocked' | 'unavailable';
 type UserRoleView = 'landing' | 'viewer' | 'contributor' | 'restaurant_owner';
@@ -113,6 +114,81 @@ interface AuthStatusResponse {
   contributor?: SignedInContributor | null;
 }
 
+interface CustomerSubscriptionView {
+  id: string;
+  owner_id: string;
+  razorpay_subscription_id: string;
+  status: string;
+  current_start: number | null;
+  current_end: number | null;
+  cancel_at_cycle_end: number;
+  paid_count: number;
+  total_count: number;
+}
+
+interface CustomerPaymentView {
+  razorpay_payment_id: string;
+  amount_paise: number;
+  currency: string;
+  status: string;
+  paid_at: number | null;
+  created_at: string;
+}
+
+interface CustomerBillingInfo {
+  razorpayConfigured: boolean;
+  pricing: {
+    firstMonthInr: number;
+    recurringInr: number;
+    apiRequestsPerCycle: number;
+    customImageUploadsPerCycle: number;
+  };
+  subscription: CustomerSubscriptionView | null;
+  subscriptionActive: boolean;
+  usage: {
+    apiRequestsUsed: number;
+    customImagesUploaded: number;
+    monthlyApiLimit: number;
+    monthlyCustomImageLimit: number;
+    periodEnd: number;
+  } | null;
+  apiKey: { id: string; prefix: string | null; label: string; createdAt: string } | null;
+  domains: Array<{ id: string; hostname: string; verification_token: string; verified_at: string | null; created_at: string }>;
+  payments: CustomerPaymentView[];
+}
+
+interface AdminSubscriptionView {
+  id: string;
+  owner_id: string;
+  razorpay_subscription_id: string;
+  razorpay_mode: 'test' | 'live';
+  status: string;
+  amount_paise: number;
+  upfront_amount_paise: number;
+  current_start: number | null;
+  current_end: number | null;
+  charge_at: number | null;
+  paid_count: number;
+  total_count: number;
+  cancel_at_cycle_end: number;
+  monthly_requests_limit: number;
+  monthly_image_upload_limit: number;
+  last_payment_id: string | null;
+  created_at: string;
+  api_key_prefix: string | null;
+  verified_domain_count: number;
+  api_requests_used: number | null;
+  custom_images_uploaded: number | null;
+  payment_count: number;
+  customer: {
+    id: string;
+    name: string;
+    login: string | null;
+    email: string | null;
+    provider: string;
+  };
+}
+
 export default function App() {
   const [accessState, setAccessState] = useState<AccessState>('checking');
   const [isAdmin, setIsAdmin] = useState(false);
@@ -128,8 +204,7 @@ export default function App() {
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const [roleView, setRoleView] = useState<UserRoleView>('landing');
   const hasAutoRoutedRef = useRef(false);
-  const [activeTab, setActiveTab] = useState<'inventory' | 'processor' | 'queue' | 'assets' | 'contributors' | 'leaderboard' | 'restaurant_plan'>('inventory');
-  const [billingCycle, setBillingCycle] = useState<'monthly' | 'yearly'>('yearly');
+  const [activeTab, setActiveTab] = useState<'inventory' | 'processor' | 'queue' | 'assets' | 'contributors' | 'leaderboard' | 'restaurant_plan' | 'admin_subscriptions'>('inventory');
   const [inputMode, setInputMode] = useState<'upload' | 'bulk' | 'url'>('upload');
   const [selectionError, setSelectionError] = useState<string | null>(null);
   const [bulkWarning, setBulkWarning] = useState<string | null>(null);
@@ -165,20 +240,23 @@ export default function App() {
   const selectedTarget = (datasetData?.rows ?? []).find((row) => row.id === selectedTargetId);
   const dishTitle = selectedTarget?.name ?? customDishName.trim();
   const universalSlug = selectedTarget?.universalSlug ?? (dishTitle ? dishTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') : '');
+  const isPrivateCustomerUpload = roleView === 'restaurant_owner' && !allowPublicUse;
+  const effectiveContributionLicense: ContributionLicense = isPrivateCustomerUpload
+    ? 'CUSTOMER_PRIVATE'
+    : licenseType === 'CUSTOMER_PRIVATE' ? '' : licenseType;
 
-  // Restaurant Billing & Razorpay Checkout state
-  const [billingInfo, setBillingInfo] = useState<{
-    razorpayConfigured: boolean;
-    billing: {
-      keyPrefix: string;
-      plan: 'free' | 'monthly' | 'yearly';
-      subscriptionExpiresAt: number | null;
-      lastPaymentId?: string;
-    } | null;
-  } | null>(null);
-  const [checkoutBusy, setCheckoutBusy] = useState<'free' | 'monthly' | 'yearly' | null>(null);
+  // Acropin SaaS subscription, API key and verified domain state
+  const [billingInfo, setBillingInfo] = useState<CustomerBillingInfo | null>(null);
+  const [checkoutBusy, setCheckoutBusy] = useState<'monthly' | null>(null);
   const [checkoutNotice, setCheckoutNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [issuedApiKey, setIssuedApiKey] = useState<string | null>(null);
+  const [domainInput, setDomainInput] = useState('');
+  const [domainBusy, setDomainBusy] = useState(false);
+  const [domainNotice, setDomainNotice] = useState<string | null>(null);
+  const [adminSubscriptions, setAdminSubscriptions] = useState<AdminSubscriptionView[]>([]);
+  const [adminSubscriptionsMode, setAdminSubscriptionsMode] = useState<'test' | 'live'>('test');
+  const [adminSubscriptionsLoading, setAdminSubscriptionsLoading] = useState(false);
+  const [adminSubscriptionsError, setAdminSubscriptionsError] = useState<string | null>(null);
 
   // Review Queue state
   const [pendingAssets, setPendingAssets] = useState<ImageAsset[]>([]);
@@ -468,11 +546,11 @@ export default function App() {
       setErrorMessage('Select a dish from the menu list or enter a dish name.');
       return;
     }
-    if (!licenseType || !rightsAttested) {
-      setErrorMessage('Select a license and confirm you have the right to share this image.');
+    if (!effectiveContributionLicense || !rightsAttested) {
+      setErrorMessage('Confirm that you have the rights needed for this image and its selected use.');
       return;
     }
-    if (licenseType === 'CC-BY-4.0' && !requiredAttribution.trim()) {
+    if (effectiveContributionLicense === 'CC-BY-4.0' && !requiredAttribution.trim()) {
       setErrorMessage('Attribution text is required for CC-BY-4.0 images.');
       return;
     }
@@ -496,7 +574,7 @@ export default function App() {
             const fd = new FormData();
             fd.append('image', item);
             fd.append('dishTitle', item.name.replace(/\.[^.]+$/u, '').replace(/[-_]+/g, ' ').trim() || 'Food Dish');
-            fd.append('licenseType', licenseType);
+            fd.append('licenseType', effectiveContributionLicense);
             fd.append('rightsAttested', 'true');
             fd.append('requiredAttribution', requiredAttribution);
             fd.append('allowPublicUse', String(roleView !== 'restaurant_owner' || allowPublicUse));
@@ -525,7 +603,7 @@ export default function App() {
         formData.append('universalName', universalSlug);
         formData.append('contributorGitHub', contributorGitHub);
         formData.append('submitDirect', String(submitDirect));
-        formData.append('licenseType', licenseType);
+        formData.append('licenseType', effectiveContributionLicense);
         formData.append('requiredAttribution', requiredAttribution);
         formData.append('rightsAttested', String(rightsAttested));
         formData.append('allowPublicUse', String(roleView === 'restaurant_owner' ? allowPublicUse : true));
@@ -544,7 +622,7 @@ export default function App() {
             universalName: universalSlug,
             contributorGitHub,
             submitDirect,
-            licenseType,
+            licenseType: effectiveContributionLicense,
             requiredAttribution,
             rightsAttested,
             allowPublicUse: roleView === 'restaurant_owner' ? allowPublicUse : true,
@@ -640,6 +718,11 @@ export default function App() {
       if (!response.ok) throw new Error('Sign-out failed.');
       setCurrentContributor(null);
       setIsAdmin(false);
+      setBillingInfo(null);
+      setIssuedApiKey(null);
+      setAdminSubscriptions([]);
+      setAdminSubscriptionsError(null);
+      setCheckoutNotice(null);
       setAuthNotice(null);
       setDatasetData(null);
       setPendingAssets([]);
@@ -664,12 +747,9 @@ export default function App() {
     if (accessState !== 'authenticated') return;
     try {
       const res = await apiFetch('/api/restaurant/billing', { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        setBillingInfo(data);
-      }
+      if (res.ok) setBillingInfo(await res.json() as CustomerBillingInfo);
     } catch {
-      // Ignore transient billing fetch errors.
+      // Ignore transient billing fetch errors; the next dashboard visit retries.
     }
   }, [accessState]);
 
@@ -678,6 +758,31 @@ export default function App() {
       void fetchBilling();
     }
   }, [activeTab, accessState, fetchBilling]);
+
+  const fetchAdminSubscriptions = useCallback(async () => {
+    if (!isAdmin) return;
+    setAdminSubscriptionsLoading(true);
+    setAdminSubscriptionsError(null);
+    try {
+      const response = await apiFetch('/api/admin/subscriptions', { cache: 'no-store' });
+      const result = await response.json().catch(() => ({})) as {
+        mode?: 'test' | 'live';
+        subscriptions?: AdminSubscriptionView[];
+        error?: string;
+      };
+      if (!response.ok) throw new Error(result.error || 'Could not load subscription records.');
+      setAdminSubscriptions(result.subscriptions || []);
+      setAdminSubscriptionsMode(result.mode || 'test');
+    } catch (error) {
+      setAdminSubscriptionsError(error instanceof Error ? error.message : 'Could not load subscription records.');
+    } finally {
+      setAdminSubscriptionsLoading(false);
+    }
+  }, [isAdmin]);
+
+  useEffect(() => {
+    if (activeTab === 'admin_subscriptions' && isAdmin) void fetchAdminSubscriptions();
+  }, [activeTab, isAdmin, fetchAdminSubscriptions]);
 
   const loadRazorpayScript = (): Promise<boolean> => {
     if (typeof window !== 'undefined' && (window as unknown as { Razorpay?: unknown }).Razorpay) {
@@ -693,120 +798,229 @@ export default function App() {
     });
   };
 
-  const handleSelectPlan = async (plan: 'free' | 'monthly' | 'yearly') => {
+  const handleSelectPlan = async () => {
     setCheckoutNotice(null);
     if (accessState !== 'authenticated') {
-      setSignInModalMessage('Sign in with Google first to activate your Restaurant API key or subscribe.');
+      setSignInModalMessage('Sign in with Google to start your Acropin subscription.');
       setShowSignInModal(true);
       return;
     }
 
-    setCheckoutBusy(plan);
+    setCheckoutBusy('monthly');
     try {
-      if (plan === 'free') {
-        const res = await apiFetch('/api/restaurant/api-key/free', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ rotate: false }),
-        });
-        const data = await res.json().catch(() => ({})) as { apiKey?: string | null; billing?: typeof billingInfo extends { billing: infer B } | null ? B : never; error?: string };
-        if (!res.ok) throw new Error(data.error || 'Could not generate Free Tier API key.');
-        if (data.apiKey) setIssuedApiKey(data.apiKey);
-        if (data.billing) {
-          setBillingInfo((prev) => ({ razorpayConfigured: prev?.razorpayConfigured ?? false, billing: data.billing! }));
-        }
-        setCheckoutNotice({
-          type: 'success',
-          text: data.apiKey
-            ? 'Free Tier API key generated! Copy and save it below.'
-            : `Your Free Tier API key (${data.billing?.keyPrefix || 'active'}) is already active.`,
-        });
-        return;
-      }
-
-      const orderRes = await apiFetch('/api/restaurant/checkout/order', {
+      const createRes = await apiFetch('/api/restaurant/subscription/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ plan }),
+        body: JSON.stringify({ plan: 'monthly' }),
       });
-      const orderData = await orderRes.json().catch(() => ({})) as {
-        orderId?: string;
-        amount?: number;
-        currency?: string;
+      const createData = await createRes.json().catch(() => ({})) as {
+        subscriptionId?: string;
         keyId?: string;
-        prefill?: { name?: string; email?: string };
-        code?: string;
+        firstMonthInr?: number;
+        recurringInr?: number;
         error?: string;
+        code?: string;
       };
-      if (!orderRes.ok) {
-        if (orderData.code === 'RAZORPAY_NOT_CONFIGURED') {
-          throw new Error('Razorpay keys (RAZORPAY_KEY_ID & RAZORPAY_KEY_SECRET) are not uploaded to Cloudflare Worker yet.');
+      if (!createRes.ok || !createData.subscriptionId || !createData.keyId) {
+        if (createData.code === 'RAZORPAY_NOT_CONFIGURED') {
+          throw new Error('Razorpay API credentials are not configured on the Acropin Worker.');
         }
-        throw new Error(orderData.error || 'Could not start Razorpay checkout.');
+        throw new Error(createData.error || 'Could not create your Razorpay subscription.');
       }
 
       const loaded = await loadRazorpayScript();
-      if (!loaded) {
-        throw new Error('Could not load Razorpay Checkout script. Check your network and try again.');
-      }
+      if (!loaded) throw new Error('Could not load Razorpay Checkout. Check your connection and try again.');
 
       const RazorpayCtor = (window as unknown as {
         Razorpay: new (options: Record<string, unknown>) => { open: () => void };
       }).Razorpay;
-
-      const rzp = new RazorpayCtor({
-        key: orderData.keyId,
-        amount: orderData.amount,
-        currency: orderData.currency || 'INR',
-        name: 'Acropin Food Image API',
-        description: plan === 'yearly' ? 'Yearly Pro Plan (₹1,999/year)' : 'Monthly Pro Plan (₹199/month)',
-        order_id: orderData.orderId,
-        prefill: orderData.prefill,
-        theme: { color: plan === 'yearly' ? '#10b981' : '#f59e0b' },
+      const checkout = new RazorpayCtor({
+        key: createData.keyId,
+        subscription_id: createData.subscriptionId,
+        name: 'Acropin Food Image Library',
+        description: '₹199 for the first month, then ₹99/month',
+        prefill: {
+          name: currentContributor?.name || currentContributor?.login || '',
+        },
+        theme: { color: '#d97706' },
         handler: async (response: {
-          razorpay_order_id: string;
           razorpay_payment_id: string;
+          razorpay_subscription_id: string;
           razorpay_signature: string;
         }) => {
           try {
-            const verifyRes = await apiFetch('/api/restaurant/checkout/verify', {
+            const verifyRes = await apiFetch('/api/restaurant/subscription/verify', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ ...response, plan }),
+              body: JSON.stringify(response),
             });
             const verifyData = await verifyRes.json().catch(() => ({})) as {
               verified?: boolean;
-              apiKey?: string | null;
-              billing?: { keyPrefix: string; plan: 'free' | 'monthly' | 'yearly'; subscriptionExpiresAt: number | null; lastPaymentId?: string };
+              status?: string;
+              accessActive?: boolean;
+              message?: string;
               error?: string;
             };
             if (!verifyRes.ok || !verifyData.verified) {
-              throw new Error(verifyData.error || 'Payment verification failed.');
+              throw new Error(verifyData.error || 'Razorpay subscription verification failed.');
             }
-            if (verifyData.apiKey) setIssuedApiKey(verifyData.apiKey);
-            if (verifyData.billing) {
-              setBillingInfo((prev) => ({ razorpayConfigured: prev?.razorpayConfigured ?? true, billing: verifyData.billing! }));
-            }
+            await fetchBilling();
             setCheckoutNotice({
               type: 'success',
-              text: `${plan === 'yearly' ? 'Yearly Pro' : 'Monthly Pro'} activated! Clean unwatermarked WebP/AVIF delivery is now live on your API key.`,
+              text: verifyData.accessActive
+                ? 'Your subscription is active. Generate your API key below.'
+                : 'Payment authorization verified. Razorpay is activating your subscription; refresh the billing status shortly.',
             });
-          } catch (err) {
+          } catch (error) {
             setCheckoutNotice({
               type: 'error',
-              text: err instanceof Error ? err.message : 'Payment verification failed.',
+              text: error instanceof Error ? error.message : 'Subscription verification failed.',
             });
           }
         },
+        modal: {
+          ondismiss: () => {
+            setCheckoutNotice((current) => current || {
+              type: 'error',
+              text: 'Checkout was closed before authorization completed. You can resume from this page.',
+            });
+            void fetchBilling();
+          },
+        },
       });
-      rzp.open();
-    } catch (err) {
+      checkout.open();
+    } catch (error) {
       setCheckoutNotice({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Unable to process plan selection.',
+        text: error instanceof Error ? error.message : 'Unable to start subscription checkout.',
       });
     } finally {
       setCheckoutBusy(null);
+    }
+  };
+
+  const handleGenerateApiKey = async (rotate = false) => {
+    setCheckoutNotice(null);
+    try {
+      const response = await apiFetch('/api/restaurant/api-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rotate }),
+      });
+      const result = await response.json().catch(() => ({})) as {
+        apiKey?: string;
+        keyPrefix?: string;
+        message?: string;
+        error?: string;
+      };
+      if (!response.ok || !result.apiKey) {
+        throw new Error(result.error || result.message || 'Could not generate the API key.');
+      }
+      setIssuedApiKey(result.apiKey);
+      setCheckoutNotice({
+        type: 'success',
+        text: 'API key generated. Copy it now; the full key is shown only once.',
+      });
+      await fetchBilling();
+    } catch (error) {
+      setCheckoutNotice({
+        type: 'error',
+        text: error instanceof Error ? error.message : 'Could not generate your API key.',
+      });
+    }
+  };
+
+  const handleCancelSubscription = async (restart = false) => {
+    const prompt = restart
+      ? 'Cancel this failed or unused subscription now? No new payment is taken. You can then start a fresh authorization.'
+      : 'Cancel automatic renewal? Your access will remain active until the current paid billing period ends.';
+    if (!confirm(prompt)) return;
+    try {
+      const response = await apiFetch('/api/restaurant/subscription/cancel', { method: 'POST' });
+      const result = await response.json().catch(() => ({})) as {
+        error?: string;
+        success?: boolean;
+        cancelAtCycleEnd?: boolean;
+        cancelledImmediately?: boolean;
+      };
+      if (!response.ok) throw new Error(result.error || 'Could not cancel the subscription.');
+      setCheckoutNotice({
+        type: 'success',
+        text: result.cancelledImmediately
+          ? 'The previous subscription was cancelled. You can now start a fresh subscription authorization.'
+          : 'Automatic renewal has been scheduled to stop at the end of this billing period. Your access remains active until then.',
+      });
+      await fetchBilling();
+    } catch (error) {
+      setCheckoutNotice({ type: 'error', text: error instanceof Error ? error.message : 'Subscription cancellation failed.' });
+    }
+  };
+
+  const handleResumeSubscription = async () => {
+    setCheckoutNotice(null);
+    try {
+      const response = await apiFetch('/api/restaurant/subscription/resume', { method: 'POST' });
+      const result = await response.json().catch(() => ({})) as { error?: string; status?: string };
+      if (!response.ok) throw new Error(result.error || 'Could not resume the subscription.');
+      setCheckoutNotice({ type: 'success', text: 'Your subscription resume request was accepted by Razorpay.' });
+      await fetchBilling();
+    } catch (error) {
+      setCheckoutNotice({ type: 'error', text: error instanceof Error ? error.message : 'Subscription resume failed.' });
+    }
+  };
+
+  const handleAddDomain = async () => {
+    const domain = domainInput.trim();
+    if (!domain) return;
+    setDomainBusy(true);
+    setDomainNotice(null);
+    try {
+      const response = await apiFetch('/api/restaurant/domains', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ domain }),
+      });
+      const result = await response.json().catch(() => ({})) as {
+        domain?: { id: string; hostname: string; verification_token: string; verified_at: string | null };
+        dnsRecord?: { type: string; name: string; value: string };
+        error?: string;
+      };
+      if (!response.ok || !result.domain || !result.dnsRecord) throw new Error(result.error || 'Could not register this domain.');
+      setDomainInput('');
+      setDomainNotice(`Add a DNS TXT record: ${result.dnsRecord.name} = ${result.dnsRecord.value}`);
+      await fetchBilling();
+    } catch (error) {
+      setDomainNotice(error instanceof Error ? error.message : 'Domain registration failed.');
+    } finally {
+      setDomainBusy(false);
+    }
+  };
+
+  const handleVerifyDomain = async (id: string) => {
+    setDomainBusy(true);
+    setDomainNotice(null);
+    try {
+      const response = await apiFetch(`/api/restaurant/domains/${encodeURIComponent(id)}/verify`, { method: 'POST' });
+      const result = await response.json().catch(() => ({})) as { verified?: boolean; hostname?: string; error?: string };
+      if (!response.ok || !result.verified) throw new Error(result.error || 'Domain verification failed.');
+      setDomainNotice(`${result.hostname} is verified and can now receive signed image URLs.`);
+      await fetchBilling();
+    } catch (error) {
+      setDomainNotice(error instanceof Error ? error.message : 'Domain verification failed.');
+    } finally {
+      setDomainBusy(false);
+    }
+  };
+
+  const handleDeleteDomain = async (id: string) => {
+    if (!confirm('Remove this verified domain? Existing image links from it will stop working.')) return;
+    try {
+      const response = await apiFetch(`/api/restaurant/domains/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const result = await response.json().catch(() => ({})) as { error?: string };
+      if (!response.ok) throw new Error(result.error || 'Could not remove the domain.');
+      await fetchBilling();
+    } catch (error) {
+      setDomainNotice(error instanceof Error ? error.message : 'Could not remove the domain.');
     }
   };
 
@@ -1104,6 +1318,18 @@ export default function App() {
             )}
             {isAdmin && <button
               type="button"
+              aria-label="Customer subscriptions"
+              title="Customer subscriptions"
+              onClick={() => setActiveTab('admin_subscriptions')}
+              className={`min-h-10 shrink-0 px-3 sm:px-3.5 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors ${
+                activeTab === 'admin_subscriptions' ? 'bg-amber-600 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+              }`}
+            >
+              <CreditCard className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">Subscriptions</span>
+            </button>}
+            {isAdmin && <button
+              type="button"
               aria-label="Contributor access"
               title="Contributor access"
               onClick={() => setActiveTab('contributors')}
@@ -1158,231 +1384,399 @@ export default function App() {
             This account cannot submit images. Contact the library owner if you think this is an error.
           </div>
         )}
-        {/* TAB: RESTAURANT OWNER PLANS & WEB API */}
+        {/* TAB: ACROPIN SUBSCRIPTION, API ACCESS & VERIFIED DOMAINS */}
         {activeTab === 'restaurant_plan' && (
           <div className="space-y-6">
-            <div className="rounded-2xl border border-slate-800 bg-gradient-to-br from-slate-900 via-slate-900 to-slate-950 p-6 sm:p-7 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-5">
-              <div className="space-y-2 max-w-2xl">
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs font-semibold">
-                  <Sparkles className="w-3.5 h-3.5" />
-                  Indian Restaurant Pricing · Edge Cached QR Menu API
-                </span>
-                <h2 className="text-xl sm:text-2xl font-bold text-white">Restaurant Owner Plans &amp; Web API</h2>
-                <p className="text-sm text-slate-400">
-                  Upload your restaurant&apos;s dish photos (reviewed &amp; optimized by our team before going live) and fetch top-rated images for your QR menu via Web API.
-                </p>
-              </div>
-              <div className="inline-flex items-center p-1 rounded-xl bg-slate-950 border border-slate-800 self-start lg:self-center">
-                <button
-                  type="button"
-                  onClick={() => setBillingCycle('monthly')}
-                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-all ${
-                    billingCycle === 'monthly'
-                      ? 'bg-amber-500 text-slate-950 shadow-sm'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  Monthly (₹199/mo)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setBillingCycle('yearly')}
-                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 ${
-                    billingCycle === 'yearly'
-                      ? 'bg-emerald-500 text-slate-950 shadow-sm'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <span>Yearly (₹1,999/yr)</span>
-                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                    billingCycle === 'yearly' ? 'bg-slate-950/20 text-slate-950' : 'bg-emerald-500/20 text-emerald-300'
-                  }`}>
-                    Save ₹389
+            <section className="rounded-2xl border border-amber-500/30 bg-gradient-to-br from-slate-900 via-slate-900 to-amber-950/20 p-6 sm:p-7">
+              <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
+                <div className="max-w-2xl space-y-3">
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-semibold text-amber-300">
+                    <Sparkles className="h-3.5 w-3.5" /> Acropin Food Image Library · Monthly subscription
                   </span>
-                </button>
-              </div>
-            </div>
-
-            <div className="rounded-xl border border-slate-800 bg-slate-900/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="text-slate-300">
-                <span className="font-semibold text-white">Transparent Billing Math:</span>{' '}
-                {billingCycle === 'yearly' ? (
-                  <>
-                    ₹199 × 12 months = <span className="line-through text-slate-500">₹2,388/year</span>{' '}
-                    → <span className="text-emerald-300 font-semibold">₹1,999/year</span>{' '}
-                    (<span className="text-emerald-300 font-semibold">₹167/month</span> effective · 2 months free, save ₹389)
-                  </>
-                ) : (
-                  <>
-                    Flexible monthly billing at <span className="text-amber-300 font-semibold">₹199/month</span>{' '}
-                    (₹2,388/year). Switch to Yearly anytime to pay <span className="text-emerald-300 font-semibold">₹1,999/year</span> and save ₹389.
-                  </>
-                )}
-              </div>
-              <span className="text-slate-400">120 req/min · 5,000 req/day · CDN edge-cached</span>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              {/* Free Tier */}
-              <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 flex flex-col justify-between space-y-6">
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <span className="inline-block px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-300 text-xs font-semibold">Free Tier</span>
-                    <span className="text-[11px] text-slate-500 font-medium">For testing &amp; previews</span>
-                  </div>
-                  <div>
-                    <div className="flex items-baseline gap-1.5">
-                      <span className="text-3xl font-extrabold text-white">₹0</span>
-                      <span className="text-xs text-slate-400">/ month</span>
-                    </div>
-                    <p className="text-xs text-slate-500 mt-1">Watermarked preview images via Web API</p>
-                  </div>
-                  <ul className="text-xs text-slate-300 space-y-2.5 pt-2 border-t border-slate-800/80">
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" /><span>Top-rated food images via Web API</span></li>
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" /><span>Watermarked preview delivery</span></li>
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" /><span>Edge-cached for fast QR menu loads</span></li>
-                  </ul>
+                  <h2 className="text-2xl font-bold text-white">Your restaurant image API</h2>
+                  <p className="text-sm leading-relaxed text-slate-300">
+                    Use approved food images in your menu software, upload your own dish photos for our team to review and optimize, and deliver approved images through short-lived, domain-restricted URLs.
+                  </p>
                 </div>
-                <button
-                  type="button"
-                  disabled={checkoutBusy !== null}
-                  onClick={() => void handleSelectPlan('free')}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 text-xs font-semibold transition-colors cursor-pointer"
-                >
-                  {checkoutBusy === 'free' ? 'Generating Key…' : 'Get Free API Key'}
-                </button>
-              </div>
-
-              {/* Monthly Pro */}
-              <div className={`rounded-2xl border p-6 flex flex-col justify-between space-y-6 transition-all ${
-                billingCycle === 'monthly'
-                  ? 'border-amber-500 bg-gradient-to-b from-amber-500/10 via-slate-900 to-slate-900 shadow-lg shadow-amber-500/10 ring-1 ring-amber-500/40'
-                  : 'border-amber-500/40 bg-slate-900/90'
-              }`}>
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <span className="inline-block px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 text-xs font-semibold">Monthly Pro</span>
-                    {billingCycle === 'monthly' && (
-                      <span className="px-2 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold uppercase tracking-wide">Selected</span>
-                    )}
+                <div className="min-w-56 rounded-2xl border border-amber-500/30 bg-slate-950/80 p-5">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-amber-300">First month</p>
+                  <div className="mt-1 flex items-baseline gap-2">
+                    <span className="text-4xl font-extrabold text-white">₹199</span>
+                    <span className="text-xs text-slate-400">today</span>
                   </div>
-                  <div>
-                    <div className="flex items-baseline gap-1.5">
-                      <span className="text-3xl font-extrabold text-white">₹199</span>
-                      <span className="text-xs text-slate-400">/ month</span>
-                    </div>
-                    <p className="text-xs text-slate-400 mt-1">₹2,388 / year if billed monthly · Cancel anytime</p>
+                  <div className="my-3 h-px bg-slate-800" />
+                  <p className="text-xs text-slate-400">Then just</p>
+                  <div className="flex items-baseline gap-1">
+                    <span className="text-2xl font-bold text-emerald-300">₹99</span>
+                    <span className="text-xs text-slate-400">/ month</span>
                   </div>
-                  <ul className="text-xs text-slate-200 space-y-2.5 pt-2 border-t border-slate-800/80">
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span>Clean, unwatermarked high-res WebP/AVIF</span></li>
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span>Custom restaurant dish photo uploads</span></li>
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span>Priority team quality review &amp; Web API key</span></li>
-                  </ul>
+                  <p className="mt-2 text-[11px] leading-relaxed text-slate-500">Automatic monthly renewal. Cancel renewal at any time; access continues through the paid period.</p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setCheckoutNotice({
-                      type: 'success',
-                      text: 'Monthly Pro (₹199/mo) online checkout via Razorpay is Coming Soon while Terms & Conditions are finalized. Use Free Tier API key below to test now!',
-                    })
-                  }
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/30 transition-colors cursor-pointer"
-                >
-                  Razorpay Checkout · Coming Soon
-                </button>
               </div>
-
-              {/* Yearly Pro */}
-              <div className={`rounded-2xl border p-6 flex flex-col justify-between space-y-6 transition-all ${
-                billingCycle === 'yearly'
-                  ? 'border-emerald-500 bg-gradient-to-b from-emerald-500/10 via-slate-900 to-slate-900 shadow-lg shadow-emerald-500/10 ring-1 ring-emerald-500/40'
-                  : 'border-emerald-500/40 bg-slate-900/90'
-              }`}>
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <span className="inline-block px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-xs font-semibold">Yearly Pro</span>
-                    <span className="px-2 py-0.5 rounded-full bg-emerald-500 text-slate-950 text-[10px] font-bold uppercase tracking-wide">
-                      Best Value · 16% Off
-                    </span>
-                  </div>
-                  <div>
-                    <div className="flex items-baseline gap-2">
-                      <span className="text-3xl font-extrabold text-white">₹1,999</span>
-                      <span className="text-xs text-slate-400">/ year</span>
-                      <span className="text-xs line-through text-slate-500">₹2,388</span>
-                    </div>
-                    <p className="text-xs text-emerald-300 mt-1 font-medium">Only ₹167/month effective · Save ₹389 (2 months free)</p>
-                  </div>
-                  <ul className="text-xs text-slate-200 space-y-2.5 pt-2 border-t border-slate-800/80">
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" /><span>Everything in Monthly Pro (2 months free)</span></li>
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" /><span>Multi-branch QR menu CDN caching</span></li>
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" /><span>Dedicated API key &amp; custom limits</span></li>
-                  </ul>
-                </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setCheckoutNotice({
-                      type: 'success',
-                      text: 'Yearly Pro (₹1,999/yr) online checkout via Razorpay is Coming Soon while Terms & Conditions are finalized. Use Free Tier API key below to test now!',
-                    })
-                  }
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 border border-emerald-500/30 transition-colors cursor-pointer"
-                >
-                  Razorpay Checkout · Coming Soon
-                </button>
+              <div className="mt-5 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                <span className="rounded-full bg-slate-800 px-3 py-1.5">5,000 API requests / cycle</span>
+                <span className="rounded-full bg-slate-800 px-3 py-1.5">10 custom image uploads / cycle</span>
+                <span className="rounded-full bg-slate-800 px-3 py-1.5">Team image review</span>
+                <span className="rounded-full bg-slate-800 px-3 py-1.5">Private customer images</span>
+                <span className="rounded-full bg-slate-800 px-3 py-1.5">Verified-domain delivery</span>
               </div>
-            </div>
+            </section>
 
             {checkoutNotice && (
-              <div className={`rounded-xl border px-4 py-3 text-xs ${
-                checkoutNotice.type === 'success'
-                  ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-200'
-                  : 'border-rose-500/40 bg-rose-950/30 text-rose-200'
-              }`}>
+              <div role="status" className={checkoutNotice.type === 'success'
+                ? 'rounded-xl border border-emerald-500/40 bg-emerald-950/30 px-4 py-3 text-sm text-emerald-200'
+                : 'rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-3 text-sm text-rose-200'}>
                 {checkoutNotice.text}
               </div>
             )}
 
-            {(issuedApiKey || billingInfo?.billing) && (
-              <div className="rounded-2xl border border-emerald-500/40 bg-slate-900/90 p-5 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-sm font-semibold text-white">Your Restaurant Web API Key</h3>
-                    <p className="text-xs text-slate-400">
-                      Plan: <span className="text-emerald-300 font-semibold uppercase">{billingInfo?.billing?.plan || 'free'}</span>
-                      {billingInfo?.billing?.subscriptionExpiresAt
-                        ? ` · Active until ${new Date(billingInfo.billing.subscriptionExpiresAt).toLocaleDateString()}`
-                        : ' · Preview (Watermarked) active'}
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 sm:p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-semibold text-white">Subscription status</h3>
+                  <p className="mt-1 text-xs text-slate-400">Razorpay recurring billing and current access state.</p>
+                </div>
+                {billingInfo?.subscription && (
+                  <span className={billingInfo.subscriptionActive
+                    ? 'rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-semibold text-emerald-300'
+                    : 'rounded-full bg-amber-500/15 px-3 py-1 text-xs font-semibold text-amber-300'}>
+                    {billingInfo.subscription.status.toUpperCase()}
+                  </span>
+                )}
+              </div>
+
+              {billingInfo?.subscriptionActive && billingInfo.subscription ? (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="rounded-xl bg-slate-950 p-4">
+                    <p className="text-[11px] text-slate-500">Current subscription</p>
+                    <p className="mt-1 text-sm font-semibold text-emerald-300">Active</p>
+                  </div>
+                  <div className="rounded-xl bg-slate-950 p-4">
+                    <p className="text-[11px] text-slate-500">Current period ends</p>
+                    <p className="mt-1 text-sm font-semibold text-white">
+                      {billingInfo.subscription.current_end
+                        ? new Date(billingInfo.subscription.current_end * 1000).toLocaleDateString()
+                        : 'Awaiting Razorpay cycle date'}
                     </p>
                   </div>
-                  {issuedApiKey && (
+                  <div className="rounded-xl bg-slate-950 p-4">
+                    <p className="text-[11px] text-slate-500">Renewal</p>
+                    <p className="mt-1 text-sm font-semibold text-white">
+                      {billingInfo.subscription.cancel_at_cycle_end ? 'Scheduled to cancel' : 'Automatic'}
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-slate-700 bg-slate-950/80 p-4">
+                  <p className="text-sm font-semibold text-white">
+                    {billingInfo?.subscription ? 'Subscription authorization is not active yet.' : 'Activate your Acropin subscription'}
+                  </p>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                    Complete Razorpay authorization. API access and API-key creation become available only after Acropin receives and verifies the subscription activation event.
+                  </p>
+                  {billingInfo?.subscription?.status === 'paused' ? (
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={!billingInfo?.razorpayConfigured}
+                        onClick={() => void handleResumeSubscription()}
+                        className="inline-flex min-h-11 items-center justify-center rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-bold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        Resume subscription
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelSubscription(true)}
+                        className="inline-flex min-h-11 items-center justify-center rounded-xl border border-slate-700 px-4 py-2.5 text-xs font-semibold text-slate-300 hover:bg-slate-800"
+                      >
+                        Cancel paused subscription
+                      </button>
+                    </div>
+                  ) : ['pending', 'halted', 'created'].includes(billingInfo?.subscription?.status || '') ? (
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelSubscription(true)}
+                        className="inline-flex min-h-11 items-center justify-center rounded-xl border border-rose-800 px-4 py-2.5 text-xs font-semibold text-rose-300 hover:bg-rose-950/40"
+                      >
+                        Cancel this setup and retry
+                      </button>
+                      <button
+                        type="button"
+                        disabled={checkoutBusy !== null || !billingInfo?.razorpayConfigured}
+                        onClick={() => void handleSelectPlan()}
+                        className="inline-flex min-h-11 items-center justify-center rounded-xl bg-amber-500 px-5 py-2.5 text-sm font-bold text-slate-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {checkoutBusy ? 'Opening secure checkout…' : 'Subscribe · ₹199 first month'}
+                      </button>
+                    </div>
+                  ) : (
                     <button
                       type="button"
-                      onClick={() => void navigator.clipboard.writeText(issuedApiKey)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200"
+                      disabled={checkoutBusy !== null || !billingInfo?.razorpayConfigured}
+                      onClick={() => void handleSelectPlan()}
+                      className="mt-4 inline-flex min-h-11 items-center justify-center rounded-xl bg-amber-500 px-5 py-2.5 text-sm font-bold text-slate-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      <Copy className="w-3.5 h-3.5" />
-                      Copy Key
+                      {checkoutBusy ? 'Opening secure checkout…' : 'Subscribe · ₹199 first month'}
+                    </button>
+                  )}
+                  {!billingInfo?.razorpayConfigured && (
+                    <p className="mt-2 text-[11px] text-rose-300">Razorpay is not configured on the production Worker yet.</p>
+                  )}
+                </div>
+              )}
+
+              {billingInfo?.subscriptionActive && (
+                <div className="flex flex-wrap gap-2">
+                  {!billingInfo.apiKey ? (
+                    <button type="button" onClick={() => void handleGenerateApiKey(false)}
+                      className="inline-flex min-h-10 items-center justify-center rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500">
+                      Generate API key
+                    </button>
+                  ) : (
+                    <button type="button" onClick={() => void handleGenerateApiKey(true)}
+                      className="inline-flex min-h-10 items-center justify-center rounded-lg bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700">
+                      Rotate API key
+                    </button>
+                  )}
+                  {!billingInfo.subscription?.cancel_at_cycle_end && (
+                    <button type="button" onClick={() => void handleCancelSubscription()}
+                      className="inline-flex min-h-10 items-center justify-center rounded-lg border border-rose-900 px-4 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-950/40">
+                      Cancel automatic renewal
                     </button>
                   )}
                 </div>
-                <pre className="rounded-xl bg-slate-950 border border-slate-800 p-3 text-xs text-emerald-300 overflow-x-auto">
-                  {issuedApiKey || `${billingInfo?.billing?.keyPrefix} (stored securely; keep your copied key safe)`}
-                </pre>
-              </div>
-            )}
+              )}
+            </section>
 
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 space-y-3">
-              <div className="flex items-center justify-between gap-3 flex-wrap">
-                <h3 className="text-sm font-semibold text-white">Web API Endpoint (Top-Rated Images First)</h3>
-                <span className="text-[11px] text-slate-400">Sorted by community rating score · Edge-cached</span>
-              </div>
-              <pre className="rounded-xl bg-slate-950 border border-slate-800 p-4 text-xs text-sky-300 overflow-x-auto">{`GET https://food-img.acropin.com/api/v1/catalog
-Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
-            </div>
+            {billingInfo?.subscriptionActive && (
+              <>
+                <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 sm:p-6 space-y-4">
+                  <div>
+                    <h3 className="text-base font-semibold text-white">Monthly usage</h3>
+                    <p className="mt-1 text-xs text-slate-400">Usage resets with the Razorpay subscription billing cycle.</p>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="rounded-xl bg-slate-950 p-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-xs text-slate-400">API requests</span>
+                        <span className="text-sm font-semibold text-white tabular-nums">
+                          {(billingInfo.usage?.apiRequestsUsed ?? 0).toLocaleString()} / {(billingInfo.usage?.monthlyApiLimit ?? billingInfo.pricing.apiRequestsPerCycle).toLocaleString()}
+                        </span>
+                      </div>
+                      <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-800">
+                        <div className="h-full rounded-full bg-amber-400" style={{ width: Math.min(100, ((billingInfo.usage?.apiRequestsUsed ?? 0) / Math.max(1, billingInfo.usage?.monthlyApiLimit ?? billingInfo.pricing.apiRequestsPerCycle)) * 100) + '%' }} />
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-slate-950 p-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-xs text-slate-400">Custom image uploads</span>
+                        <span className="text-sm font-semibold text-white tabular-nums">
+                          {(billingInfo.usage?.customImagesUploaded ?? 0)} / {(billingInfo.usage?.monthlyCustomImageLimit ?? billingInfo.pricing.customImageUploadsPerCycle)}
+                        </span>
+                      </div>
+                      <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-800">
+                        <div className="h-full rounded-full bg-emerald-400" style={{ width: Math.min(100, ((billingInfo.usage?.customImagesUploaded ?? 0) / Math.max(1, billingInfo.usage?.monthlyCustomImageLimit ?? billingInfo.pricing.customImageUploadsPerCycle)) * 100) + '%' }} />
+                      </div>
+                    </div>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-slate-500">
+                    Custom image uploads enter the Acropin review queue. Approved private images are visible to your account only; shared-library publication requires the appropriate rights and approval.
+                  </p>
+                  <button type="button" onClick={() => { setRoleView('restaurant_owner'); setActiveTab('processor'); }}
+                    className="rounded-lg bg-slate-800 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-700">
+                    Upload custom menu images
+                  </button>
+                </section>
+
+                <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 sm:p-6 space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h3 className="text-base font-semibold text-white">Your API key</h3>
+                      <p className="mt-1 text-xs text-slate-400">Use it only on your backend. Never expose it in browser JavaScript or a public mobile app.</p>
+                    </div>
+                    {issuedApiKey && (
+                      <button type="button" onClick={() => void navigator.clipboard.writeText(issuedApiKey)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-700">
+                        <Copy className="h-3.5 w-3.5" /> Copy key
+                      </button>
+                    )}
+                  </div>
+                  <div className="rounded-xl border border-slate-800 bg-slate-950 p-3">
+                    <code className="break-all text-xs text-emerald-300">
+                      {issuedApiKey || billingInfo.apiKey?.prefix || 'No API key generated yet.'}
+                    </code>
+                  </div>
+                  {billingInfo.apiKey && !issuedApiKey && (
+                    <p className="text-[11px] text-slate-500">For security, the full key is not stored or shown again. Rotate it if you lose it.</p>
+                  )}
+                  {issuedApiKey && <p className="text-[11px] text-amber-300">Copy and store this key now. It will not be displayed again after you leave this session.</p>}
+                  <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 space-y-2">
+                    <p className="text-xs font-semibold text-white">Backend integration example</p>
+                    <pre className="overflow-x-auto whitespace-pre-wrap text-[11px] leading-relaxed text-sky-200">{`const response = await fetch("https://food-img.acropin.com/api/v1/library?q=pizza", {
+  headers: {
+    Authorization: "Bearer " + process.env.ACROPIN_API_KEY,
+    "X-Acropin-Domain": "menu.example.com"
+  }
+});
+const data = await response.json();`}</pre>
+                    <p className="text-[11px] text-slate-500">Register and verify menu.example.com below. Your backend forwards the signed image URL to your menu frontend.</p>
+                  </div>
+                </section>
+
+                <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 sm:p-6 space-y-4">
+                  <div>
+                    <h3 className="text-base font-semibold text-white">Verified websites</h3>
+                    <p className="mt-1 text-xs text-slate-400">Only registered domains can load clean subscription images. Add a DNS TXT record to prove domain ownership.</p>
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input type="text" value={domainInput} onChange={(event) => setDomainInput(event.target.value)}
+                      placeholder="menu.example.com"
+                      className="min-h-11 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 text-sm text-white placeholder:text-slate-600" />
+                    <button type="button" disabled={domainBusy || !domainInput.trim()} onClick={() => void handleAddDomain()}
+                      className="min-h-11 rounded-lg bg-slate-700 px-4 text-xs font-semibold text-white hover:bg-slate-600 disabled:opacity-50">
+                      {domainBusy ? 'Saving…' : 'Add domain'}
+                    </button>
+                  </div>
+                  {domainNotice && <p role="status" className="break-all rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">{domainNotice}</p>}
+                  <div className="space-y-3">
+                    {billingInfo.domains.length === 0 ? (
+                      <p className="rounded-lg bg-slate-950 p-4 text-xs text-slate-500">No domains added yet.</p>
+                    ) : billingInfo.domains.map((domain) => (
+                      <div key={domain.id} className="rounded-xl border border-slate-800 bg-slate-950 p-4 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-semibold text-white">{domain.hostname}</span>
+                            <span className={domain.verified_at
+                              ? 'rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300'
+                              : 'rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300'}>
+                              {domain.verified_at ? 'Verified' : 'Pending DNS'}
+                            </span>
+                          </div>
+                          <div className="flex gap-2">
+                            {!domain.verified_at && (
+                              <button type="button" disabled={domainBusy} onClick={() => void handleVerifyDomain(domain.id)}
+                                className="rounded-lg bg-emerald-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50">
+                                Verify
+                              </button>
+                            )}
+                            <button type="button" onClick={() => void handleDeleteDomain(domain.id)}
+                              className="rounded-lg border border-slate-700 px-3 py-1.5 text-[11px] text-slate-300 hover:bg-slate-800">
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+                        {!domain.verified_at && (
+                          <div className="rounded-lg bg-slate-900 p-3 text-[11px] text-slate-400 space-y-1">
+                            <p>TXT name: <code className="break-all text-slate-200">_acropin-verification.{domain.hostname}</code></p>
+                            <p>TXT value: <code className="break-all text-slate-200">acropin-verification={domain.verification_token}</code></p>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+              </>
+            )}
+            {billingInfo && (
+                              <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 sm:p-6 space-y-3">
+                                <div>
+                                  <h3 className="text-base font-semibold text-white">Payment history</h3>
+                                  <p className="mt-1 text-xs text-slate-400">Recent Razorpay subscription charges recorded by Acropin.</p>
+                                </div>
+                                {(billingInfo.payments || []).length === 0 ? (
+                                  <p className="rounded-lg bg-slate-950 p-4 text-xs text-slate-500">No subscription payment has been recorded yet.</p>
+                                ) : (
+                                  <div className="overflow-x-auto rounded-xl border border-slate-800">
+                                    <table className="w-full min-w-[520px] text-left text-xs">
+                                      <thead className="bg-slate-950 text-slate-400">
+                                        <tr>
+                                          <th className="px-3 py-2.5 font-medium">Date</th>
+                                          <th className="px-3 py-2.5 font-medium">Payment</th>
+                                          <th className="px-3 py-2.5 font-medium">Amount</th>
+                                          <th className="px-3 py-2.5 font-medium">Status</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody>
+                                        {billingInfo.payments.map((payment) => (
+                                          <tr key={payment.razorpay_payment_id} className="border-t border-slate-800 text-slate-300">
+                                            <td className="px-3 py-2.5">{new Date((payment.paid_at || Math.floor(Date.parse(payment.created_at) / 1000)) * 1000).toLocaleDateString()}</td>
+                                            <td className="px-3 py-2.5 font-mono">{payment.razorpay_payment_id}</td>
+                                            <td className="px-3 py-2.5 tabular-nums">₹{(payment.amount_paise / 100).toFixed(2)}</td>
+                                            <td className="px-3 py-2.5">{payment.status}</td>
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                )}
+                              </section>
+            )}
           </div>
+        )}
+
+        {/* TAB: ADMIN SUBSCRIPTION & CUSTOMER OVERVIEW */}
+        {activeTab === 'admin_subscriptions' && isAdmin && (
+          <section className="space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-xl font-bold text-white">Customer subscriptions</h2>
+                <p className="mt-1 text-xs text-slate-400">Razorpay {adminSubscriptionsMode.toUpperCase()} mode · Customer access, usage and renewals.</p>
+              </div>
+              <button type="button" onClick={() => void fetchAdminSubscriptions()} disabled={adminSubscriptionsLoading}
+                className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-slate-700 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-50">
+                <RefreshCw className="h-3.5 w-3.5" /> {adminSubscriptionsLoading ? 'Refreshing…' : 'Refresh'}
+              </button>
+            </div>
+            {adminSubscriptionsError && <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-950/30 p-3 text-xs text-rose-200">{adminSubscriptionsError}</p>}
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="rounded-xl border border-slate-800 bg-slate-900 p-4"><p className="text-[11px] text-slate-400">Subscriptions</p><p className="mt-1 text-2xl font-bold text-white">{adminSubscriptions.length}</p></div>
+              <div className="rounded-xl border border-slate-800 bg-slate-900 p-4"><p className="text-[11px] text-slate-400">Active</p><p className="mt-1 text-2xl font-bold text-emerald-300">{adminSubscriptions.filter((item) => ['active', 'resumed'].includes(item.status)).length}</p></div>
+              <div className="rounded-xl border border-slate-800 bg-slate-900 p-4"><p className="text-[11px] text-slate-400">Pending / Halted</p><p className="mt-1 text-2xl font-bold text-amber-300">{adminSubscriptions.filter((item) => ['created', 'authenticated', 'pending', 'halted'].includes(item.status)).length}</p></div>
+              <div className="rounded-xl border border-slate-800 bg-slate-900 p-4"><p className="text-[11px] text-slate-400">Recorded payments</p><p className="mt-1 text-2xl font-bold text-white">{adminSubscriptions.reduce((total, item) => total + Number(item.payment_count || 0), 0)}</p></div>
+            </div>
+            <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-900">
+              <table className="w-full min-w-[980px] text-left text-xs">
+                <thead className="bg-slate-950 text-slate-400">
+                  <tr>
+                    <th className="px-4 py-3 font-medium">Customer</th>
+                    <th className="px-4 py-3 font-medium">Status</th>
+                    <th className="px-4 py-3 font-medium">Usage this cycle</th>
+                    <th className="px-4 py-3 font-medium">Domains</th>
+                    <th className="px-4 py-3 font-medium">API key</th>
+                    <th className="px-4 py-3 font-medium">Next charge / end</th>
+                    <th className="px-4 py-3 font-medium">Payments</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {adminSubscriptions.map((item) => (
+                    <tr key={item.id} className="border-t border-slate-800 align-top text-slate-300">
+                      <td className="px-4 py-3">
+                        <p className="font-semibold text-white">{item.customer.name}</p>
+                        <p className="mt-1 text-[11px] text-slate-400">{item.customer.email || item.customer.login || item.owner_id}</p>
+                      </td>
+                      <td className="px-4 py-3">
+                        <span className="rounded-full bg-slate-800 px-2 py-1 text-[10px] font-semibold uppercase">{item.status}</span>
+                        <p className="mt-1 text-[10px] text-slate-500">{item.razorpay_mode}</p>
+                      </td>
+                      <td className="px-4 py-3 tabular-nums">
+                        {(item.api_requests_used || 0).toLocaleString()} / {item.monthly_requests_limit.toLocaleString()} requests
+                        <p className="mt-1 text-[11px] text-slate-400">{item.custom_images_uploaded || 0} / {item.monthly_image_upload_limit} custom uploads</p>
+                      </td>
+                      <td className="px-4 py-3">{item.verified_domain_count}</td>
+                      <td className="px-4 py-3 font-mono">{item.api_key_prefix || 'Not generated'}</td>
+                      <td className="px-4 py-3">{item.current_end ? new Date(item.current_end * 1000).toLocaleDateString() : 'Pending authorization'}</td>
+                      <td className="px-4 py-3 tabular-nums">{item.payment_count}</td>
+                    </tr>
+                  ))}
+                  {!adminSubscriptions.length && !adminSubscriptionsLoading && (
+                    <tr><td colSpan={7} className="px-4 py-8 text-center text-slate-500">No customer subscriptions found in this Razorpay mode.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
         )}
 
         {/* TAB 1: EXCEL-LIKE SPREADSHEET INVENTORY */}
@@ -1638,9 +2032,9 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                   <div className="flex items-center justify-between text-xs font-medium text-slate-300">
                     <span className="flex items-center gap-1.5 text-slate-200">
                       <User className="w-4 h-4 text-sky-400" />
-                      Contributor and redistribution rights
+                      Image usage and rights
                     </span>
-                    <span className="text-[11px] text-slate-400">Reviewed before public release</span>
+                    <span className="text-[11px] text-slate-400">Reviewed by Acropin before delivery</span>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
@@ -1665,24 +2059,35 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                       )}
                     </div>
                     <div>
-                      <label htmlFor="contribution-license" className="block text-[11px] text-slate-400 mb-1">License *</label>
+                      <label htmlFor="contribution-license" className="block text-[11px] text-slate-400 mb-1">Image rights / usage *</label>
                       <select
                         id="contribution-license"
-                        value={licenseType}
+                        value={effectiveContributionLicense}
                         onChange={(e) => setLicenseType(e.target.value as ContributionLicense)}
                         required
-                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-hidden"
+                        disabled={isPrivateCustomerUpload}
+                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-hidden disabled:opacity-80"
                       >
-                        <option value="">Select a license</option>
-                        <option value="CC0">CC0-1.0</option>
-                        <option value="CC-BY-4.0">CC-BY-4.0</option>
+                        {isPrivateCustomerUpload ? (
+                          <option value="CUSTOMER_PRIVATE">Customer-owned · Private to your restaurant</option>
+                        ) : (
+                          <>
+                            <option value="">Select a license</option>
+                            <option value="CC0">CC0-1.0</option>
+                            <option value="CC-BY-4.0">CC-BY-4.0</option>
+                          </>
+                        )}
                       </select>
                     </div>
                   </div>
 
-                  <p className="text-[11px] leading-relaxed text-slate-500">No source or proof links are needed here. Choose the license you can grant and confirm the rights checkbox; reviewers can still reject submissions that do not meet the library license rules.</p>
+                  <p className="text-[11px] leading-relaxed text-slate-500">
+                    {isPrivateCustomerUpload
+                      ? 'Private customer images stay isolated to your restaurant account. Acropin may process and optimize the image for your menu, but it will not enter the public shared library.'
+                      : 'Public shared-library images require CC0-1.0 or CC-BY-4.0 rights and team review before release.'}
+                  </p>
 
-                  {licenseType === 'CC-BY-4.0' && (
+                  {effectiveContributionLicense === 'CC-BY-4.0' && (
                     <div>
                       <label className="block text-[11px] text-slate-400 mb-1">Required attribution *</label>
                       <input
@@ -1701,7 +2106,10 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                       <input
                         type="checkbox"
                         checked={allowPublicUse}
-                        onChange={(e) => setAllowPublicUse(e.target.checked)}
+                        onChange={(e) => {
+                          setAllowPublicUse(e.target.checked);
+                          setRightsAttested(false);
+                        }}
                         className="mt-0.5 rounded border-slate-700 bg-slate-900 text-amber-500"
                       />
                       <span>
@@ -1718,7 +2126,11 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                       required
                       className="mt-0.5 rounded border-slate-700 text-emerald-500 focus:ring-0"
                     />
-                    <span>I created this image or have permission to redistribute it under the selected license.</span>
+                    <span>
+                      {isPrivateCustomerUpload
+                        ? 'I own this image or have permission for Acropin to process and display it privately for my restaurant.'
+                        : 'I created this image or have permission to redistribute it under the selected Creative Commons license.'}
+                    </span>
                   </label>
 
                   {!isAdmin && <p className="border-t border-slate-800/80 pt-3 text-[11px] leading-relaxed text-amber-200/80">

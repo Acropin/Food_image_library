@@ -5,7 +5,7 @@ import { reserveUpload } from './dashboard-catalog';
 import { claimDish, commitDishClaim, releaseDishClaim } from './dashboard-dish-claims';
 import { mutateKvJson } from './dashboard-kv';
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
@@ -57,8 +57,18 @@ const sample = (id: string, partial: Partial<DashboardAsset> = {}) => ({
 function fixture(t: TestContext, seed: DashboardAsset[] = []) {
   const sqlite = new DatabaseSync(':memory:');
   t.after(() => sqlite.close());
-  for (const filename of ['0003_app_kv.sql', '0005_dashboard_asset_rows.sql', '0006_dashboard_preview_purges.sql', '0008_dashboard_upload_limits.sql', '0009_dashboard_dish_claims.sql']) {
-    if (filename.startsWith('0005')) sqlite.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').run('app-data/catalog.json', JSON.stringify(seed), '');
+  for (const filename of ['0001_initial.sql', '0002_api_key_subscription.sql', '0003_app_kv.sql', '0004_image_ratings.sql']) {
+    sqlite.exec(readFileSync(new URL('./migrations/' + filename, import.meta.url), 'utf8'));
+  }
+  sqlite.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').run('app-data/catalog.json', JSON.stringify(seed), '');
+  for (const filename of [
+    '0005_dashboard_asset_rows.sql',
+    '0006_dashboard_preview_purges.sql',
+    '0007_api_key_tiers.sql',
+    '0008_dashboard_upload_limits.sql',
+    '0009_dashboard_dish_claims.sql',
+    '0010_saas_subscriptions_api.sql',
+  ]) {
     sqlite.exec(readFileSync(new URL('./migrations/' + filename, import.meta.url), 'utf8'));
   }
   sqlite.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').run(
@@ -78,6 +88,18 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
       bind,
     });
     return bind();
+  },
+  async batch(statements: Array<{ run(): Promise<unknown> }>) {
+    sqlite.exec('BEGIN');
+    try {
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      sqlite.exec('COMMIT');
+      return results;
+    } catch (error) {
+      sqlite.exec('ROLLBACK');
+      throw error;
+    }
   }} as unknown as D1Database;
   const objects = new Map<string, Uint8Array>();
   let transforms = 0;
@@ -90,13 +112,53 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
     async get(key: string) { return objects.has(key) ? { body: new Blob([Uint8Array.from(objects.get(key)!)]).stream() } : null; },
     async delete(keys: string | string[]) { for (const key of [keys].flat()) objects.delete(key); },
   } as unknown as R2Bucket;
+  const apiRateLimiter = {
+    idFromName(name: string) { return { name }; },
+    get() {
+      return {
+        async fetch() {
+          return new Response(JSON.stringify({
+            allowed: true, remainingMinute: 119, remainingDay: 4_999, retryAfter: 0,
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        },
+      };
+    },
+  } as unknown as DurableObjectNamespace;
   const env = {
     DB: db, FOOD_ASSETS: bucket, OWNER_API_KEY: 'fixture', GITHUB_SESSION_SECRET: OWNER_SESSION_SECRET,
-    IMAGES: { input() { return { transform() { return { draw() { return { async output() {
-      transforms++;
-      return { image: () => new Blob(['legacy-watermarked']).stream() };
-    } }; } }; } }; } } as unknown as ImagesBinding,
-  } satisfies DashboardEnv;
+    IMAGE_URL_SECRET: 'fixture-image-url-secret-with-enough-entropy',
+    ACCESS_CONTACT_URL: 'mailto:support@example.com',
+    RAZORPAY_KEY_ID: 'rzp_test_fixture',
+    RAZORPAY_KEY_SECRET: 'fixture-razorpay-secret',
+    RAZORPAY_WEBHOOK_SECRET: 'fixture-webhook-secret',
+    API_RATE_LIMITER: apiRateLimiter,
+    IMAGES: { input() {
+      return {
+        transform() {
+          let hasWatermark = false;
+          const transformed = {
+            draw() { hasWatermark = true; return transformed; },
+            async output(options?: { format?: string; quality?: number; anim?: boolean }) {
+              transforms++;
+              const payload = hasWatermark ? 'legacy-watermarked' : 'transformed-test-image';
+              const image = () => new Blob([payload]).stream();
+              return {
+                image,
+                response(init?: { headers?: HeadersInit }) {
+                  return new Response(image(), { status: 200, headers: init?.headers });
+                },
+              };
+            },
+          };
+          return transformed;
+        },
+      };
+    } } as unknown as ImagesBinding,
+  } as DashboardEnv & {
+    IMAGE_URL_SECRET: string;
+    ACCESS_CONTACT_URL: string;
+    API_RATE_LIMITER: DurableObjectNamespace;
+  };
   const entries = new Map<string, { response: Response; expiresAt: number; tags: string[] }>();
   const invalidatedTags: string[] = [];
   const pending: Promise<unknown>[] = [];
@@ -543,6 +605,16 @@ test('GitHub and Google sessions submit photos at the size limit for review and 
     .bind(JSON.stringify(ids.map(id => ({ id, login: id, accessStatus: 'active' }))), new Date().toISOString(), 'app-data/contributors.json').run();
   // A valid PNG with trailing padding exercises the exact 2.2 MB boundary without a large fixture in Git.
   for (const [index, id] of ids.entries()) {
+    if (id.startsWith('google_')) {
+      const now = Math.floor(Date.now() / 1000);
+      await f.db.prepare(`INSERT INTO acropin_subscriptions (
+        id, owner_id, razorpay_subscription_id, razorpay_plan_id, status,
+        current_start, current_end, charge_at, start_at, end_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`)
+        .bind('sub_google_fixture', id, 'sub_google_fixture', 'plan_fixture',
+          now - 60, now + 30 * 86_400, now + 30 * 86_400, now - 60, now + 30 * 86_400,
+          new Date().toISOString(), new Date().toISOString()).run();
+    }
     const png = await sharp({ create: { width: 800, height: 600, channels: 3, background: index ? 'red' : 'green' } }).png().toBuffer();
     const file = new File([Uint8Array.from(png), new Uint8Array(2_200_000 - png.length)], 'dal.png', { type: 'image/png' });
     assert.equal(photoError(file), undefined);
@@ -728,6 +800,134 @@ test('rights attestation and an explicit supported license are mandatory before 
   assert.equal(f.objects.size, 0);
 });
 
+test('subscribed restaurant uploads can stay privately customer-owned without granting public redistribution', async (t) => {
+  const f = fixture(t);
+  const customer = {
+    id: 'google_customer_123',
+    login: 'restaurant-demo',
+    name: 'Restaurant Demo',
+    email: 'owner@restaurant.example',
+    avatarUrl: '',
+    profileUrl: '',
+    accessStatus: 'active',
+    contributionCount: 0,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    lastLoginAt: new Date().toISOString(),
+  };
+  const secondCustomer = {
+    ...customer,
+    id: 'google_customer_456',
+    login: 'restaurant-second',
+    name: 'Second Restaurant',
+    email: 'owner@second-restaurant.example',
+  };
+  await f.db.prepare('INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES (?, ?, ?)')
+    .bind('app-data/contributors.json', JSON.stringify([ownerProfile, githubOwnerProfile, customer, secondCustomer]), new Date().toISOString()).run();
+  const now = new Date().toISOString();
+  const cycleStart = Math.floor(Date.now() / 1000) - 60;
+  const cycleEnd = cycleStart + 30 * 86_400;
+  for (const [suffix, account] of [['one', customer], ['two', secondCustomer]] as const) {
+    await f.db.prepare(`INSERT INTO acropin_subscriptions (
+      id, owner_id, razorpay_subscription_id, razorpay_plan_id, razorpay_mode, status,
+      amount_paise, upfront_amount_paise, currency, current_start, current_end, charge_at,
+      monthly_requests_limit, monthly_image_upload_limit, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, 'test', 'active', 9900, 10000, 'INR', ?, ?, ?, 5000, 10, ?, ?)`)
+      .bind(`customer-subscription-${suffix}`, account.id, `sub_customer${suffix}`, 'plan_test123',
+        cycleStart, cycleEnd, cycleEnd, now, now).run();
+  }
+
+  const makeForm = (
+    background: string,
+    allowPublicUse = false,
+    dishName = 'Restaurant Signature Curry',
+  ) => async () => {
+    const photo = await sharp({ create: { width: 800, height: 600, channels: 3, background } }).jpeg().toBuffer();
+    const form = new FormData();
+    form.set('image', new Blob([Uint8Array.from(photo)]));
+    form.set('dishName', dishName);
+    form.set('licenseType', 'CUSTOMER_PRIVATE');
+    form.set('rightsAttested', 'true');
+    form.set('allowPublicUse', String(allowPublicUse));
+    return form;
+  };
+  const settings = {
+    ...f.env,
+    CONTRIBUTOR_SESSION_SECRET: OWNER_SESSION_SECRET,
+    IMAGES: testBinding(),
+  };
+  const session = sessionHeader(customer.id);
+  const privateUpload = await f.call('/api/images/upload', {
+    method: 'POST', headers: session, body: await makeForm('#b58a62')(),
+  }, settings);
+  assert.equal(privateUpload.status, 200);
+  const privateBody = await privateUpload.json() as { asset: DashboardAsset };
+  assert.equal(privateBody.asset.licenseType, 'CUSTOMER_PRIVATE');
+  assert.equal(privateBody.asset.visibility, 'private');
+  assert.equal(privateBody.asset.approvalStatus, 'pending_review');
+  assert.equal(privateBody.asset.contributorId, customer.id);
+  assert.equal(await f.db.prepare('SELECT custom_image_upload_count FROM customer_usage WHERE owner_id = ?')
+    .bind(customer.id).first('custom_image_upload_count'), 1);
+
+  const sameCustomerDuplicate = await f.call('/api/images/upload', {
+    method: 'POST', headers: session, body: await makeForm('#7a5538')(),
+  }, settings);
+  assert.equal(sameCustomerDuplicate.status, 409,
+    'one customer cannot accidentally create two active private images for the same dish');
+  assert.equal(await f.db.prepare('SELECT custom_image_upload_count FROM customer_usage WHERE owner_id = ?')
+    .bind(customer.id).first('custom_image_upload_count'), 1,
+    'a duplicate dish rejection refunds its reserved monthly image-upload slot');
+
+  await f.db.prepare('UPDATE acropin_subscriptions SET monthly_image_upload_limit = 1 WHERE owner_id = ?')
+    .bind(customer.id).run();
+  const overUploadQuota = await f.call('/api/images/upload', {
+    method: 'POST', headers: session,
+    body: await makeForm('#8d6a4c', false, 'Restaurant Second Signature Dish')(),
+  }, settings);
+  assert.equal(overUploadQuota.status, 429);
+  assert.equal((await overUploadQuota.json() as { code: string }).code, 'IMAGE_UPLOAD_QUOTA_REACHED');
+  assert.equal(await f.db.prepare('SELECT custom_image_upload_count FROM customer_usage WHERE owner_id = ?')
+    .bind(customer.id).first('custom_image_upload_count'), 1,
+    'the upload allowance blocks the next unique dish without over-counting usage');
+
+  const secondCustomerUpload = await f.call('/api/images/upload', {
+    method: 'POST', headers: sessionHeader(secondCustomer.id), body: await makeForm('#d2a66d')(),
+  }, settings);
+  assert.equal(secondCustomerUpload.status, 200,
+    'a different restaurant can upload its own private image for the same dish');
+  const secondBody = await secondCustomerUpload.json() as { asset: DashboardAsset };
+  assert.equal(secondBody.asset.contributorId, secondCustomer.id);
+  assert.equal(secondBody.asset.visibility, 'private');
+
+  const publicUploadWithPrivateLicense = await f.call('/api/images/upload', {
+    method: 'POST', headers: session, body: await makeForm('#3a2c20', true)(),
+  }, settings);
+  assert.equal(publicUploadWithPrivateLicense.status, 400,
+    'a customer cannot place a private-only licence into the public shared library');
+
+  const sharedPhoto = await sharp({ create: { width: 800, height: 600, channels: 3, background: '#4b2f1b' } }).jpeg().toBuffer();
+  const sharedForm = new FormData();
+  sharedForm.set('image', new Blob([Uint8Array.from(sharedPhoto)]));
+  sharedForm.set('dishName', 'Restaurant Signature Curry');
+  sharedForm.set('licenseType', 'CC0');
+  sharedForm.set('rightsAttested', 'true');
+  const publicSharedUpload = await f.call('/api/images/upload', {
+    method: 'POST', headers: admin, body: sharedForm,
+  }, { ...f.env, IMAGES: testBinding() });
+  assert.equal(publicSharedUpload.status, 200,
+    'a private customer copy must not block a properly licensed shared-library image of the same dish');
+  const sharedBody = await publicSharedUpload.json() as { asset: DashboardAsset };
+  assert.equal(sharedBody.asset.visibility, 'public');
+  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM dashboard_dish_claims WHERE asset_id = ?')
+    .bind(sharedBody.asset.id).first('n'), 1,
+    'the public shared contribution occupies the global dish claim');
+
+  assert.equal(await f.db.prepare(`SELECT count(*) AS n FROM dashboard_assets WHERE json_extract(data, '$.contributorId') = ?`)
+    .bind(customer.id).first('n'), 1);
+  assert.equal(await f.db.prepare(`SELECT count(*) AS n FROM dashboard_assets WHERE json_extract(data, '$.contributorId') = ?`)
+    .bind(secondCustomer.id).first('n'), 1);
+});
+
 test('different photos cannot concurrently claim an already-submitted dish', async (t) => {
   const f = fixture(t);
   const makeForm = async (background: string) => {
@@ -770,189 +970,320 @@ test('D1 JSON mutations preserve concurrent updates and refuse malformed state',
   await assert.rejects(mutateKvJson(db, 'test/corrupt', [], (current) => ({ value: current, result: true })), /malformed JSON/);
 });
 
-test('Razorpay checkout verifies the provider order and captured payment and is idempotent', async (t) => {
-  const f = fixture(t);
-  await f.db.prepare(`CREATE TABLE api_keys (
-    id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, label TEXT NOT NULL,
-    requests_per_minute INTEGER NOT NULL, requests_per_day INTEGER NOT NULL,
-    created_at TEXT NOT NULL, revoked_at TEXT, subscription_expires_at INTEGER
-  )`).run();
-
-  const orderId = 'order_test123';
-  const paymentId = 'pay_test123';
-  const secret = 'fixture-razorpay-secret';
-  const env = { ...f.env, RAZORPAY_KEY_ID: 'rzp_test_fixture', RAZORPAY_KEY_SECRET: secret };
-  let order: Record<string, unknown> = {
-    id: orderId, amount: 199_900, amount_paid: 199_900, amount_due: 0,
-    currency: 'INR', status: 'paid', notes: { ownerId: 'admin_owner', plan: 'yearly' },
-  };
-  let payment: Record<string, unknown> = {
-    id: paymentId, order_id: orderId, amount: 199_900, currency: 'INR',
-    status: 'captured', captured: true, amount_refunded: 0, refund_status: null,
-  };
+test('Razorpay subscription lifecycle provisions a key only after a signed activation webhook', async (t) => {
+  const f = fixture(t, [sample('dal-image', { universalName: 'dal', preview480Key: 'food-assets/dal-image/v1/preview-480.webp' })]);
+  f.objects.set('food-assets/dal-image/v1/480.webp', Uint8Array.from(fakeWebp));
   const originalFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = originalFetch; });
-  globalThis.fetch = async (input) => {
+  const originalCachesDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'caches');
+  const cachedResponses = new Map<string, Response>();
+  Object.defineProperty(globalThis, 'caches', {
+    configurable: true,
+    value: {
+      default: {
+        async match(request: Request) {
+          return cachedResponses.get(request.url)?.clone() ?? undefined;
+        },
+        async put(request: Request, response: Response) {
+          cachedResponses.set(request.url, response.clone());
+        },
+      },
+    },
+  });
+  t.after(() => {
+    if (originalCachesDescriptor) Object.defineProperty(globalThis, 'caches', originalCachesDescriptor);
+    else Reflect.deleteProperty(globalThis, 'caches');
+  });
+  const planId = 'plan_fixture99';
+  const subscriptionId = 'sub_fixture99';
+  const cycleStart = Math.floor(Date.now() / 1000) - 60;
+  const cycleEnd = cycleStart + 30 * 86_400;
+  let expectedTxt = '';
+  let createdPlanBody: Record<string, unknown> | undefined;
+  let createdSubscriptionBody: Record<string, unknown> | undefined;
+
+  globalThis.fetch = async (input, init) => {
     const url = String(input);
-    if (url.endsWith('/orders/' + orderId)) return new Response(JSON.stringify(order), { status: 200 });
-    if (url.endsWith('/payments/' + paymentId)) return new Response(JSON.stringify(payment), { status: 200 });
-    return new Response('{}', { status: 404 });
+    if (url.endsWith('/plans') && init?.method === 'POST') {
+      createdPlanBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+      return new Response(JSON.stringify({
+        id: planId, period: 'monthly', interval: 1,
+        item: { amount: 9_900, currency: 'INR' },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.endsWith('/subscriptions') && init?.method === 'POST') {
+      createdSubscriptionBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+      return new Response(JSON.stringify({
+        id: subscriptionId, plan_id: planId, status: 'created',
+        total_count: 120, notes: { ownerId: 'admin_owner' },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.endsWith('/subscriptions/' + subscriptionId + '/cancel') && init?.method === 'POST') {
+      return new Response(JSON.stringify({
+        id: subscriptionId, plan_id: planId, status: 'cancelled',
+        current_start: cycleStart, current_end: cycleEnd,
+        start_at: cycleStart, charge_at: cycleEnd, paid_count: 1, total_count: 120,
+        notes: { ownerId: 'admin_owner' },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.endsWith('/subscriptions/' + subscriptionId)) {
+      return new Response(JSON.stringify({
+        id: subscriptionId, plan_id: planId, status: 'active',
+        current_start: cycleStart, current_end: cycleEnd,
+        start_at: cycleStart, charge_at: cycleEnd, paid_count: 1, total_count: 120,
+        notes: { ownerId: 'admin_owner' },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.startsWith('https://cloudflare-dns.com/dns-query')) {
+      return new Response(JSON.stringify({ Answer: [{ data: `"${expectedTxt}"` }] }), {
+        status: 200, headers: { 'Content-Type': 'application/dns-json' },
+      });
+    }
+    return new Response(JSON.stringify({ error: { description: 'Unexpected fixture request.' } }), { status: 404 });
   };
 
-  const signature = createHmac('sha256', secret).update(`${orderId}|${paymentId}`).digest('hex');
-  const verify = (plan = 'yearly') => f.call('/api/restaurant/checkout/verify', {
+  const createRequest = () => f.call('/api/restaurant/subscription/create', {
+    method: 'POST', headers: { ...admin, 'Content-Type': 'application/json' }, body: JSON.stringify({ plan: 'monthly' }),
+  });
+  const [createOne, createTwo] = await Promise.all([createRequest(), createRequest()]);
+  assert.deepEqual([createOne.status, createTwo.status].sort((a, b) => a - b), [201, 409],
+    'concurrent checkout requests must not create two billable subscriptions');
+  const create = createOne.status === 201 ? createOne : createTwo;
+  const createBody = await create.json() as { subscriptionId: string; firstMonthInr: number; recurringInr: number; keyId: string };
+  assert.equal(createBody.subscriptionId, subscriptionId);
+  assert.equal(createBody.firstMonthInr, 199);
+  assert.equal(createBody.recurringInr, 99);
+  assert.equal(typeof createBody.keyId, 'string');
+  assert.equal((createdPlanBody?.item as { amount: number }).amount, 9_900);
+  assert.deepEqual(createdSubscriptionBody?.addons, [{
+    item: { name: 'First-month onboarding and image setup fee', amount: 10_000, currency: 'INR' },
+  }]);
+  assert.equal((await f.call('/api/restaurant/api-key', {
+    method: 'POST', headers: admin, body: JSON.stringify({}),
+  })).status, 402, 'a created but inactive subscription cannot issue an API key');
+
+  const raw = JSON.stringify({
+    event: 'subscription.activated',
+    payload: { subscription: { entity: {
+      id: subscriptionId, plan_id: planId, status: 'active', current_start: cycleStart, current_end: cycleEnd,
+    } } },
+  });
+  const webhookSignature = createHmac('sha256', 'fixture-webhook-secret').update(raw).digest('hex');
+  const webhookRequest = () => f.call('/api/webhooks/razorpay', {
     method: 'POST',
-    headers: { ...admin, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      razorpay_order_id: orderId,
-      razorpay_payment_id: paymentId,
-      razorpay_signature: signature,
-      plan,
-    }),
-  }, env);
-
-  const first = await verify();
-  assert.equal(first.status, 200);
-  const firstBody = await first.json() as { verified: boolean; apiKey: string; billing: { lastPaymentId: string; plan: string } };
-  assert.equal(firstBody.verified, true);
-  assert.match(firstBody.apiKey, /^acropin_live_/u);
-  assert.equal(firstBody.billing.lastPaymentId, paymentId);
-  assert.equal(firstBody.billing.plan, 'yearly');
-
-  const replay = await verify();
-  assert.equal(replay.status, 200);
-  assert.deepEqual(await replay.json(), { verified: true, alreadyProcessed: true });
-  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM api_keys').first('n'), 1);
-  const receipt = await f.db.prepare('SELECT value_json FROM app_kv WHERE key = ?')
-    .bind('razorpay-payment:' + paymentId).first<{ value_json: string }>();
-  assert.equal(JSON.parse(receipt!.value_json).status, 'completed');
-});
-
-test('Razorpay checkout rejects client plan tampering, wrong owner and non-captured or underpaid orders', async (t) => {
-  const f = fixture(t);
-  await f.db.prepare(`CREATE TABLE api_keys (
-    id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, label TEXT NOT NULL,
-    requests_per_minute INTEGER NOT NULL, requests_per_day INTEGER NOT NULL,
-    created_at TEXT NOT NULL, revoked_at TEXT, subscription_expires_at INTEGER
-  )`).run();
-
-  const secret = 'fixture-razorpay-secret';
-  const orderId = 'order_invalid456';
-  const paymentId = 'pay_invalid456';
-  const env = { ...f.env, RAZORPAY_KEY_ID: 'rzp_test_fixture', RAZORPAY_KEY_SECRET: secret };
-  let order: Record<string, unknown> = {
-    id: orderId, amount: 199_900, amount_paid: 199_900, amount_due: 0,
-    currency: 'INR', status: 'paid', notes: { ownerId: 'some_other_owner', plan: 'yearly' },
-  };
-  let payment: Record<string, unknown> = {
-    id: paymentId, order_id: orderId, amount: 199_900, currency: 'INR',
-    status: 'captured', captured: true, amount_refunded: 0, refund_status: null,
-  };
-  const originalFetch = globalThis.fetch;
-  t.after(() => { globalThis.fetch = originalFetch; });
-  globalThis.fetch = async (input) => {
-    const url = String(input);
-    if (url.endsWith('/orders/' + orderId)) return new Response(JSON.stringify(order), { status: 200 });
-    if (url.endsWith('/payments/' + paymentId)) return new Response(JSON.stringify(payment), { status: 200 });
-    return new Response('{}', { status: 404 });
-  };
-
-  const signature = createHmac('sha256', secret).update(`${orderId}|${paymentId}`).digest('hex');
-  const verify = (plan = 'yearly') => f.call('/api/restaurant/checkout/verify', {
-    method: 'POST',
-    headers: { ...admin, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: signature, plan }),
-  }, env);
-
-  // A valid signature cannot transfer a different owner's payment to this account.
-  assert.equal((await verify()).status, 403);
-  // The plan in the provider-owned order notes is authoritative, not the browser.
-  order = { ...order, notes: { ownerId: 'admin_owner', plan: 'yearly' } };
-  assert.equal((await verify('monthly')).status, 403);
-  // An authorized-but-not-captured payment is not a paid subscription.
-  payment = { ...payment, status: 'authorized', captured: false };
-  assert.equal((await verify()).status, 403);
-  // An order with a short payment must not grant the full plan.
-  order = { ...order, amount_paid: 19_900, amount_due: 180_000 };
-  payment = { ...payment, status: 'captured', captured: true, amount: 19_900 };
-  assert.equal((await verify()).status, 403);
-  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM api_keys').first('n'), 0);
-  assert.equal(await f.db.prepare("SELECT count(*) AS n FROM app_kv WHERE key LIKE 'razorpay-payment:%'").first('n'), 0);
-});
-
-test('Razorpay payment.captured webhook fetches provider records before provisioning and ignores duplicates', async (t) => {
-  const f = fixture(t);
-  await f.db.prepare(`CREATE TABLE api_keys (
-    id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, label TEXT NOT NULL,
-    requests_per_minute INTEGER NOT NULL, requests_per_day INTEGER NOT NULL,
-    created_at TEXT NOT NULL, revoked_at TEXT, subscription_expires_at INTEGER
-  )`).run();
-
-  const secret = 'fixture-razorpay-secret';
-  const webhookSecret = 'fixture-webhook-secret';
-  const orderId = 'order_hook789';
-  const paymentId = 'pay_hook789';
-  const env = {
-    ...f.env,
-    RAZORPAY_KEY_ID: 'rzp_test_fixture',
-    RAZORPAY_KEY_SECRET: secret,
-    RAZORPAY_WEBHOOK_SECRET: webhookSecret,
-  };
-  const order = {
-    id: orderId, amount: 19_900, amount_paid: 19_900, amount_due: 0,
-    currency: 'INR', status: 'paid', notes: { ownerId: 'admin_owner', plan: 'monthly' },
-  };
-  const payment = {
-    id: paymentId, order_id: orderId, amount: 19_900, currency: 'INR',
-    status: 'captured', captured: true, amount_refunded: 0, refund_status: null,
-  };
-  const originalFetch = globalThis.fetch;
-  t.after(() => { globalThis.fetch = originalFetch; });
-  globalThis.fetch = async (input) => {
-    const url = String(input);
-    if (url.endsWith('/orders/' + orderId)) return new Response(JSON.stringify(order), { status: 200 });
-    if (url.endsWith('/payments/' + paymentId)) return new Response(JSON.stringify(payment), { status: 200 });
-    return new Response('{}', { status: 404 });
-  };
-
-  const raw = JSON.stringify({ event: 'payment.captured', payload: { payment: { entity: { id: paymentId, order_id: orderId } } } });
-  const signature = createHmac('sha256', webhookSecret).update(raw).digest('hex');
-  const webhook = () => f.call('/api/webhooks/razorpay', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Razorpay-Signature': signature },
+    headers: { 'Content-Type': 'application/json', 'X-Razorpay-Signature': webhookSignature, 'X-Razorpay-Event-Id': 'evt_fixture_001' },
     body: raw,
-  }, env);
+  });
+  const activated = await webhookRequest();
+  assert.equal(activated.status, 200);
+  assert.deepEqual(await activated.json(), { received: true, processed: true });
+  const duplicate = await webhookRequest();
+  assert.equal(duplicate.status, 200);
+  assert.deepEqual(await duplicate.json(), { received: true, duplicate: true });
 
-  const first = await webhook();
-  assert.equal(first.status, 200);
-  assert.deepEqual(await first.json(), { received: true, verified: true, awaitingCheckoutVerification: true });
-  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM api_keys').first('n'), 0,
-    'the webhook must not issue a one-time plaintext API key that the customer cannot receive');
+  const issued = await f.call('/api/restaurant/api-key', {
+    method: 'POST', headers: admin, body: JSON.stringify({ label: 'Fixture restaurant' }),
+  });
+  assert.equal(issued.status, 201);
+  const keyBody = await issued.json() as { apiKey: string; keyPrefix: string; monthlyRequestsLimit: number };
+  assert.match(keyBody.apiKey, /^acropin_live_/u);
+  assert.equal(keyBody.monthlyRequestsLimit, 5_000);
+  assert.ok(keyBody.keyPrefix.endsWith('...'));
 
-  const replay = await webhook();
-  assert.equal(replay.status, 200);
-  assert.deepEqual(await replay.json(), { received: true, verified: true, awaitingCheckoutVerification: true });
+  const domainResponse = await f.call('/api/restaurant/domains', {
+    method: 'POST', headers: admin, body: JSON.stringify({ domain: 'menu.example.com' }),
+  });
+  assert.equal(domainResponse.status, 201);
+  const domainBody = await domainResponse.json() as {
+    domain: { id: string };
+    dnsRecord: { value: string };
+  };
+  expectedTxt = domainBody.dnsRecord.value;
+  const verified = await f.call(`/api/restaurant/domains/${domainBody.domain.id}/verify`, {
+    method: 'POST', headers: admin,
+  });
+  assert.equal(verified.status, 200);
+  assert.deepEqual(await verified.json(), { verified: true, hostname: 'menu.example.com' });
 
-  const paymentSignature = createHmac('sha256', secret).update(`${orderId}|${paymentId}`).digest('hex');
-  const checkout = await f.call('/api/restaurant/checkout/verify', {
+  const lookup = await worker.fetch(new Request(origin + '/api/v1/library?q=dal', {
+    headers: {
+      Authorization: 'Bearer ' + keyBody.apiKey,
+      'X-Acropin-Domain': 'menu.example.com',
+      Origin: 'https://menu.example.com',
+    },
+  }), f.env as Parameters<typeof worker.fetch>[1], {} as ExecutionContext);
+  assert.equal(lookup.status, 200, await lookup.clone().text());
+  const lookupBody = await lookup.json() as { assets: { id: string; imageUrl: string }[] };
+  assert.equal(lookupBody.assets.length, 1);
+  assert.equal(lookupBody.assets[0].id, 'dal-image');
+  assert.match(lookupBody.assets[0].imageUrl, /\/api\/v1\/assets\/dal-image\/480\.webp\?/u);
+  const signedUrl = new URL(lookupBody.assets[0].imageUrl);
+  assert.ok(Number(signedUrl.searchParams.get('exp')) - Math.floor(Date.now() / 1000) <= 3_600,
+    'customer menu URLs have a one-hour bounded lifetime');
+
+  const waitUntilTasks: Promise<unknown>[] = [];
+  const workerContext = { waitUntil(promise: Promise<unknown>) { waitUntilTasks.push(promise); } } as ExecutionContext;
+  const deliveredImage = await worker.fetch(
+    new Request(signedUrl),
+    f.env as Parameters<typeof worker.fetch>[1],
+    workerContext,
+  );
+  assert.equal(deliveredImage.status, 200, 'the signed URL works when a site suppresses Referer');
+  assert.equal(deliveredImage.headers.get('Content-Type'), 'image/webp');
+  assert.equal(deliveredImage.headers.get('Cache-Control'), 'private, max-age=60');
+  await Promise.all(waitUntilTasks);
+
+  const wrongDomainImage = await worker.fetch(
+    new Request(signedUrl, { headers: { Referer: 'https://attacker.example/menu' } }),
+    f.env as Parameters<typeof worker.fetch>[1],
+    workerContext,
+  );
+  assert.equal(wrongDomainImage.status, 403, 'a supplied foreign referrer is rejected');
+
+  const liveModeRequest = await worker.fetch(new Request(origin + '/api/v1/library?q=dal', {
+    headers: {
+      Authorization: 'Bearer ' + keyBody.apiKey,
+      'X-Acropin-Domain': 'menu.example.com',
+      Origin: 'https://menu.example.com',
+    },
+  }), { ...f.env, RAZORPAY_KEY_ID: 'rzp_live_fixture' } as Parameters<typeof worker.fetch>[1], {} as ExecutionContext);
+  assert.equal(liveModeRequest.status, 402,
+    'a Test Mode subscription key must never authorize API requests when the Worker uses Live Mode credentials');
+
+  const billing = await f.call('/api/restaurant/billing', { headers: admin });
+  assert.equal(billing.status, 200);
+  const billingBody = await billing.json() as {
+    subscriptionActive: boolean;
+    usage: { apiRequestsUsed: number; monthlyApiLimit: number };
+    apiKey: { prefix: string };
+    domains: { hostname: string; verified_at: string | null }[];
+  };
+  assert.equal(billingBody.subscriptionActive, true);
+  assert.equal(billingBody.usage.apiRequestsUsed, 2,
+    'both the catalog lookup and successful image delivery count toward monthly usage');
+  assert.equal(billingBody.usage.monthlyApiLimit, 5_000);
+  assert.equal(billingBody.apiKey.prefix, keyBody.keyPrefix);
+  assert.equal(billingBody.domains[0].hostname, 'menu.example.com');
+  assert.ok(billingBody.domains[0].verified_at);
+
+  // The two successful calls above have consumed the full adjusted fixture quota.
+  await f.db.prepare('UPDATE acropin_subscriptions SET monthly_requests_limit = 2 WHERE razorpay_subscription_id = ?')
+    .bind(subscriptionId).run();
+  const overQuota = await worker.fetch(new Request(origin + '/api/v1/library?q=dal', {
+    headers: {
+      Authorization: 'Bearer ' + keyBody.apiKey,
+      'X-Acropin-Domain': 'menu.example.com',
+      Origin: 'https://menu.example.com',
+    },
+  }), f.env as Parameters<typeof worker.fetch>[1], {} as ExecutionContext);
+  assert.equal(overQuota.status, 429);
+  assert.equal((await overQuota.json() as { code: string }).code, 'MONTHLY_QUOTA_REACHED');
+  assert.equal(await f.db.prepare('SELECT api_request_count FROM customer_usage WHERE owner_id = ? AND razorpay_mode = ?')
+    .bind('admin_owner', 'test').first('api_request_count'), 2,
+    'a request rejected by the monthly quota does not increase billed usage');
+
+  const firstKeyId = await f.db.prepare('SELECT id FROM api_keys WHERE key_hash = ?')
+    .bind(createHash('sha256').update(keyBody.apiKey).digest('hex'))
+    .first<{ id: string }>();
+  assert.ok(firstKeyId);
+
+  const rotate = () => f.call('/api/restaurant/api-key', {
     method: 'POST',
     headers: { ...admin, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      razorpay_order_id: orderId,
-      razorpay_payment_id: paymentId,
-      razorpay_signature: paymentSignature,
-      plan: 'monthly',
-    }),
-  }, env);
-  assert.equal(checkout.status, 200);
-  const checkoutBody = await checkout.json() as { apiKey: string; verified: boolean };
-  assert.equal(checkoutBody.verified, true);
-  assert.match(checkoutBody.apiKey, /^acropin_live_/u);
-  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM api_keys').first('n'), 1);
+    body: JSON.stringify({ rotate: true, label: 'Rotated fixture key' }),
+  });
+  const [rotationOne, rotationTwo] = await Promise.all([rotate(), rotate()]);
+  assert.deepEqual([rotationOne.status, rotationTwo.status].sort((a, b) => a - b), [201, 409],
+    'parallel key rotations must serialize instead of revoking a key after returning it');
+  const rotationResponse = rotationOne.status === 201 ? rotationOne : rotationTwo;
+  const rotationBody = await rotationResponse.json() as { apiKey: string; keyPrefix: string };
+  const newKeyHash = createHash('sha256').update(rotationBody.apiKey).digest('hex');
+  const newKeyRow = await f.db.prepare('SELECT id, revoked_at FROM api_keys WHERE key_hash = ?')
+    .bind(newKeyHash).first<{ id: string; revoked_at: string | null }>();
+  assert.ok(newKeyRow);
+  assert.equal(newKeyRow.revoked_at, null);
+  const oldKeyRow = await f.db.prepare('SELECT revoked_at FROM api_keys WHERE id = ?')
+    .bind(firstKeyId.id).first<{ revoked_at: string | null }>();
+  assert.ok(oldKeyRow?.revoked_at);
+  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM api_keys WHERE owner_id = ? AND revoked_at IS NULL')
+    .bind('admin_owner').first('n'), 1);
 
-  const completedWebhook = await webhook();
-  assert.equal(completedWebhook.status, 200);
-  assert.deepEqual(await completedWebhook.json(), { received: true, alreadyProcessed: true });
+  const oldImageRequest = await worker.fetch(new Request(lookupBody.assets[0].imageUrl, {
+    headers: { Referer: 'https://menu.example.com/menu' },
+  }), f.env as Parameters<typeof worker.fetch>[1], {} as ExecutionContext);
+  assert.equal(oldImageRequest.status, 401, 'a previously issued image URL stops working when its API key is rotated');
+
+  await f.db.prepare('UPDATE acropin_subscriptions SET monthly_requests_limit = 4 WHERE razorpay_subscription_id = ?')
+    .bind(subscriptionId).run();
+  await f.db.prepare('UPDATE api_keys SET monthly_requests_limit = 4 WHERE owner_id = ? AND revoked_at IS NULL')
+    .bind('admin_owner').run();
+  const authorizedLookup = () => worker.fetch(new Request(origin + '/api/v1/library?q=dal', {
+    headers: {
+      Authorization: 'Bearer ' + rotationBody.apiKey,
+      'X-Acropin-Domain': 'menu.example.com',
+      Origin: 'https://menu.example.com',
+    },
+  }), f.env as Parameters<typeof worker.fetch>[1], {} as ExecutionContext);
+  const quotaSecond = await authorizedLookup();
+  assert.equal(quotaSecond.status, 200, 'a request within the remaining monthly allowance is accepted');
+  const quotaThird = await authorizedLookup();
+  assert.equal(quotaThird.status, 200, 'the final monthly request is accepted');
+  const quotaFourth = await authorizedLookup();
+  assert.equal(quotaFourth.status, 429, 'the next request is rejected after the monthly allowance is exhausted');
+  assert.equal((await quotaFourth.json() as { code: string }).code, 'MONTHLY_QUOTA_REACHED');
+  const usageAfterLimit = await f.db.prepare('SELECT api_request_count FROM customer_usage WHERE owner_id = ? AND razorpay_mode = ? AND period_start = ?')
+    .bind('admin_owner', 'test', cycleStart).first<{ api_request_count: number }>();
+  assert.equal(usageAfterLimit?.api_request_count, 4, 'rejected requests do not increment monthly usage');
+
+  await f.db.prepare('UPDATE acropin_subscriptions SET status = ? WHERE razorpay_subscription_id = ?')
+    .bind('halted', subscriptionId).run();
+  const failedCancel = await f.call('/api/restaurant/subscription/cancel', {
+    method: 'POST', headers: admin,
+  });
+  assert.equal(failedCancel.status, 200);
+  assert.deepEqual(await failedCancel.json(), {
+    success: true,
+    cancelAtCycleEnd: false,
+    cancelledImmediately: true,
+    status: 'cancelled',
+    currentEnd: cycleEnd,
+  });
+  const afterCancellation = await authorizedLookup();
+  assert.equal(afterCancellation.status, 402, 'a cancelled or halted subscription no longer authorizes API requests');
+});
+
+test('Razorpay subscription webhook rejects invalid signatures and never activates an unverified event', async (t) => {
+  const f = fixture(t);
+  const raw = JSON.stringify({
+    event: 'subscription.activated',
+    payload: { subscription: { entity: { id: 'sub_missing' } } },
+  });
+  const response = await f.call('/api/webhooks/razorpay', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Razorpay-Signature': 'bad-signature' },
+    body: raw,
+  });
+  assert.equal(response.status, 403);
+  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM acropin_razorpay_webhook_events').first('n'), 0);
+
+  const eventId = 'evt_inflight_001';
+  await f.db.prepare(`INSERT INTO acropin_razorpay_webhook_events
+    (event_key, event_type, subscription_id, status, received_at, processed_at)
+    VALUES (?, 'subscription.activated', 'sub_missing', 'processing', ?, NULL)`)
+    .bind(eventId, new Date().toISOString()).run();
+  const validSignature = createHmac('sha256', 'fixture-webhook-secret').update(raw).digest('hex');
+  const concurrentDuplicate = await f.call('/api/webhooks/razorpay', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Razorpay-Signature': validSignature,
+      'X-Razorpay-Event-Id': eventId,
+    },
+    body: raw,
+  });
+  assert.equal(concurrentDuplicate.status, 503,
+    'an in-flight duplicate must not acknowledge a webhook before the first processor commits');
+  assert.deepEqual(await concurrentDuplicate.json(), { received: true, processing: true, retry: true });
 });
 
 test('concurrent dataset target additions do not overwrite one another or create duplicate slugs', async (t) => {

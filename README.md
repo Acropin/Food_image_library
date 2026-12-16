@@ -46,76 +46,49 @@ Add `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, and `GOOGLE_OAUTH_CA
 
 Contributors sign in with GitHub, restaurant owners sign in with Google, and visitors can browse the public approved catalog without signing in.
 
-### Restaurant catalog and approved menu previews
+### Restaurant catalog and customer API
+
+The customer API uses the current approved `dashboard_assets` library. Customers authenticate with a subscription-backed API key and can search approved public images or their own approved private images.
+
+- First Razorpay authorization transaction: **₹199** (₹99 monthly plan + ₹100 one-time upfront setup add-on).
+- Recurring subscription: **₹99/month**.
+- Included each billing cycle: **5,000 API requests** and **10 custom image submissions**.
+- API-key ceilings: 120 requests/minute and 5,000 requests/day.
+- Customer websites must be DNS-verified before clean signed image URLs are issued.
+- Full API keys are shown once and must be stored server-side only.
+
+Search approved images:
 
 ```sh
-# Use an approved key. The existing API response supplies the signed image URLs.
-curl -fsS -H "Authorization: Bearer $FOOD_LIBRARY_API_KEY" \
-  'https://food-img.acropin.com/api/v1/catalog?search=dal'
-
-# Use an approved dashboard asset's existing publicUrl, with its full HTTPS origin.
-curl -fsSL "$FOOD_LIBRARY_PREVIEW_URL" -o dish.webp
+curl -fsS \
+  -H "Authorization: Bearer $ACROPIN_API_KEY" \
+  -H "X-Acropin-Domain: menu.example.com" \
+  "https://food-img.acropin.com/api/v1/library?q=dal&limit=20"
 ```
 
-Free and premium API keys have tier ceilings of 120/5,000 and 240/20,000
-requests per minute/day respectively. Existing per-key settings still apply
-below the tier ceiling. Admin key creation accepts `tier: "premium"`.
-Existing subscription expiry continues to govern access to clean signed
-downloads independently of the quota tier. Public menu previews are watermarked
-and need no API key or catalog request once the URL is known.
+Batch-match dish names:
 
-### Prebuilt previews rollout
+```sh
+curl -fsS -X POST \
+  -H "Authorization: Bearer $ACROPIN_API_KEY" \
+  -H "X-Acropin-Domain: menu.example.com" \
+  -H "Content-Type: application/json" \
+  -d '{"dishNames":["Veg Momos","Butter Chicken","Masala Dosa"]}' \
+  "https://food-img.acropin.com/api/v1/library/match"
+```
 
-1. Use the existing Cloudflare Images binding named `IMAGES` for the master
-   and watermarked preview. No processor server or processor secret is used.
-   Follow the [production rollout](docs/food-image-rollout.md) for the existing
-   Worker, D1 and R2. Verify the actual watermark before reopening writes.
-2. Apply migrations 0005–0009 to D1 ahead of the Worker cutover. Pause legacy
-   dashboard writes during migration and cutover. The old JSON value is kept
-   for compatibility reads before the new table exists.
-3. Run `npx tsx scripts/backfill-dashboard-previews.ts` with
-   `FOOD_LIBRARY_ORIGIN` and `FOOD_LIBRARY_OWNER_KEY` in the operator's
-   environment. Reruns resume from catalog metadata. Older URLs use live
-   watermarking until their prebuilt preview exists. To retry publication to
-   an optional CDN mirror, rerun with `PUBLISH_ALL=1`.
-4. For the Worker bypass, create a **separate** R2 bucket for public previews.
-   Keep the original bucket private. Bind the new bucket to the Worker as
-   `PUBLIC_PREVIEWS` and connect a custom hostname such as
-   `preview-images.acropin.com` under the same Cloudflare zone. Disable its
-   r2.dev URL. Add **no Worker route** for that hostname. Set
-   `PUBLIC_PREVIEW_ORIGIN=https://preview-images.acropin.com`.
-5. In that zone, add a Cache Rule for the preview hostname and paths starting
-   with `/previews/`. Mark those requests eligible for cache, set edge TTL
-   to one day for successful image responses only, bypass caching for 4xx/5xx,
-   and respect origin browser TTL (five minutes). Restrict the
-   hostname to preview traffic. Set `IMAGE_PUBLIC_ORIGIN=https://food-img.acropin.com`,
-   `IMAGE_CACHE_ZONE_ID`, and the Worker secret `IMAGE_CACHE_PURGE_TOKEN`
-   with **Zone → Cache Purge → Purge** scoped to that zone. The mirror stays
-   disabled until the purge configuration is present. Do not cache the
-   authenticated dashboard or the original-image URLs with a blanket Cache Rule.
-6. Add an hourly Cron Trigger to this Worker for purge retries and retention.
-   `REJECTED_RETENTION_DAYS` defaults to 30, `PENDING_RETENTION_DAYS` to 90.
-   Previously published and migrated assets are protected from automatic deletion.
-   The public mirror contains only separately stored, watermarked previews.
+The API returns one-hour signed image URLs. Each image request rechecks the API key, active subscription, verified domain and current approval state. Fetch a fresh lookup when a URL expires. Do not expose the API key in browser JavaScript.
 
-Versioned Worker previews use a five-minute browser TTL and one-day CDN TTL.
-The separate R2 hostname serves mirror hits without entering this Worker.
-Cache API hits on the Worker route still count as Worker requests. Legacy URLs
-still enter the Worker when a browser has to resolve them. Revocation removes
-the mirror object and requests an exact-URL, zone-wide purge; already cached
-browser copies may remain readable for up to the browser TTL.
+See [SaaS subscriptions and API integration](docs/saas-subscriptions-api.md) for the complete onboarding, webhook, secrets and API guide.
 
-For ordered production steps, verification probes, rollback commands, and
-revocation timing, see the [food image rollout runbook](docs/food-image-rollout.md).
+### Prebuilt previews and production rollout
+
+The preview system uses the existing private R2 bucket `acropin-food-images` and the Worker cache. **No second public R2 bucket, public R2 endpoint, or new preview-origin hostname is required.** Keep source/master images private.
+
+Follow the [production rollout runbook](docs/food-image-rollout.md) for deployment order, D1 migrations 0005–0009, backfill, verification probes, cache invalidation and rollback steps. The SaaS subscription migration `0010_saas_subscriptions_api.sql` is a separate release gate: apply it only after the implementation has passed the full verification phase and before deploying the subscription code.
 
 ### Contributor uploads and restaurant lookup
 
-Select or drop photos up to 2.2 MB (2,200,000 bytes) each. The form excludes oversized files locally.
-For URL submissions the server checks the download length and stops oversized streams.
-The internal processor and legacy backfill keep separate limits. Apply migrations through
-0009 before switching the Worker. See [production rollout](docs/food-image-rollout.md).
+Contributors can submit original photos they created or have permission to redistribute. Uploads are optimized, deduplicated and reviewed before publication. Restaurant customer uploads are counted against the subscription's 10-image allowance per billing cycle and enter the same review queue; approved private uploads remain restricted to that customer account.
 
-Approved API keys can search approved public images with GET `/api/v1/library?q=dal&license=cc0`
-or POST `/api/v1/library/match` with a JSON object containing a `dishNames` array of 1–100 names.
-The batch retains input order and returns null for unmatched assets. Both use the key's
-existing rate limits. The preview is a watermarked WebP up to 480 pixels wide.
+For public approved images, use the public menu catalog routes. For customer integrations, use the subscription-backed `/api/v1/library` and `/api/v1/library/match` routes documented above.

@@ -5,9 +5,10 @@
 
 export type AssetApprovalStatus = 'pending_review' | 'approved' | 'rejected' | 'revoked';
 
-export type LicenseType = 
+export type LicenseType =
   | 'CC0'
   | 'CC-BY-4.0'
+  | 'CUSTOMER_PRIVATE'
   | 'Unsplash-Commercial'
   | 'Pexels-Commercial'
   | 'Studio-Acropin-Proprietary'

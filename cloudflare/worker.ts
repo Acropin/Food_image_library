@@ -1,7 +1,9 @@
 /// <reference types="@cloudflare/workers-types" />
 
 import { reserveUpload } from './dashboard-catalog';
+import { ACROPIN_MONTHLY_REQUEST_LIMIT, getRazorpayMode } from './saas-subscriptions';
 import { lookupDashboardImages } from './dashboard-public-api';
+import { assetById } from './dashboard-assets';
 import { menuImageQuality, negotiatePhotoFormat } from '../src/lib/images/delivery-policy';
 import { previewWatermark, previewWatermarkWidth } from '../src/lib/images/preview-watermark';
 import { expireDashboardAssets, handleDashboardApi, type DashboardEnv } from './dashboard';
@@ -24,6 +26,17 @@ interface ApiKeyRow {
   requests_per_day: number;
   subscription_expires_at: number | null;
   tier?: 'free' | 'premium';
+  owner_id?: string | null;
+  subscription_id?: string | null;
+  monthly_requests_limit?: number | null;
+  subscription_monthly_requests_limit?: number | null;
+  subscription_status?: string | null;
+  subscription_mode?: 'test' | 'live' | null;
+  subscription_current_start?: number | null;
+  subscription_current_end?: number | null;
+  subscription_charge_at?: number | null;
+  subscription_start_at?: number | null;
+  subscription_created_at?: string | null;
 }
 
 interface ImageVariant {
@@ -54,6 +67,12 @@ interface AuthenticatedClient {
   id: string;
   label: string;
   owner: boolean;
+  ownerId?: string;
+  subscriptionId?: string;
+  subscriptionActive: boolean;
+  currentStart?: number;
+  currentEnd?: number;
+  monthlyRequestsLimit: number;
   canDownloadClean: boolean;
   requestsPerMinute: number;
   requestsPerDay: number;
@@ -68,7 +87,16 @@ const TIER_LIMITS = {
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_IMAGE_SOURCE_BYTES = 20 * 1024 * 1024;
 const IMAGE_URL_TTL_SECONDS = 15 * 60;
-const API_CLIENT_COLUMNS = 'id, label, requests_per_minute, requests_per_day, subscription_expires_at';
+const API_CLIENT_COLUMNS = `id, label, requests_per_minute, requests_per_day, subscription_expires_at,
+  owner_id, subscription_id, monthly_requests_limit,
+  (SELECT monthly_requests_limit FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_monthly_requests_limit,
+  (SELECT status FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_status,
+  (SELECT razorpay_mode FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_mode,
+  (SELECT current_start FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_current_start,
+  (SELECT current_end FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_current_end,
+  (SELECT charge_at FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_charge_at,
+  (SELECT start_at FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_start_at,
+  (SELECT created_at FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_created_at`;
 const VARIANT_SIZES = new Set(['128', '480', '960', '1600']);
 const PROHIBITED_SOURCE_HOSTS = [
   'unsplash.com', 'pexels.com', 'shutterstock.com', 'gettyimages.com',
@@ -105,7 +133,7 @@ function corsHeaders(): Record<string, string> {
   return {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Acropin-Domain',
     'Access-Control-Expose-Headers': 'X-Acropin-Watermarked, Retry-After',
     'Access-Control-Max-Age': '86400',
   };
@@ -141,19 +169,59 @@ function randomToken(byteLength: number): string {
 }
 
 function ownerClient(): AuthenticatedClient {
-  return { id: 'owner', label: 'Acropin owner', owner: true, canDownloadClean: true, requestsPerMinute: Number.MAX_SAFE_INTEGER, requestsPerDay: Number.MAX_SAFE_INTEGER };
+  return {
+    id: 'owner', label: 'Acropin owner', owner: true, subscriptionActive: true,
+    monthlyRequestsLimit: Number.MAX_SAFE_INTEGER, canDownloadClean: true,
+    requestsPerMinute: Number.MAX_SAFE_INTEGER, requestsPerDay: Number.MAX_SAFE_INTEGER,
+  };
 }
 
-function customerClient(row: ApiKeyRow): AuthenticatedClient {
+function customerClient(row: ApiKeyRow, env: Env): AuthenticatedClient {
   const limits = TIER_LIMITS[row.tier ?? 'free'];
+  // Customer API keys are valid only in the same Razorpay mode that created
+  // their subscription. Test-mode payments never authorize production traffic.
+  const subscriptionEnd = row.subscription_current_end ?? row.subscription_charge_at ?? null;
+  const subscriptionActive = Boolean(row.subscription_id) &&
+    row.subscription_mode === getRazorpayMode(env) &&
+    ['active', 'resumed'].includes(row.subscription_status || '') &&
+    typeof subscriptionEnd === 'number' && Number.isFinite(subscriptionEnd) &&
+    subscriptionEnd >= Math.floor(Date.now() / 1000);
   return {
     id: row.id,
     label: row.label,
     owner: false,
-    canDownloadClean: (row.subscription_expires_at ?? 0) > Date.now(),
+    ownerId: row.owner_id ?? undefined,
+    subscriptionId: row.subscription_id ?? undefined,
+    subscriptionActive,
+    currentStart: row.subscription_current_start ?? row.subscription_start_at ?? (row.subscription_created_at ? Math.floor(Date.parse(row.subscription_created_at) / 1000) : undefined),
+    currentEnd: subscriptionEnd ?? undefined,
+    // The subscription record is the source of truth so a plan-limit
+    // change applies to every already-issued key on the very next request.
+    monthlyRequestsLimit: Math.max(0,
+      row.subscription_monthly_requests_limit ?? row.monthly_requests_limit ?? ACROPIN_MONTHLY_REQUEST_LIMIT),
+    canDownloadClean: subscriptionActive,
     requestsPerMinute: Math.min(row.requests_per_minute, limits.minute),
     requestsPerDay: Math.min(row.requests_per_day, limits.day),
   };
+}
+
+async function reserveMonthlyApiRequest(env: Env, client: AuthenticatedClient): Promise<boolean> {
+  if (client.owner || !client.ownerId || !client.subscriptionId) return true;
+  const now = Math.floor(Date.now() / 1000);
+  const periodStart = client.currentStart ?? now;
+  const periodEnd = client.currentEnd ?? (periodStart + 30 * 86_400);
+  const result = await env.DB.prepare(`INSERT INTO customer_usage
+    (owner_id, razorpay_mode, subscription_id, period_start, period_end, api_request_count, custom_image_upload_count, updated_at)
+    VALUES (?, ?, ?, ?, ?, 1, 0, ?)
+    ON CONFLICT(owner_id, razorpay_mode, period_start) DO UPDATE SET
+      subscription_id = excluded.subscription_id,
+      period_end = excluded.period_end,
+      api_request_count = customer_usage.api_request_count + 1,
+      updated_at = excluded.updated_at
+    WHERE customer_usage.api_request_count < ?`)
+    .bind(client.ownerId, getRazorpayMode(env), client.subscriptionId, periodStart, periodEnd,
+      new Date().toISOString(), client.monthlyRequestsLimit).run();
+  return result.meta.changes === 1;
 }
 
 async function authenticate(request: Request, env: Env): Promise<AuthenticatedClient | null> {
@@ -170,11 +238,14 @@ async function authenticate(request: Request, env: Env): Promise<AuthenticatedCl
   const row = await env.DB.prepare(
     `SELECT ${API_CLIENT_COLUMNS}, tier FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL LIMIT 1`
   ).bind(keyHash).first<ApiKeyRow>();
-  return row ? customerClient(row) : null;
+  return row ? customerClient(row, env) : null;
 }
 
 async function enforceCustomerLimit(client: AuthenticatedClient, env: Env): Promise<Response | null> {
   if (client.owner) return null;
+  if (!client.subscriptionActive) {
+    return json({ error: 'An active Acropin subscription is required to use the Food Image Library API.', code: 'SUBSCRIPTION_REQUIRED' }, 402);
+  }
 
   const objectId = env.API_RATE_LIMITER.idFromName(client.id);
   const limiter = env.API_RATE_LIMITER.get(objectId);
@@ -209,6 +280,14 @@ async function enforceCustomerLimit(client: AuthenticatedClient, env: Env): Prom
         'X-RateLimit-Remaining-Day': String(decision.remainingDay),
       }
     );
+  }
+
+  if (!(await reserveMonthlyApiRequest(env, client))) {
+    return json({
+      error: 'Monthly API request allowance reached. Requests reset at the next subscription billing cycle.',
+      code: 'MONTHLY_QUOTA_REACHED',
+      monthlyLimit: client.monthlyRequestsLimit,
+    }, 429);
   }
   return null;
 }
@@ -262,6 +341,214 @@ async function verifyImageUrl(
     return false;
   }
   return crypto.subtle.verify('HMAC', hmacKey, signature as BufferSource, new TextEncoder().encode(payload));
+}
+
+function normalizeDomainHost(value: string): string | null {
+  try {
+    const parsed = new URL(value.includes('://') ? value : `https://${value}`);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port ||
+        parsed.pathname !== '/' || parsed.search || parsed.hash ||
+        !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u.test(parsed.hostname)) {
+      return null;
+    }
+    return parsed.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function signatureTextToBytes(value: string): Uint8Array | null {
+  if (!/^[A-Za-z0-9_-]{32,64}$/u.test(value)) return null;
+  const normalized = value.replaceAll('-', '+').replaceAll('_', '/');
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+  try { return Uint8Array.from(atob(padded), (character) => character.charCodeAt(0)); }
+  catch { return null; }
+}
+
+async function signDashboardAssetUrl(env: Env, clientId: string, assetId: string, domain: string, origin: string): Promise<string> {
+  if (!env.IMAGE_URL_SECRET) throw new Error('IMAGE_URL_SECRET is not configured on the Worker.');
+  const expires = Math.floor(Date.now() / 1000) + 3_600;
+  const payload = `${clientId}\n${assetId}\n480\n${domain}\n${expires}`;
+  const key = await importImageSigningKey(env, 'sign');
+  const signed = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload));
+  const signature = toBase64Url(new Uint8Array(signed));
+  const path = `/api/v1/assets/${encodeURIComponent(assetId)}/480.webp?client=${encodeURIComponent(clientId)}&domain=${encodeURIComponent(domain)}&exp=${expires}&sig=${signature}`;
+  return new URL(path, origin).toString();
+}
+
+async function verifyDashboardAssetUrl(env: Env, clientId: string, assetId: string, domain: string, expires: number, signatureText: string): Promise<boolean> {
+  const now = Math.floor(Date.now() / 1000);
+  if (!Number.isSafeInteger(expires) || expires < now || expires > now + 3_630) return false;
+  if (!env.IMAGE_URL_SECRET) return false;
+  const signature = signatureTextToBytes(signatureText);
+  if (!signature) return false;
+  const payload = `${clientId}\n${assetId}\n480\n${domain}\n${expires}`;
+  const key = await importImageSigningKey(env, 'verify');
+  return crypto.subtle.verify('HMAC', key, signature as BufferSource, new TextEncoder().encode(payload));
+}
+
+async function findVerifiedCustomerDomain(db: D1Database, ownerId: string, hostname: string) {
+  return db.prepare(`SELECT id, hostname FROM customer_domains
+    WHERE owner_id = ? AND hostname = ? AND verified_at IS NOT NULL LIMIT 1`)
+    .bind(ownerId, hostname).first<{ id: string; hostname: string }>();
+}
+
+function requestHost(request: Request): string | null | undefined {
+  const value = request.headers.get('Origin') || request.headers.get('Referer');
+  if (!value) return undefined;
+  try { return new URL(value).hostname.toLowerCase(); } catch { return null; }
+}
+
+async function handleSignedDashboardAsset(request: Request, env: Env, url: URL, context: ExecutionContext): Promise<Response> {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return json({ error: 'Method not allowed.' }, 405, { Allow: 'GET, HEAD' });
+  }
+  const match = /^\/api\/v1\/assets\/([A-Za-z0-9_-]{8,64})\/480\.webp$/u.exec(url.pathname);
+  if (!match) return json({ error: 'Image not found.' }, 404);
+  const assetId = match[1];
+  const clientId = url.searchParams.get('client') || '';
+  const domain = url.searchParams.get('domain') || '';
+  const expires = Number(url.searchParams.get('exp') || 0);
+  const signature = url.searchParams.get('sig') || '';
+  if (!clientId || clientId.length > 80 ||
+      !(await verifyDashboardAssetUrl(env, clientId, assetId, domain, expires, signature))) {
+    return json({ error: 'This image link is invalid or expired. Fetch a fresh library response using your API key.' }, 401);
+  }
+
+  let client: AuthenticatedClient;
+  if (clientId === 'owner') {
+    // The internal owner API key may mint short-lived URLs for public shared
+    // assets. The signed token is the bearer credential for this delivery.
+    client = ownerClient();
+  } else {
+    const row = await env.DB.prepare(`SELECT ${API_CLIENT_COLUMNS}, tier FROM api_keys
+      WHERE id = ? AND revoked_at IS NULL LIMIT 1`)
+      .bind(clientId).first<ApiKeyRow>();
+    if (!row) return json({ error: 'The API key used to create this image link was revoked.' }, 401);
+    client = customerClient(row, env);
+  }
+  let allowedDomain = '';
+  if (!client.owner) {
+    const normalized = normalizeDomainHost(domain);
+    if (!normalized || !client.ownerId) return json({ error: 'A verified customer domain is required.' }, 403);
+    const verifiedDomain = await findVerifiedCustomerDomain(env.DB, client.ownerId, normalized);
+    if (!verifiedDomain) return json({ error: 'This API key is not authorized for the requested domain.' }, 403);
+    const host = requestHost(request);
+    // Some customer sites deliberately use Referrer-Policy: no-referrer, and
+    // server-side image proxies have neither Origin nor Referer. The signed URL
+    // already binds this verified domain, client key, asset and five-minute TTL.
+    // When the browser supplies an origin/referrer, enforce an exact host match.
+    if (host !== undefined && host !== normalized) {
+      return json({ error: 'Image delivery is restricted to the registered customer website.' }, 403);
+    }
+    allowedDomain = normalized;
+  }
+
+  const asset = await assetById(env.DB, assetId);
+  if (!asset || asset.approvalStatus !== 'approved') {
+    return json({ error: 'Image is no longer available in the approved library.' }, 404);
+  }
+  const isPublic = (asset.visibility ?? 'public') === 'public';
+  const isOwnedPrivate = !isPublic && Boolean(client.ownerId) && asset.contributorId === client.ownerId;
+  if (!isPublic && !isOwnedPrivate) return json({ error: 'This image is not available to this customer.' }, 403);
+
+  // Count only image requests that pass subscription, domain and asset checks.
+  const limitResponse = await enforceCustomerLimit(client, env);
+  if (limitResponse) return limitResponse;
+
+  const sourceKey = asset.storageKey;
+  const cache = (caches as CacheStorage & { default: Cache }).default;
+  const cacheKey = new Request(`${url.origin}/__acropin_paid_assets/${encodeURIComponent(asset.id)}?v=${encodeURIComponent(asset.updatedAt || '')}`);
+  let response = await cache.match(cacheKey);
+  if (!response) {
+    const object = await env.FOOD_ASSETS.get(sourceKey);
+    if (!object?.body) return json({ error: 'Image file is missing from storage.' }, 404);
+    const transformed = await env.IMAGES.input(object.body)
+      .transform({ width: 480, height: 480, fit: 'scale-down' })
+      .output({ format: 'image/webp', quality: menuImageQuality(480), anim: false });
+    response = transformed.response({
+      headers: {
+        'Content-Type': 'image/webp',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Acropin-Watermarked': '0',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+        // This response is stored only in the Worker Cache under a synthetic
+        // asset-version key after authentication; the customer-facing response
+        // below is always rewritten to private, short-lived caching.
+        'Cache-Control': 'public, max-age=3600',
+        ...(allowedDomain ? { 'Access-Control-Allow-Origin': `https://${allowedDomain}`, Vary: 'Origin' } : {}),
+      },
+    });
+    context.waitUntil(cache.put(cacheKey, response.clone()));
+  }
+  const headers = new Headers(response.headers);
+  headers.set('Cache-Control', 'private, max-age=60');
+  headers.set('X-Acropin-Watermarked', '0');
+  if (allowedDomain) headers.set('Access-Control-Allow-Origin', `https://${allowedDomain}`);
+  if (request.method === 'HEAD') return new Response(null, { status: 200, headers });
+  return new Response(response.body, { status: response.status, headers });
+}
+
+async function handleDashboardLibraryLookup(
+  request: Request,
+  env: Env,
+  url: URL,
+  client: AuthenticatedClient,
+): Promise<Response> {
+  let domain = '';
+  if (!client.owner) {
+    domain = normalizeDomainHost(request.headers.get('X-Acropin-Domain') || '') || '';
+    if (!domain || !client.ownerId) {
+      return json({ error: 'Register and verify a customer domain, then send it in X-Acropin-Domain.', code: 'VERIFIED_DOMAIN_REQUIRED' }, 403);
+    }
+    if (!(await findVerifiedCustomerDomain(env.DB, client.ownerId, domain))) {
+      return json({ error: 'This API key is not authorized for the requested domain.', code: 'DOMAIN_NOT_VERIFIED' }, 403);
+    }
+    const origin = request.headers.get('Origin');
+    if (origin && normalizeDomainHost(origin) !== domain) {
+      return json({ error: 'The browser origin does not match the verified customer domain.' }, 403);
+    }
+  }
+
+  if (!client.owner && !env.IMAGE_URL_SECRET) {
+    return json({ error: 'Signed image delivery is not configured. Contact Acropin support.' }, 503);
+  }
+
+  // Validate domain ownership before charging API quota for an invalid caller.
+  const limitResponse = await enforceCustomerLimit(client, env);
+  if (limitResponse) return limitResponse;
+
+  let lookupRequest = request;
+  if (url.pathname === '/api/v1/catalog' || url.pathname.startsWith('/api/v1/catalog/')) {
+    const target = new URL(url);
+    const suffix = target.pathname.slice('/api/v1/catalog'.length).replace(/^\/+|\/+$/gu, '');
+    target.pathname = '/api/v1/library';
+    if (suffix) {
+      let slug = '';
+      try { slug = decodeURIComponent(suffix); }
+      catch { return json({ error: 'Invalid image slug encoding.' }, 400); }
+      if (!/^[a-z0-9_-]{1,100}$/u.test(slug)) return json({ error: 'Invalid food image slug.' }, 400);
+      target.searchParams.set('slug', slug);
+    }
+    if (!target.searchParams.has('q') && target.searchParams.has('search')) {
+      target.searchParams.set('q', target.searchParams.get('search') || '');
+    }
+    lookupRequest = new Request(target, request);
+  }
+
+  const response = client.owner
+    ? await lookupDashboardImages(lookupRequest, env)
+    : await lookupDashboardImages(lookupRequest, env, {
+      ownerId: client.ownerId!,
+      createImageUrl: (asset) => signDashboardAssetUrl(env, client.id, asset.id, domain, url.origin),
+    });
+  const headers = new Headers(response.headers);
+  for (const [name, value] of Object.entries(corsHeaders())) headers.set(name, value);
+  const origin = request.headers.get('Origin');
+  headers.set('Access-Control-Allow-Origin', origin && domain ? origin : '*');
+  headers.set('Cache-Control', 'private, no-store');
+  headers.set('Vary', 'Origin');
+  return new Response(response.body, { status: response.status, headers });
 }
 
 function parseVariants(row: FoodImageRow): Record<string, ImageVariant> {
@@ -401,10 +688,15 @@ async function handleSignedImage(request: Request, env: Env, url: URL, context: 
   let client = ownerClient();
   if (clientId !== 'owner') {
     const row = await env.DB.prepare(
-      `SELECT ${API_CLIENT_COLUMNS} FROM api_keys WHERE id = ? AND revoked_at IS NULL LIMIT 1`
+      `SELECT ${API_CLIENT_COLUMNS}, tier FROM api_keys WHERE id = ? AND revoked_at IS NULL LIMIT 1`
     ).bind(clientId).first<ApiKeyRow>();
     if (!row) return json({ error: 'The API key used to create this image link was revoked.' }, 401);
-    client = customerClient(row);
+    client = customerClient(row, env);
+    if (!client.ownerId) return json({ error: 'This legacy image link is no longer supported. Fetch a fresh library response.' }, 403);
+    const host = requestHost(request);
+    if (!host || !(await findVerifiedCustomerDomain(env.DB, client.ownerId, host))) {
+      return json({ error: 'Image delivery is restricted to verified customer domains.' }, 403);
+    }
   }
 
   const limitResponse = await enforceCustomerLimit(client, env);
@@ -860,19 +1152,14 @@ export default {
         });
       }
 
+      if (url.pathname.startsWith('/api/v1/assets/')) return await handleSignedDashboardAsset(request, env, url, context);
       if (url.pathname.startsWith('/api/v1/images/')) return await handleSignedImage(request, env, url, context);
       if (url.pathname.startsWith('/api/v1/admin/')) return await handleAdmin(request, env, url);
 
       if (url.pathname === '/api/v1/library' || url.pathname === '/api/v1/library/match') {
         const client = await authenticate(request, env);
         if (!client) return json({ error: 'API access requires an approved key.' }, 401);
-        const limit = await enforceCustomerLimit(client, env);
-        if (limit) return limit;
-        const response = await lookupDashboardImages(request, env);
-        const headers = new Headers(response.headers);
-        for (const [name, value] of Object.entries(corsHeaders())) headers.set(name, value);
-        headers.set('Cache-Control', 'private, no-store');
-        return new Response(response.body, { status: response.status, headers });
+        return await handleDashboardLibraryLookup(request, env, url, client);
       }
 
       if (url.pathname === '/api/v1/catalog' || url.pathname.startsWith('/api/v1/catalog/')) {
@@ -902,9 +1189,7 @@ export default {
         if (request.method !== 'GET') return json({ error: 'Method not allowed.' }, 405, { Allow: 'GET, OPTIONS' });
         const client = await authenticate(request, env);
         if (!client) return json({ error: 'API access requires an approved key. Contact the owner to request access.', contact: env.ACCESS_CONTACT_URL }, 401);
-        const limitResponse = await enforceCustomerLimit(client, env);
-        if (limitResponse) return limitResponse;
-        return await handleCatalogRequest(request, env, client);
+        return await handleDashboardLibraryLookup(request, env, url, client);
       }
 
       return json({ error: `API route not found: ${request.method} ${url.pathname}` }, 404);
