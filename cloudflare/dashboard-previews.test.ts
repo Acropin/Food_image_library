@@ -1024,8 +1024,8 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   const quotaThird = await authorizedLookup();
   assert.equal(quotaThird.status, 429, 'the next call is rejected after the monthly allowance is exhausted');
   assert.equal((await quotaThird.json() as { code: string }).code, 'MONTHLY_QUOTA_REACHED');
-  const usageAfterLimit = await f.db.prepare('SELECT api_request_count FROM customer_usage WHERE owner_id = ? AND period_start = ?')
-    .bind('admin_owner', cycleStart).first<{ api_request_count: number }>();
+  const usageAfterLimit = await f.db.prepare('SELECT api_request_count FROM customer_usage WHERE owner_id = ? AND razorpay_mode = ? AND period_start = ?')
+    .bind('admin_owner', 'test', cycleStart).first<{ api_request_count: number }>();
   assert.equal(usageAfterLimit?.api_request_count, 2, 'rejected requests do not increment monthly usage');
 
   await f.db.prepare('UPDATE acropin_subscriptions SET status = ? WHERE razorpay_subscription_id = ?')
