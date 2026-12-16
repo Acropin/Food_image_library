@@ -3,22 +3,37 @@ import type { DashboardAsset as ImageAsset } from './dashboard-assets';
 import { versionPath, type ImageCacheEnv } from './dashboard-image-cache';
 import { publicAssetSql, readRows } from './dashboard-catalog';
 
-export async function lookupDashboardImages(request: Request, env: ImageCacheEnv) {
+export interface DashboardLibraryAccess {
+  ownerId: string;
+  createImageUrl: (asset: ImageAsset) => Promise<string>;
+}
+
+export async function lookupDashboardImages(
+  request: Request,
+  env: ImageCacheEnv,
+  access?: DashboardLibraryAccess,
+) {
   const db = env.DB;
   const url = new URL(request.url);
   const cc0 = url.searchParams.get('license') === 'cc0';
   const licenseFilter = cc0 ? " AND lower(json_extract(data, '$.licenseType')) IN ('cc0', 'cc0-1.0') AND coalesce(json_extract(data, '$.requiredAttribution'), '') = ''" : '';
-  const publicAssets = `deleting = 0 AND ${publicAssetSql}${licenseFilter}`;
+  const ownerAssets = access
+    ? " OR (json_extract(data, '$.approvalStatus') = 'approved' AND json_extract(data, '$.visibility') = 'private' AND json_extract(data, '$.contributorId') = ?)"
+    : '';
+  const publicAssets = `deleting = 0 AND ((${publicAssetSql})${ownerAssets})${licenseFilter}`;
+  const ownershipBindings = access ? [access.ownerId] : [];
   const width = Number(url.searchParams.get('w') ?? '480');
   const format = url.searchParams.get('format') ?? 'webp';
   if (width !== 480 || format !== 'webp') {
     return Response.json({ error: 'Choose w=480 and format=webp.' }, { status: 400 });
   }
-  const present = (asset: ImageAsset) => {
-    const assetUrl = new URL(asset.preview480Key ? versionPath(asset) : '/api/images/' + asset.storageKey, url.origin);
+  const present = async (asset: ImageAsset) => {
+    const imageUrl = access
+      ? await access.createImageUrl(asset)
+      : new URL(asset.preview480Key ? versionPath(asset) : '/api/images/' + asset.storageKey, url.origin).href;
     return {
       id: asset.id, dishName: asset.dishName, slug: asset.universalName, canonicalDishId: asset.canonicalDishId ?? null,
-      imageUrl: assetUrl.href, width, format, license: asset.licenseType, attribution: asset.requiredAttribution ?? null,
+      imageUrl, width, format, license: asset.licenseType, attribution: asset.requiredAttribution ?? null,
     };
   };
   if (request.method === 'POST' && url.pathname.endsWith('/match')) {
@@ -32,8 +47,9 @@ export async function lookupDashboardImages(request: Request, env: ImageCacheEnv
     const assets = await readRows<ImageAsset>(db, `SELECT data FROM (
       SELECT data, row_number() OVER (PARTITION BY universal_name ORDER BY json_extract(data, '$.createdAt') DESC, id) AS rank
       FROM dashboard_assets WHERE ${publicAssets} AND universal_name IN (SELECT value FROM json_each(?))
-    ) WHERE rank = 1`, JSON.stringify(slugs));
-    const matches = new Map(assets.map((asset) => [asset.universalName, present(asset)]));
+    ) WHERE rank = 1`, ...ownershipBindings, JSON.stringify(slugs));
+    const presented = await Promise.all(assets.map(async (asset) => [asset.universalName, await present(asset)] as const));
+    const matches = new Map(presented);
     return Response.json({ matches: names.map((name, i) => ({ dishName: name, asset: matches.get(slugs[i]) ?? null })) });
   }
   if (request.method !== 'GET' || url.pathname.endsWith('/match')) {
@@ -47,6 +63,7 @@ export async function lookupDashboardImages(request: Request, env: ImageCacheEnv
   const assets = await readRows<ImageAsset>(db, `SELECT data FROM dashboard_assets WHERE ${publicAssets}
     AND (? = '' OR universal_name = ?) AND (? = '' OR json_extract(data, '$.canonicalDishId') = ?)
     AND (? = '' OR instr(lower(json_extract(data, '$.dishName')), ?) > 0 OR instr(universal_name, ?) > 0)
-    ORDER BY json_extract(data, '$.createdAt') DESC, id LIMIT ? OFFSET ?`, slug, slug, canonical, canonical, search, search, search, limit + 1, offset);
-  return Response.json({ assets: assets.slice(0, limit).map(present), nextOffset: assets.length > limit ? offset + limit : null });
+    ORDER BY json_extract(data, '$.createdAt') DESC, id LIMIT ? OFFSET ?`, ...ownershipBindings, slug, slug, canonical, canonical, search, search, search, limit + 1, offset);
+  const presented = await Promise.all(assets.slice(0, limit).map(present));
+  return Response.json({ assets: presented, nextOffset: assets.length > limit ? offset + limit : null });
 }
