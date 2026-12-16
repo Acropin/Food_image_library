@@ -1265,230 +1265,256 @@ export default function App() {
             This account cannot submit images. Contact the library owner if you think this is an error.
           </div>
         )}
-        {/* TAB: RESTAURANT OWNER PLANS & WEB API */}
+        {/* TAB: ACROPIN SUBSCRIPTION, API ACCESS & VERIFIED DOMAINS */}
         {activeTab === 'restaurant_plan' && (
           <div className="space-y-6">
-            <div className="rounded-2xl border border-slate-800 bg-gradient-to-br from-slate-900 via-slate-900 to-slate-950 p-6 sm:p-7 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-5">
-              <div className="space-y-2 max-w-2xl">
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs font-semibold">
-                  <Sparkles className="w-3.5 h-3.5" />
-                  Indian Restaurant Pricing · Edge Cached QR Menu API
-                </span>
-                <h2 className="text-xl sm:text-2xl font-bold text-white">Restaurant Owner Plans &amp; Web API</h2>
-                <p className="text-sm text-slate-400">
-                  Upload your restaurant&apos;s dish photos (reviewed &amp; optimized by our team before going live) and fetch top-rated images for your QR menu via Web API.
-                </p>
-              </div>
-              <div className="inline-flex items-center p-1 rounded-xl bg-slate-950 border border-slate-800 self-start lg:self-center">
-                <button
-                  type="button"
-                  onClick={() => setBillingCycle('monthly')}
-                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-all ${
-                    billingCycle === 'monthly'
-                      ? 'bg-amber-500 text-slate-950 shadow-sm'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  Monthly (₹199/mo)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setBillingCycle('yearly')}
-                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 ${
-                    billingCycle === 'yearly'
-                      ? 'bg-emerald-500 text-slate-950 shadow-sm'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <span>Yearly (₹1,999/yr)</span>
-                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                    billingCycle === 'yearly' ? 'bg-slate-950/20 text-slate-950' : 'bg-emerald-500/20 text-emerald-300'
-                  }`}>
-                    Save ₹389
+            <section className="rounded-2xl border border-amber-500/30 bg-gradient-to-br from-slate-900 via-slate-900 to-amber-950/20 p-6 sm:p-7">
+              <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
+                <div className="max-w-2xl space-y-3">
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-semibold text-amber-300">
+                    <Sparkles className="h-3.5 w-3.5" /> Acropin Food Image Library · Monthly subscription
                   </span>
-                </button>
-              </div>
-            </div>
-
-            <div className="rounded-xl border border-slate-800 bg-slate-900/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="text-slate-300">
-                <span className="font-semibold text-white">Transparent Billing Math:</span>{' '}
-                {billingCycle === 'yearly' ? (
-                  <>
-                    ₹199 × 12 months = <span className="line-through text-slate-500">₹2,388/year</span>{' '}
-                    → <span className="text-emerald-300 font-semibold">₹1,999/year</span>{' '}
-                    (<span className="text-emerald-300 font-semibold">₹167/month</span> effective · 2 months free, save ₹389)
-                  </>
-                ) : (
-                  <>
-                    Flexible monthly billing at <span className="text-amber-300 font-semibold">₹199/month</span>{' '}
-                    (₹2,388/year). Switch to Yearly anytime to pay <span className="text-emerald-300 font-semibold">₹1,999/year</span> and save ₹389.
-                  </>
-                )}
-              </div>
-              <span className="text-slate-400">120 req/min · 5,000 req/day · CDN edge-cached</span>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              {/* Free Tier */}
-              <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 flex flex-col justify-between space-y-6">
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <span className="inline-block px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-300 text-xs font-semibold">Free Tier</span>
-                    <span className="text-[11px] text-slate-500 font-medium">For testing &amp; previews</span>
-                  </div>
-                  <div>
-                    <div className="flex items-baseline gap-1.5">
-                      <span className="text-3xl font-extrabold text-white">₹0</span>
-                      <span className="text-xs text-slate-400">/ month</span>
-                    </div>
-                    <p className="text-xs text-slate-500 mt-1">Watermarked preview images via Web API</p>
-                  </div>
-                  <ul className="text-xs text-slate-300 space-y-2.5 pt-2 border-t border-slate-800/80">
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" /><span>Top-rated food images via Web API</span></li>
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" /><span>Watermarked preview delivery</span></li>
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" /><span>Edge-cached for fast QR menu loads</span></li>
-                  </ul>
+                  <h2 className="text-2xl font-bold text-white">Your restaurant image API</h2>
+                  <p className="text-sm leading-relaxed text-slate-300">
+                    Use approved food images in your menu software, upload your own dish photos for our team to review and optimize, and deliver approved images through short-lived, domain-restricted URLs.
+                  </p>
                 </div>
-                <button
-                  type="button"
-                  disabled={checkoutBusy !== null}
-                  onClick={() => void handleSelectPlan('free')}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 text-xs font-semibold transition-colors cursor-pointer"
-                >
-                  {checkoutBusy === 'free' ? 'Generating Key…' : 'Get Free API Key'}
-                </button>
-              </div>
-
-              {/* Monthly Pro */}
-              <div className={`rounded-2xl border p-6 flex flex-col justify-between space-y-6 transition-all ${
-                billingCycle === 'monthly'
-                  ? 'border-amber-500 bg-gradient-to-b from-amber-500/10 via-slate-900 to-slate-900 shadow-lg shadow-amber-500/10 ring-1 ring-amber-500/40'
-                  : 'border-amber-500/40 bg-slate-900/90'
-              }`}>
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <span className="inline-block px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 text-xs font-semibold">Monthly Pro</span>
-                    {billingCycle === 'monthly' && (
-                      <span className="px-2 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold uppercase tracking-wide">Selected</span>
-                    )}
+                <div className="min-w-56 rounded-2xl border border-amber-500/30 bg-slate-950/80 p-5">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-amber-300">First month</p>
+                  <div className="mt-1 flex items-baseline gap-2">
+                    <span className="text-4xl font-extrabold text-white">₹199</span>
+                    <span className="text-xs text-slate-400">today</span>
                   </div>
-                  <div>
-                    <div className="flex items-baseline gap-1.5">
-                      <span className="text-3xl font-extrabold text-white">₹199</span>
-                      <span className="text-xs text-slate-400">/ month</span>
-                    </div>
-                    <p className="text-xs text-slate-400 mt-1">₹2,388 / year if billed monthly · Cancel anytime</p>
+                  <div className="my-3 h-px bg-slate-800" />
+                  <p className="text-xs text-slate-400">Then just</p>
+                  <div className="flex items-baseline gap-1">
+                    <span className="text-2xl font-bold text-emerald-300">₹99</span>
+                    <span className="text-xs text-slate-400">/ month</span>
                   </div>
-                  <ul className="text-xs text-slate-200 space-y-2.5 pt-2 border-t border-slate-800/80">
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span>Clean, unwatermarked high-res WebP/AVIF</span></li>
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span>Custom restaurant dish photo uploads</span></li>
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span>Priority team quality review &amp; Web API key</span></li>
-                  </ul>
+                  <p className="mt-2 text-[11px] leading-relaxed text-slate-500">Automatic monthly renewal. Cancel renewal at any time; access continues through the paid period.</p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setCheckoutNotice({
-                      type: 'success',
-                      text: 'Monthly Pro (₹199/mo) online checkout via Razorpay is Coming Soon while Terms & Conditions are finalized. Use Free Tier API key below to test now!',
-                    })
-                  }
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/30 transition-colors cursor-pointer"
-                >
-                  Razorpay Checkout · Coming Soon
-                </button>
               </div>
-
-              {/* Yearly Pro */}
-              <div className={`rounded-2xl border p-6 flex flex-col justify-between space-y-6 transition-all ${
-                billingCycle === 'yearly'
-                  ? 'border-emerald-500 bg-gradient-to-b from-emerald-500/10 via-slate-900 to-slate-900 shadow-lg shadow-emerald-500/10 ring-1 ring-emerald-500/40'
-                  : 'border-emerald-500/40 bg-slate-900/90'
-              }`}>
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <span className="inline-block px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-xs font-semibold">Yearly Pro</span>
-                    <span className="px-2 py-0.5 rounded-full bg-emerald-500 text-slate-950 text-[10px] font-bold uppercase tracking-wide">
-                      Best Value · 16% Off
-                    </span>
-                  </div>
-                  <div>
-                    <div className="flex items-baseline gap-2">
-                      <span className="text-3xl font-extrabold text-white">₹1,999</span>
-                      <span className="text-xs text-slate-400">/ year</span>
-                      <span className="text-xs line-through text-slate-500">₹2,388</span>
-                    </div>
-                    <p className="text-xs text-emerald-300 mt-1 font-medium">Only ₹167/month effective · Save ₹389 (2 months free)</p>
-                  </div>
-                  <ul className="text-xs text-slate-200 space-y-2.5 pt-2 border-t border-slate-800/80">
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" /><span>Everything in Monthly Pro (2 months free)</span></li>
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" /><span>Multi-branch QR menu CDN caching</span></li>
-                    <li className="flex items-start gap-2"><Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" /><span>Dedicated API key &amp; custom limits</span></li>
-                  </ul>
-                </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setCheckoutNotice({
-                      type: 'success',
-                      text: 'Yearly Pro (₹1,999/yr) online checkout via Razorpay is Coming Soon while Terms & Conditions are finalized. Use Free Tier API key below to test now!',
-                    })
-                  }
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 border border-emerald-500/30 transition-colors cursor-pointer"
-                >
-                  Razorpay Checkout · Coming Soon
-                </button>
+              <div className="mt-5 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                <span className="rounded-full bg-slate-800 px-3 py-1.5">5,000 API requests / cycle</span>
+                <span className="rounded-full bg-slate-800 px-3 py-1.5">10 custom image uploads / cycle</span>
+                <span className="rounded-full bg-slate-800 px-3 py-1.5">Team image review</span>
+                <span className="rounded-full bg-slate-800 px-3 py-1.5">Private customer images</span>
+                <span className="rounded-full bg-slate-800 px-3 py-1.5">Verified-domain delivery</span>
               </div>
-            </div>
+            </section>
 
             {checkoutNotice && (
-              <div className={`rounded-xl border px-4 py-3 text-xs ${
-                checkoutNotice.type === 'success'
-                  ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-200'
-                  : 'border-rose-500/40 bg-rose-950/30 text-rose-200'
-              }`}>
+              <div role="status" className={checkoutNotice.type === 'success'
+                ? 'rounded-xl border border-emerald-500/40 bg-emerald-950/30 px-4 py-3 text-sm text-emerald-200'
+                : 'rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-3 text-sm text-rose-200'}>
                 {checkoutNotice.text}
               </div>
             )}
 
-            {(issuedApiKey || billingInfo?.billing) && (
-              <div className="rounded-2xl border border-emerald-500/40 bg-slate-900/90 p-5 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-sm font-semibold text-white">Your Restaurant Web API Key</h3>
-                    <p className="text-xs text-slate-400">
-                      Plan: <span className="text-emerald-300 font-semibold uppercase">{billingInfo?.billing?.plan || 'free'}</span>
-                      {billingInfo?.billing?.subscriptionExpiresAt
-                        ? ` · Active until ${new Date(billingInfo.billing.subscriptionExpiresAt).toLocaleDateString()}`
-                        : ' · Preview (Watermarked) active'}
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 sm:p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-semibold text-white">Subscription status</h3>
+                  <p className="mt-1 text-xs text-slate-400">Razorpay recurring billing and current access state.</p>
+                </div>
+                {billingInfo?.subscription && (
+                  <span className={billingInfo.subscriptionActive
+                    ? 'rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-semibold text-emerald-300'
+                    : 'rounded-full bg-amber-500/15 px-3 py-1 text-xs font-semibold text-amber-300'}>
+                    {billingInfo.subscription.status.toUpperCase()}
+                  </span>
+                )}
+              </div>
+
+              {billingInfo?.subscriptionActive && billingInfo.subscription ? (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="rounded-xl bg-slate-950 p-4">
+                    <p className="text-[11px] text-slate-500">Current subscription</p>
+                    <p className="mt-1 text-sm font-semibold text-emerald-300">Active</p>
+                  </div>
+                  <div className="rounded-xl bg-slate-950 p-4">
+                    <p className="text-[11px] text-slate-500">Current period ends</p>
+                    <p className="mt-1 text-sm font-semibold text-white">
+                      {billingInfo.subscription.current_end
+                        ? new Date(billingInfo.subscription.current_end * 1000).toLocaleDateString()
+                        : 'Awaiting Razorpay cycle date'}
                     </p>
                   </div>
-                  {issuedApiKey && (
-                    <button
-                      type="button"
-                      onClick={() => void navigator.clipboard.writeText(issuedApiKey)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                      Copy Key
+                  <div className="rounded-xl bg-slate-950 p-4">
+                    <p className="text-[11px] text-slate-500">Renewal</p>
+                    <p className="mt-1 text-sm font-semibold text-white">
+                      {billingInfo.subscription.cancel_at_cycle_end ? 'Scheduled to cancel' : 'Automatic'}
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-slate-700 bg-slate-950/80 p-4">
+                  <p className="text-sm font-semibold text-white">
+                    {billingInfo?.subscription ? 'Subscription authorization is not active yet.' : 'Activate your Acropin subscription'}
+                  </p>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                    Complete Razorpay authorization. API access and API-key creation become available only after Acropin receives and verifies the subscription activation event.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={checkoutBusy !== null || !billingInfo?.razorpayConfigured}
+                    onClick={() => void handleSelectPlan()}
+                    className="mt-4 inline-flex min-h-11 items-center justify-center rounded-xl bg-amber-500 px-5 py-2.5 text-sm font-bold text-slate-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {checkoutBusy ? 'Opening secure checkout…' : 'Subscribe · ₹199 first month'}
+                  </button>
+                  {!billingInfo?.razorpayConfigured && (
+                    <p className="mt-2 text-[11px] text-rose-300">Razorpay is not configured on the production Worker yet.</p>
+                  )}
+                </div>
+              )}
+
+              {billingInfo?.subscriptionActive && (
+                <div className="flex flex-wrap gap-2">
+                  {!billingInfo.apiKey ? (
+                    <button type="button" onClick={() => void handleGenerateApiKey(false)}
+                      className="inline-flex min-h-10 items-center justify-center rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500">
+                      Generate API key
+                    </button>
+                  ) : (
+                    <button type="button" onClick={() => void handleGenerateApiKey(true)}
+                      className="inline-flex min-h-10 items-center justify-center rounded-lg bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700">
+                      Rotate API key
+                    </button>
+                  )}
+                  {!billingInfo.subscription.cancel_at_cycle_end && (
+                    <button type="button" onClick={() => void handleCancelSubscription()}
+                      className="inline-flex min-h-10 items-center justify-center rounded-lg border border-rose-900 px-4 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-950/40">
+                      Cancel automatic renewal
                     </button>
                   )}
                 </div>
-                <pre className="rounded-xl bg-slate-950 border border-slate-800 p-3 text-xs text-emerald-300 overflow-x-auto">
-                  {issuedApiKey || `${billingInfo?.billing?.keyPrefix} (stored securely; keep your copied key safe)`}
-                </pre>
-              </div>
-            )}
+              )}
+            </section>
 
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 space-y-3">
-              <div className="flex items-center justify-between gap-3 flex-wrap">
-                <h3 className="text-sm font-semibold text-white">Web API Endpoint (Top-Rated Images First)</h3>
-                <span className="text-[11px] text-slate-400">Sorted by community rating score · Edge-cached</span>
-              </div>
-              <pre className="rounded-xl bg-slate-950 border border-slate-800 p-4 text-xs text-sky-300 overflow-x-auto">{`GET https://food-img.acropin.com/api/v1/catalog
-Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
-            </div>
+            {billingInfo?.subscriptionActive && (
+              <>
+                <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 sm:p-6 space-y-4">
+                  <div>
+                    <h3 className="text-base font-semibold text-white">Monthly usage</h3>
+                    <p className="mt-1 text-xs text-slate-400">Usage resets with the Razorpay subscription billing cycle.</p>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="rounded-xl bg-slate-950 p-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-xs text-slate-400">API requests</span>
+                        <span className="text-sm font-semibold text-white tabular-nums">
+                          {(billingInfo.usage?.apiRequestsUsed ?? 0).toLocaleString()} / {(billingInfo.usage?.monthlyApiLimit ?? billingInfo.pricing.apiRequestsPerCycle).toLocaleString()}
+                        </span>
+                      </div>
+                      <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-800">
+                        <div className="h-full rounded-full bg-amber-400" style={{ width: Math.min(100, ((billingInfo.usage?.apiRequestsUsed ?? 0) / Math.max(1, billingInfo.usage?.monthlyApiLimit ?? billingInfo.pricing.apiRequestsPerCycle)) * 100) + '%' }} />
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-slate-950 p-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-xs text-slate-400">Custom image uploads</span>
+                        <span className="text-sm font-semibold text-white tabular-nums">
+                          {(billingInfo.usage?.customImagesUploaded ?? 0)} / {(billingInfo.usage?.monthlyCustomImageLimit ?? billingInfo.pricing.customImageUploadsPerCycle)}
+                        </span>
+                      </div>
+                      <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-800">
+                        <div className="h-full rounded-full bg-emerald-400" style={{ width: Math.min(100, ((billingInfo.usage?.customImagesUploaded ?? 0) / Math.max(1, billingInfo.usage?.monthlyCustomImageLimit ?? billingInfo.pricing.customImageUploadsPerCycle)) * 100) + '%' }} />
+                      </div>
+                    </div>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-slate-500">
+                    Custom image uploads enter the Acropin review queue. Approved private images are visible to your account only; shared-library publication requires the appropriate rights and approval.
+                  </p>
+                  <button type="button" onClick={() => { setRoleView('restaurant_owner'); setActiveTab('processor'); }}
+                    className="rounded-lg bg-slate-800 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-700">
+                    Upload custom menu images
+                  </button>
+                </section>
+
+                <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 sm:p-6 space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h3 className="text-base font-semibold text-white">Your API key</h3>
+                      <p className="mt-1 text-xs text-slate-400">Use it only on your backend. Never expose it in browser JavaScript or a public mobile app.</p>
+                    </div>
+                    {issuedApiKey && (
+                      <button type="button" onClick={() => void navigator.clipboard.writeText(issuedApiKey)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-700">
+                        <Copy className="h-3.5 w-3.5" /> Copy key
+                      </button>
+                    )}
+                  </div>
+                  <div className="rounded-xl border border-slate-800 bg-slate-950 p-3">
+                    <code className="break-all text-xs text-emerald-300">
+                      {issuedApiKey || billingInfo.apiKey?.prefix || 'No API key generated yet.'}
+                    </code>
+                  </div>
+                  {billingInfo.apiKey && !issuedApiKey && (
+                    <p className="text-[11px] text-slate-500">For security, the full key is not stored or shown again. Rotate it if you lose it.</p>
+                  )}
+                  {issuedApiKey && <p className="text-[11px] text-amber-300">Copy and store this key now. It will not be displayed again after you leave this session.</p>}
+                  <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 space-y-2">
+                    <p className="text-xs font-semibold text-white">Backend integration example</p>
+                    <pre className="overflow-x-auto whitespace-pre-wrap text-[11px] leading-relaxed text-sky-200">{'const response = await fetch("https://food-img.acropin.com/api/v1/library?q=pizza", {\\n  headers: {\\n    Authorization: "Bearer " + process.env.ACROPIN_API_KEY,\\n    "X-Acropin-Domain": "menu.example.com"\\n  }\\n});\\nconst data = await response.json();'}</pre>
+                    <p className="text-[11px] text-slate-500">Register and verify menu.example.com below. Your backend forwards the signed image URL to your menu frontend.</p>
+                  </div>
+                </section>
+
+                <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 sm:p-6 space-y-4">
+                  <div>
+                    <h3 className="text-base font-semibold text-white">Verified websites</h3>
+                    <p className="mt-1 text-xs text-slate-400">Only registered domains can load clean subscription images. Add a DNS TXT record to prove domain ownership.</p>
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input type="text" value={domainInput} onChange={(event) => setDomainInput(event.target.value)}
+                      placeholder="menu.example.com"
+                      className="min-h-11 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 text-sm text-white placeholder:text-slate-600" />
+                    <button type="button" disabled={domainBusy || !domainInput.trim()} onClick={() => void handleAddDomain()}
+                      className="min-h-11 rounded-lg bg-slate-700 px-4 text-xs font-semibold text-white hover:bg-slate-600 disabled:opacity-50">
+                      {domainBusy ? 'Saving…' : 'Add domain'}
+                    </button>
+                  </div>
+                  {domainNotice && <p role="status" className="break-all rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">{domainNotice}</p>}
+                  <div className="space-y-3">
+                    {billingInfo.domains.length === 0 ? (
+                      <p className="rounded-lg bg-slate-950 p-4 text-xs text-slate-500">No domains added yet.</p>
+                    ) : billingInfo.domains.map((domain) => (
+                      <div key={domain.id} className="rounded-xl border border-slate-800 bg-slate-950 p-4 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-semibold text-white">{domain.hostname}</span>
+                            <span className={domain.verified_at
+                              ? 'rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300'
+                              : 'rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300'}>
+                              {domain.verified_at ? 'Verified' : 'Pending DNS'}
+                            </span>
+                          </div>
+                          <div className="flex gap-2">
+                            {!domain.verified_at && (
+                              <button type="button" disabled={domainBusy} onClick={() => void handleVerifyDomain(domain.id)}
+                                className="rounded-lg bg-emerald-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50">
+                                Verify
+                              </button>
+                            )}
+                            <button type="button" onClick={() => void handleDeleteDomain(domain.id)}
+                              className="rounded-lg border border-slate-700 px-3 py-1.5 text-[11px] text-slate-300 hover:bg-slate-800">
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+                        {!domain.verified_at && (
+                          <div className="rounded-lg bg-slate-900 p-3 text-[11px] text-slate-400 space-y-1">
+                            <p>TXT name: <code className="break-all text-slate-200">_acropin-verification.{domain.hostname}</code></p>
+                            <p>TXT value: <code className="break-all text-slate-200">acropin-verification={domain.verification_token}</code></p>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              </>
+            )}
           </div>
         )}
 
