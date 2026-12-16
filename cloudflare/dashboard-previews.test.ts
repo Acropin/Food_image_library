@@ -121,7 +121,7 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
     const cached = cacheable ? entries.get(key) : undefined;
     if (cached && cached.expiresAt > Date.now()) {
       const headers = new Headers(cached.response.headers);
-      const etags = request.headers.get('If-None-Match')?.split(',').map((tag) => tag.trim().replace(/^W\\//, ''));
+      const etags = request.headers.get('If-None-Match')?.split(',').map((tag) => tag.trim().replace(/^W\//, ''));
       const notModified = etags?.some((tag) => tag === '*' || tag === headers.get('ETag'));
       return new Response(notModified || request.method === 'HEAD' ? null : cached.response.clone().body, {
         status: notModified ? 304 : cached.response.status,
@@ -129,7 +129,7 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
       });
     }
     const res = await handleDashboardApi(request, settings, url, context);
-    const maxAge = /(?:^|,)\\s*max-age=(\\d+)/u.exec(res.headers.get('Cache-Control') || '')?.[1];
+    const maxAge = /(?:^|,)\s*max-age=(\d+)/u.exec(res.headers.get('Cache-Control') || '')?.[1];
     if (cacheable && res.status === 200 && maxAge && Number(maxAge) > 0) {
       entries.set(key, {
         response: res.clone(),
