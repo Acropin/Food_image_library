@@ -29,6 +29,7 @@ interface ApiKeyRow {
   owner_id?: string | null;
   subscription_id?: string | null;
   monthly_requests_limit?: number | null;
+  subscription_monthly_requests_limit?: number | null;
   subscription_status?: string | null;
   subscription_mode?: 'test' | 'live' | null;
   subscription_current_start?: number | null;
@@ -88,6 +89,7 @@ const MAX_IMAGE_SOURCE_BYTES = 20 * 1024 * 1024;
 const IMAGE_URL_TTL_SECONDS = 15 * 60;
 const API_CLIENT_COLUMNS = `id, label, requests_per_minute, requests_per_day, subscription_expires_at,
   owner_id, subscription_id, monthly_requests_limit,
+  (SELECT monthly_requests_limit FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_monthly_requests_limit,
   (SELECT status FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_status,
   (SELECT razorpay_mode FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_mode,
   (SELECT current_start FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_current_start,
@@ -193,7 +195,10 @@ function customerClient(row: ApiKeyRow, env: Env): AuthenticatedClient {
     subscriptionActive,
     currentStart: row.subscription_current_start ?? row.subscription_start_at ?? (row.subscription_created_at ? Math.floor(Date.parse(row.subscription_created_at) / 1000) : undefined),
     currentEnd: subscriptionEnd ?? undefined,
-    monthlyRequestsLimit: Math.max(0, row.monthly_requests_limit ?? ACROPIN_MONTHLY_REQUEST_LIMIT),
+    // The subscription record is the source of truth so a plan-limit
+    // change applies to every already-issued key on the very next request.
+    monthlyRequestsLimit: Math.max(0,
+      row.subscription_monthly_requests_limit ?? row.monthly_requests_limit ?? ACROPIN_MONTHLY_REQUEST_LIMIT),
     canDownloadClean: subscriptionActive,
     requestsPerMinute: Math.min(row.requests_per_minute, limits.minute),
     requestsPerDay: Math.min(row.requests_per_day, limits.day),
