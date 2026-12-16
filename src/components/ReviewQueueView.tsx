@@ -138,6 +138,7 @@ export function ReviewQueueView({
 
                   <p className="text-xs text-slate-400">
                     Original: {asset.originalByteSize === undefined ? 'Unknown' : `${(asset.originalByteSize / 1024).toFixed(1)} KiB`}
+                    {' · '}Preview: {asset.preview480ByteSize === undefined ? 'Unknown' : `${(asset.preview480ByteSize / 1024).toFixed(1)} KiB`}
                     {' · '}{asset.encodingResult === 'optimized-webp' ? 'Encoded as WebP' : 'Encoding result unavailable'}
                   </p>
                   {/* Image inspection status */}

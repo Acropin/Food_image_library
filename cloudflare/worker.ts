@@ -1,10 +1,10 @@
 /// <reference types="@cloudflare/workers-types" />
 
+import { reserveUpload } from './dashboard-catalog';
+import { lookupDashboardImages } from './dashboard-public-api';
 import { menuImageQuality, negotiatePhotoFormat } from '../src/lib/images/delivery-policy';
 import { previewWatermark, previewWatermarkWidth } from '../src/lib/images/preview-watermark';
-import { cleanDashboardImages, reserveUpload } from './dashboard-catalog';
-import { lookupDashboardImages } from './dashboard-public-api';
-import { handleDashboardApi, type DashboardEnv } from './dashboard';
+import { expireDashboardAssets, handleDashboardApi, type DashboardEnv } from './dashboard';
 
 interface Env extends DashboardEnv {
   DB: D1Database;
@@ -23,6 +23,7 @@ interface ApiKeyRow {
   requests_per_minute: number;
   requests_per_day: number;
   subscription_expires_at: number | null;
+  tier?: 'free' | 'premium';
 }
 
 interface ImageVariant {
@@ -60,6 +61,10 @@ interface AuthenticatedClient {
 
 const DEFAULT_REQUESTS_PER_MINUTE = 120;
 const DEFAULT_REQUESTS_PER_DAY = 5_000;
+const TIER_LIMITS = {
+  free: { minute: DEFAULT_REQUESTS_PER_MINUTE, day: DEFAULT_REQUESTS_PER_DAY },
+  premium: { minute: 240, day: 20_000 },
+} as const;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_IMAGE_SOURCE_BYTES = 20 * 1024 * 1024;
 const IMAGE_URL_TTL_SECONDS = 15 * 60;
@@ -140,13 +145,14 @@ function ownerClient(): AuthenticatedClient {
 }
 
 function customerClient(row: ApiKeyRow): AuthenticatedClient {
+  const limits = TIER_LIMITS[row.tier ?? 'free'];
   return {
     id: row.id,
     label: row.label,
     owner: false,
     canDownloadClean: (row.subscription_expires_at ?? 0) > Date.now(),
-    requestsPerMinute: row.requests_per_minute,
-    requestsPerDay: row.requests_per_day,
+    requestsPerMinute: Math.min(row.requests_per_minute, limits.minute),
+    requestsPerDay: Math.min(row.requests_per_day, limits.day),
   };
 }
 
@@ -162,7 +168,7 @@ async function authenticate(request: Request, env: Env): Promise<AuthenticatedCl
 
   const keyHash = await sha256Hex(token);
   const row = await env.DB.prepare(
-    `SELECT ${API_CLIENT_COLUMNS} FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL LIMIT 1`
+    `SELECT ${API_CLIENT_COLUMNS}, tier FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL LIMIT 1`
   ).bind(keyHash).first<ApiKeyRow>();
   return row ? customerClient(row) : null;
 }
@@ -518,21 +524,24 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
     }
     if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ error: 'Request body must be a JSON object.' }, 400);
     const label = typeof body.label === 'string' ? body.label.trim().slice(0, 80) : '';
-    const rpm = body.requestsPerMinute === undefined ? DEFAULT_REQUESTS_PER_MINUTE : Number(body.requestsPerMinute);
-    const daily = body.requestsPerDay === undefined ? DEFAULT_REQUESTS_PER_DAY : Number(body.requestsPerDay);
+    const requestedTier = (body as { tier?: unknown }).tier ?? 'free';
+    if (requestedTier !== 'free' && requestedTier !== 'premium') return json({ error: 'Tier must be free or premium.' }, 400);
+    const limits = TIER_LIMITS[requestedTier];
+    const rpm = body.requestsPerMinute === undefined ? limits.minute : Number(body.requestsPerMinute);
+    const daily = body.requestsPerDay === undefined ? limits.day : Number(body.requestsPerDay);
     if (label.length < 2) return json({ error: 'Set a descriptive label of at least 2 characters.' }, 400);
-    if (!Number.isInteger(rpm) || rpm < 1 || rpm > DEFAULT_REQUESTS_PER_MINUTE) {
-      return json({ error: `requestsPerMinute must be between 1 and ${DEFAULT_REQUESTS_PER_MINUTE}.` }, 400);
+    if (!Number.isInteger(rpm) || rpm < 1 || rpm > limits.minute) {
+      return json({ error: `requestsPerMinute must be between 1 and ${limits.minute}.` }, 400);
     }
-    if (!Number.isInteger(daily) || daily < 1 || daily > DEFAULT_REQUESTS_PER_DAY) {
-      return json({ error: `requestsPerDay must be between 1 and ${DEFAULT_REQUESTS_PER_DAY}.` }, 400);
+    if (!Number.isInteger(daily) || daily < 1 || daily > limits.day) {
+      return json({ error: `requestsPerDay must be between 1 and ${limits.day}.` }, 400);
     }
 
     const id = crypto.randomUUID();
     const key = `acropin_live_${randomToken(32)}`;
     await env.DB.prepare(
-      'INSERT INTO api_keys (id, key_hash, label, requests_per_minute, requests_per_day, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-    ).bind(id, await sha256Hex(key), label, rpm, daily, new Date().toISOString()).run();
+      'INSERT INTO api_keys (id, key_hash, label, requests_per_minute, requests_per_day, created_at, tier) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    ).bind(id, await sha256Hex(key), label, rpm, daily, new Date().toISOString(), requestedTier).run();
     return json({ id, label, apiKey: key, plan: 'preview', requestsPerMinute: rpm, requestsPerDay: daily, warning: 'Copy this key now. It is shown only once.' }, 201);
   }
 
@@ -633,9 +642,6 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
 
   const sourceUploadMatch = /^\/api\/v1\/admin\/catalog\/([a-z0-9]+(?:-[a-z0-9]+)*)\/source\.webp$/u.exec(url.pathname);
   if (request.method === 'PUT' && sourceUploadMatch) {
-    const limit = Math.max(1, Math.floor(Number(env.CONTRIBUTOR_DAILY_LIMIT) || 250));
-    if (!await reserveUpload(env.DB, 'v1-owner-key', limit)) return json({ error: 'Daily image upload limit reached.' }, 429);
-
     const slug = sourceUploadMatch[1];
     if (!request.headers.get('Content-Type')?.toLowerCase().startsWith('image/webp')) {
       return json({ error: 'Upload the normalized high-resolution master as image/webp.' }, 415);
@@ -673,6 +679,9 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
     const contentHash = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
     const objectKey = `food-assets/${slug}/source/${contentHash}.webp`;
     const source: ImageVariant = { objectKey, width, height, byteSize: buffer.byteLength, format: 'webp' };
+    if (!await reserveUpload(env.DB, 'v1-owner-key', Number(env.CONTRIBUTOR_DAILY_LIMIT))) {
+      return json({ error: 'Daily image upload limit reached.' }, 429);
+    }
     await env.FOOD_ASSETS.put(objectKey, buffer, {
       httpMetadata: { contentType: 'image/webp', cacheControl: 'public, max-age=31536000, immutable' },
       customMetadata: { slug, sourceHash: contentHash },
@@ -685,9 +694,6 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
 
   const uploadMatch = /^\/api\/v1\/admin\/catalog\/([a-z0-9]+(?:-[a-z0-9]+)*)\/variants\/(480|960|1600)\.webp$/u.exec(url.pathname);
   if (request.method === 'PUT' && uploadMatch) {
-    const limit = Math.max(1, Math.floor(Number(env.CONTRIBUTOR_DAILY_LIMIT) || 250));
-    if (!await reserveUpload(env.DB, 'v1-owner-key', limit)) return json({ error: 'Daily image upload limit reached.' }, 429);
-
     const [, slug, size] = uploadMatch;
     if (!request.headers.get('Content-Type')?.toLowerCase().startsWith('image/webp')) {
       return json({ error: 'Upload a processed image/webp file.' }, 415);
@@ -727,6 +733,9 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
     const digest = await crypto.subtle.digest('SHA-256', buffer);
     const contentHash = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
     const objectKey = `food-assets/${slug}/${size}/${contentHash}.webp`;
+    if (!await reserveUpload(env.DB, 'v1-owner-key', Number(env.CONTRIBUTOR_DAILY_LIMIT))) {
+      return json({ error: 'Daily image upload limit reached.' }, 429);
+    }
     await env.FOOD_ASSETS.put(objectKey, buffer, {
       httpMetadata: { contentType: 'image/webp', cacheControl: 'public, max-age=31536000, immutable' },
       customMetadata: { slug, size },
@@ -823,9 +832,7 @@ export class ApiKeyRateLimiter {
 }
 
 export default {
-  async scheduled(_controller: ScheduledController, env: Env) {
-    await cleanDashboardImages(env);
-  },
+  async scheduled(_event: ScheduledController, env: Env) { await expireDashboardAssets(env); },
   async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (!url.pathname.startsWith('/api/')) {

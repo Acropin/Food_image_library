@@ -1,3 +1,4 @@
+import { photoError, submitPhoto } from '../lib/client/photo-upload';
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
@@ -42,6 +43,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
 
   // Upload modal state
   const [showUploadModal, setShowUploadModal] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadPreviewUrl, setUploadPreviewUrl] = useState<string | null>(null);
   const [dishNameInput, setDishNameInput] = useState('');
@@ -125,6 +127,16 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
       const file = e.target.files[0];
+      const message = photoError(file);
+      setFileError(message ?? null);
+      setUploadFeedback(null);
+      if (message) {
+        e.target.value = '';
+        setUploadFile(null);
+        setUploadPreviewUrl(null);
+        return;
+      }
+      setUploadFeedback(null);
       setUploadFile(file);
       setUploadPreviewUrl(URL.createObjectURL(file));
       if (!dishNameInput) {
@@ -148,23 +160,14 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
     formData.append('licenseType', licenseTypeInput);
     formData.append('licenseEvidence', licenseEvidenceInput || 'Internal studio production');
     formData.append('requiredAttribution', attributionInput);
-    formData.append('submitDirect', autoApproveInput ? 'true' : 'false');
+    formData.append('autoApprove', autoApproveInput ? 'true' : 'false');
 
     try {
-      const res = await apiFetch('/api/images/upload', {
-        method: 'POST',
-        body: formData,
-      });
-
-      const data = await res.json();
-
-      if (!res.ok) {
-        throw new Error(data.error || 'Upload failed');
-      }
+      const data = await submitPhoto('/api/images/upload', { method: 'POST', body: formData });
 
       setUploadFeedback({
         type: 'success',
-        message: `Stored one optimized ${data.asset.width}×${data.asset.height} WebP.`,
+        message: `Stored a ${data.asset.width}×${data.asset.height} WebP master and a watermarked preview.`,
       });
 
       fetchAssets();
@@ -530,7 +533,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
               {/* File selector and uncropped preview */}
               <div>
                 <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                  1. Select Source Image (JPEG, PNG, WebP, AVIF, TIFF, HEIF/HEIC — minimum 300px per edge; max 15MB)
+                  1. Select Source Image (JPEG, PNG, WebP, AVIF, TIFF, HEIF/HEIC — minimum 300px per edge; max 2.2 MB)
                 </label>
                 <input
                   type="file"
@@ -539,6 +542,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                   className="w-full text-xs text-slate-400 file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-slate-800 file:text-amber-400 hover:file:bg-slate-700 cursor-pointer"
                 />
 
+                {fileError && <p role="alert" className="mt-2 text-xs text-amber-300">{fileError}</p>}
                 {uploadPreviewUrl && (
                   <div className="mt-3">
                     <div className="text-[11px] text-slate-400 mb-1 flex items-center justify-between">

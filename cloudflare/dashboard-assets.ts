@@ -1,0 +1,129 @@
+import type { ImageAsset, AssetApprovalStatus } from '../src/lib/images/types';
+
+export type DashboardAsset = ImageAsset & { visibility?: 'public' | 'private' };
+const catalogKey = 'app-data/catalog.json';
+const decode = (row: { data: string } | null) => row ? JSON.parse(row.data) as DashboardAsset : undefined;
+
+async function oldCatalog(db: D1Database) {
+  const row = await db.prepare('SELECT value_json FROM app_kv WHERE key = ?').bind(catalogKey).first<{ value_json: string }>();
+  return row ? JSON.parse(row.value_json) as DashboardAsset[] : [];
+}
+function missingTable(error: unknown) { return String(error).includes('no such table'); }
+
+export async function listAssets(db: D1Database): Promise<DashboardAsset[]> {
+  try {
+    const { results } = await db.prepare(`SELECT data FROM dashboard_assets
+      WHERE deleting = 0 ORDER BY json_extract(data, '$.createdAt') DESC, rowid DESC`).all<{ data: string }>();
+    return results.map((row) => decode(row)!);
+  } catch (error) {
+    if (!missingTable(error)) throw error;
+    return oldCatalog(db);
+  }
+}
+
+export async function menuPhotos(db: D1Database, search: string) {
+  // SQLite lower() is ASCII only. Preserve the full Unicode search semantics
+  // below when the query includes non-ASCII letters.
+  const simple = /^[\x00-\x7f]*$/.test(search);
+  try {
+    const { results } = await db.prepare(`SELECT json_extract(data, '$.dishName') AS dishName,
+      universal_name AS universalName, public_url AS publicUrl, status AS approvalStatus,
+      coalesce(visibility, 'public') AS visibility, json_extract(data, '$.licenseType') AS licenseType
+      FROM dashboard_assets WHERE deleting = 0 AND status = 'approved'
+        AND coalesce(visibility, 'public') = 'public'
+        AND json_extract(data, '$.licenseType') IN ('CC0', 'CC0-1.0')
+        AND coalesce(trim(json_extract(data, '$.requiredAttribution')), '') = ''
+        AND (? = '' OR instr(lower(json_extract(data, '$.dishName')), ?) > 0 OR instr(lower(universal_name), ?) > 0)
+      ORDER BY updated_at DESC, id LIMIT ?`)
+      .bind(simple ? search : '', search, search, search && simple ? 20 : -1)
+      .all<{ dishName: string; universalName: string; publicUrl: string; approvalStatus: string; visibility: string; licenseType: string }>();
+    return simple ? results : results.filter((row) => row.dishName?.toLowerCase().includes(search) ||
+      row.universalName?.toLowerCase().includes(search)).slice(0, 20);
+  } catch (error) {
+    if (!missingTable(error)) throw error;
+    const matches = (await oldCatalog(db)).filter((asset) => asset.approvalStatus === 'approved' &&
+      (asset.visibility ?? 'public') === 'public' && ['CC0', 'CC0-1.0'].includes(asset.licenseType) &&
+      !asset.requiredAttribution?.trim() && (!search || asset.dishName?.toLowerCase().includes(search) ||
+        asset.universalName?.toLowerCase().includes(search)));
+    return (search ? matches.slice(0, 20) : matches).map(({ dishName, universalName, publicUrl, approvalStatus, visibility, licenseType }) =>
+      ({ dishName, universalName, publicUrl, approvalStatus, visibility, licenseType }));
+  }
+}
+
+export async function findAsset(db: D1Database, key: string, pathname: string): Promise<DashboardAsset | undefined> {
+  try {
+    return decode(await db.prepare(`SELECT data FROM dashboard_assets
+      WHERE deleting = 0 AND (storage_key = ? OR public_url = ?) LIMIT 1`).bind(key, pathname).first<{ data: string }>());
+  } catch (error) {
+    if (!missingTable(error)) throw error;
+    return (await oldCatalog(db)).find((asset) => asset.storageKey === key || asset.publicUrl === pathname);
+  }
+}
+
+export async function assetById(db: D1Database, id: string) {
+  return decode(await db.prepare('SELECT data FROM dashboard_assets WHERE id = ? AND deleting = 0')
+    .bind(id).first<{ data: string }>());
+}
+
+export async function changeAssetStatus(db: D1Database, id: string, status: AssetApprovalStatus, reason?: string,
+  visibility?: 'public' | 'private', beforeChange?: (asset: DashboardAsset) => Promise<unknown>) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const previous = await assetById(db, id);
+    if (!previous) return undefined;
+    await beforeChange?.(previous);
+    const oldTime = Date.parse(previous.updatedAt);
+    const updatedAt = new Date(Math.max(Date.now(), Number.isFinite(oldTime) ? oldTime + 1 : 0)).toISOString();
+    const current = decode(await db.prepare(`UPDATE dashboard_assets
+      SET data = json_patch(data, ?), ever_published = max(ever_published, ?)
+      WHERE id = ? AND updated_at IS ? AND deleting = 0
+      AND (? <> 'approved' OR coalesce(json_extract(data, '$.preview480Key'), '') <> ''
+        OR NOT EXISTS (SELECT 1 FROM app_kv WHERE key = 'app-data/preview-rollout' AND value_json = 'true'))
+      RETURNING data`).bind(JSON.stringify({
+      approvalStatus: status, rejectionReason: reason ?? null, visibility, updatedAt,
+    }), Number(status === 'approved'), id, previous.updatedAt ?? null, status).first<{ data: string }>());
+    if (current) return { previous, current };
+    if (status === 'approved' && !previous.preview480Key) {
+      const mode = await db.prepare("SELECT value_json FROM app_kv WHERE key = 'app-data/preview-rollout'").first<string>('value_json');
+      if (mode === 'true') return undefined;
+    }
+  }
+  throw new Error('The image status changed concurrently. Retry the review decision.');
+}
+
+export async function setAssetPreview(db: D1Database, id: string, source: string, key: string, size: number) {
+  const result = await db.prepare(`UPDATE dashboard_assets SET data = json_set(data,
+     '$.preview480Key', ?, '$.preview480ByteSize', ?) WHERE id = ? AND storage_key = ? AND deleting = 0`)
+    .bind(key, size, id, source).run();
+  return result.meta.changes === 1;
+}
+
+export async function saveAsset(db: D1Database, asset: DashboardAsset) {
+  const result = await db.prepare(`INSERT INTO dashboard_assets(id, data, hash_claim, ever_published)
+     VALUES (?, ?, ?, ?) ON CONFLICT(hash_claim) DO NOTHING`)
+    .bind(asset.id, JSON.stringify(asset), asset.sha256Hash, Number(asset.approvalStatus === 'approved')).run();
+  return result.meta.changes === 1;
+}
+
+const unreferenced = `NOT EXISTS (SELECT 1 FROM app_kv, json_each(value_json) menu,
+  json_each(menu.value, '$.items') item WHERE app_kv.key = 'app-data/restaurants.json'
+  AND json_extract(item.value, '$.imageAssignment.imageAssetId') = dashboard_assets.id)`;
+
+export async function claimAssetDeletion(db: D1Database, id: string, retention?: { status: string; updatedAt: string }) {
+  const condition = retention
+    ? ` AND ever_published = 0 AND status = ? AND updated_at = ? AND ${unreferenced}` : '';
+  return decode(await db.prepare(`UPDATE dashboard_assets SET deleting = 1 WHERE id = ?${condition} RETURNING data`)
+    .bind(id, ...(retention ? [retention.status, retention.updatedAt] : [])).first<{ data: string }>());
+}
+
+export async function finishAssetDeletion(db: D1Database, bucket: R2Bucket, asset: DashboardAsset) {
+  await bucket.delete([asset.storageKey, ...(asset.preview480Key ? [asset.preview480Key] : [])]);
+  await db.prepare('DELETE FROM dashboard_assets WHERE id = ? AND deleting = 1').bind(asset.id).run();
+}
+
+export async function expiredAssets(db: D1Database, rejectedDays: number, pendingDays: number) {
+  const cutoff = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+  return (await db.prepare(`SELECT id, status, updated_at AS updatedAt FROM dashboard_assets
+    WHERE ever_published = 0 AND ${unreferenced} AND (
+      (status = 'rejected' AND updated_at < ?) OR (status = 'pending_review' AND updated_at < ?)) LIMIT 50`)
+    .bind(cutoff(rejectedDays), cutoff(pendingDays)).all<{ id: string; status: string; updatedAt: string }>()).results;
+}

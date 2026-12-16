@@ -46,37 +46,76 @@ Add `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, and `GOOGLE_OAUTH_CA
 
 Contributors sign in with GitHub, restaurant owners sign in with Google, and visitors can browse the public approved catalog without signing in.
 
-### Restaurant image lookup API
+### Restaurant catalog and approved menu previews
 
-Use an approved Food Images API key as a Bearer token. The library lookup shares
-the existing API key rate limit. These endpoints return public, watermarked menu photos.
+```sh
+# Use an approved key. The existing API response supplies the signed image URLs.
+curl -fsS -H "Authorization: Bearer $FOOD_LIBRARY_API_KEY" \
+  'https://food-img.acropin.com/api/v1/catalog?search=dal'
 
-```bash
-curl -H "Authorization: Bearer $FOOD_API_KEY" \
-  'https://food-img.acropin.com/api/v1/library?q=dal&license=cc0&w=320&format=webp'
-curl -H "Authorization: Bearer $FOOD_API_KEY" \
-  'https://food-img.acropin.com/api/v1/library?slug=dal-fry'
-curl -H "Authorization: Bearer $FOOD_API_KEY" \
-  'https://food-img.acropin.com/api/v1/library?dishId=your-canonical-dish-id'
-curl -X POST -H "Authorization: Bearer $FOOD_API_KEY" -H 'Content-Type: application/json' \
-  -d '{"dishNames":["Dal Fry","Paneer Tikka"]}' \
-  'https://food-img.acropin.com/api/v1/library/match?license=cc0'
+# Use an approved dashboard asset's existing publicUrl, with its full HTTPS origin.
+curl -fsSL "$FOOD_LIBRARY_PREVIEW_URL" -o dish.webp
 ```
 
-Search returns `{ assets, nextOffset }`. Batch matching accepts up to 100 exact
-dish names and returns `{ matches: [{ dishName, asset }] }`, with `null` for no
-match. Each asset has `id`, `dishName`, `slug`, `canonicalDishId`, `imageUrl`,
-`width`, `format`, `license`, and `attribution`. Widths are 160, 320 and 480.
-Formats are WebP, AVIF and JPEG. The existing dashboard and signed catalog URLs
-remain available. Legacy dashboard catalog reads without paging still return the
-full result. Callers can request `limit` and `offset` for paged reads.
+Free and premium API keys have tier ceilings of 120/5,000 and 240/20,000
+requests per minute/day respectively. Existing per-key settings still apply
+below the tier ceiling. Admin key creation accepts `tier: "premium"`.
+Existing subscription expiry continues to govern access to clean signed
+downloads independently of the quota tier. Public menu previews are watermarked
+and need no API key or catalog request once the URL is known.
 
-Apply D1 migration `0005_dashboard_rows.sql` before deploying this Worker.
-It backfills the existing catalog, contributor and target JSON records while
-preserving image IDs and object keys. Do not resume writes with an old Worker
-against the retired JSON catalog after the cutover without reconciling row data.
-A Cloudflare cron trigger is needed for automatic retention. Pending submissions
-default to 90 days (`PENDING_RETENTION_DAYS`), rejected submissions to 30 days.
-Published or historically imported assets are protected because external QR
-snapshots may still reference them. Public preview bytes are cached internally
-while callers revalidate access on each image request.
+### Prebuilt previews rollout
+
+1. Host the Node image processor behind HTTPS and run
+   `npx tsx scripts/dashboard-image-processor.ts`. Set the same random
+   `IMAGE_PROCESSOR_TOKEN` secret on the Node service and Worker. Set
+   `IMAGE_PROCESSOR_URL` on the Worker to the service's HTTPS `/process` endpoint.
+2. Apply migrations 0005–0007 to D1 ahead of the Worker cutover. Pause legacy
+   dashboard writes during migration and cutover. The old JSON value is kept
+   for compatibility reads before the new table exists.
+3. Run `npx tsx scripts/backfill-dashboard-previews.ts` with
+   `FOOD_LIBRARY_ORIGIN` and `FOOD_LIBRARY_OWNER_KEY` in the operator's
+   environment. Reruns resume from catalog metadata. Older URLs use live
+   watermarking until their prebuilt preview exists. To retry publication to
+   an optional CDN mirror, rerun with `PUBLISH_ALL=1`.
+4. For the Worker bypass, create a **separate** R2 bucket for public previews.
+   Keep the original bucket private. Bind the new bucket to the Worker as
+   `PUBLIC_PREVIEWS` and connect a custom hostname such as
+   `preview-images.acropin.com` under the same Cloudflare zone. Disable its
+   r2.dev URL. Add **no Worker route** for that hostname. Set
+   `PUBLIC_PREVIEW_ORIGIN=https://preview-images.acropin.com`.
+5. In that zone, add a Cache Rule for the preview hostname and paths starting
+   with `/previews/`. Mark those requests eligible for cache, set edge TTL
+   to one day for successful image responses only, bypass caching for 4xx/5xx,
+   and respect origin browser TTL (five minutes). Restrict the
+   hostname to preview traffic. Set `IMAGE_PUBLIC_ORIGIN=https://food-img.acropin.com`,
+   `IMAGE_CACHE_ZONE_ID`, and the Worker secret `IMAGE_CACHE_PURGE_TOKEN`
+   with **Zone → Cache Purge → Purge** scoped to that zone. The mirror stays
+   disabled until the purge configuration is present. Do not cache the
+   authenticated dashboard or the original-image URLs with a blanket Cache Rule.
+6. Add an hourly Cron Trigger to this Worker for purge retries and retention.
+   `REJECTED_RETENTION_DAYS` defaults to 30, `PENDING_RETENTION_DAYS` to 90.
+   Previously published and migrated assets are protected from automatic deletion.
+   The public mirror contains only separately stored, watermarked previews.
+
+Versioned Worker previews use a five-minute browser TTL and one-day CDN TTL.
+The separate R2 hostname serves mirror hits without entering this Worker.
+Cache API hits on the Worker route still count as Worker requests. Legacy URLs
+still enter the Worker when a browser has to resolve them. Revocation removes
+the mirror object and requests an exact-URL, zone-wide purge; already cached
+browser copies may remain readable for up to the browser TTL.
+
+For ordered production steps, verification probes, rollback commands, and
+revocation timing, see the [food image rollout runbook](docs/food-image-rollout.md).
+
+### Contributor uploads and restaurant lookup
+
+Select or drop photos up to 2.2 MB (2,200,000 bytes) each. The form excludes oversized files locally.
+For URL submissions the server checks the download length and stops oversized streams.
+The internal processor and legacy backfill keep separate limits. Apply migrations through
+0008 before switching the Worker. See [production rollout](docs/food-image-rollout.md).
+
+Approved API keys can search approved public images with GET `/api/v1/library?q=dal&license=cc0`
+or POST `/api/v1/library/match` with a JSON object containing a `dishNames` array of 1–100 names.
+The batch retains input order and returns null for unmatched assets. Both use the key's
+existing rate limits. The preview is a watermarked WebP up to 480 pixels wide.

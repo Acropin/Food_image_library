@@ -5,6 +5,7 @@
 
 import express from 'express';
 import multer from 'multer';
+import { PHOTO_LIMIT_BYTES, PHOTO_LIMIT_MESSAGE } from './src/lib/images/photo-limit.js';
 import path from 'node:path';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import sharp, { type Sharp } from 'sharp';
@@ -843,9 +844,8 @@ app.post(['/api/auth/logout', '/api/auth/github/logout'], (_req, res) => {
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    // Vercel Functions reject request bodies larger than 4.5 MB before the
-    // request reaches Express, so leave room for multipart overhead.
-    fileSize: process.env.VERCEL === '1' ? 3.5 * 1024 * 1024 : 15 * 1024 * 1024,
+    // Busboy signals its limit at equality, so allow the exact advertised maximum.
+    fileSize: PHOTO_LIMIT_BYTES + 1,
   },
 });
 
@@ -1234,11 +1234,11 @@ app.post('/api/images/process-url', async (req, res) => {
     if (imageUrl.startsWith('data:')) {
       buffer = decodeImageDataUrl(imageUrl);
     } else {
-      buffer = await fetchRemoteImage(imageUrl);
+      buffer = await fetchRemoteImage(imageUrl, PHOTO_LIMIT_BYTES);
     }
 
-    if (buffer.length > 15 * 1024 * 1024) {
-      res.status(400).json({ error: 'Fetched image exceeds 15 MB limit.' });
+    if (buffer.length > PHOTO_LIMIT_BYTES) {
+      res.status(413).json({ error: PHOTO_LIMIT_MESSAGE });
       return;
     }
 
@@ -1665,7 +1665,7 @@ app.all('/api/*', (req, res) => {
 // Global API error handler
 app.use('/api', (err: any, _req: any, res: any, _next: any) => {
   const status = err.status || err.statusCode || (err.code === 'LIMIT_FILE_SIZE' ? 413 : 500);
-  res.status(status).json({ error: err.message || 'Internal API error' });
+  res.status(status).json({ error: err.code === 'LIMIT_FILE_SIZE' ? PHOTO_LIMIT_MESSAGE : err.message || 'Internal API error' });
 });
 
 // -------------------------------------------------------------
