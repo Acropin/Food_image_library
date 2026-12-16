@@ -97,7 +97,7 @@ curl -fsS -X POST \
   "https://food-img.acropin.com/api/v1/library/match"
 ```
 
-The response includes `imageUrl` values signed for the API key, image asset and verified domain. These URLs expire after five minutes; request a fresh lookup when one expires. A customer can access approved public images and their own approved private images.
+The response includes `imageUrl` values signed for the API key, image asset and verified domain. These URLs expire after one hour; request a fresh lookup when one expires. Every image request still rechecks the API key, subscription, verified domain and current asset approval. A customer can access approved public images and their own approved private images.
 
 ### Domain enforcement limitations
 
