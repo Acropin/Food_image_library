@@ -1048,6 +1048,25 @@ test('Razorpay subscription webhook rejects invalid signatures and never activat
   });
   assert.equal(response.status, 403);
   assert.equal(await f.db.prepare('SELECT count(*) AS n FROM acropin_razorpay_webhook_events').first('n'), 0);
+
+  const eventId = 'evt_inflight_001';
+  await f.db.prepare(`INSERT INTO acropin_razorpay_webhook_events
+    (event_key, event_type, subscription_id, status, received_at, processed_at)
+    VALUES (?, 'subscription.activated', 'sub_missing', 'processing', ?, NULL)`)
+    .bind(eventId, new Date().toISOString()).run();
+  const validSignature = createHmac('sha256', 'fixture-webhook-secret').update(raw).digest('hex');
+  const concurrentDuplicate = await f.call('/api/webhooks/razorpay', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Razorpay-Signature': validSignature,
+      'X-Razorpay-Event-Id': eventId,
+    },
+    body: raw,
+  });
+  assert.equal(concurrentDuplicate.status, 503,
+    'an in-flight duplicate must not acknowledge a webhook before the first processor commits');
+  assert.deepEqual(await concurrentDuplicate.json(), { received: true, processing: true, retry: true });
 });
 
 test('concurrent dataset target additions do not overwrite one another or create duplicate slugs', async (t) => {
