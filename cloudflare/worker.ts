@@ -418,7 +418,11 @@ async function handleSignedDashboardAsset(request: Request, env: Env, url: URL, 
     const verifiedDomain = await findVerifiedCustomerDomain(env.DB, client.ownerId, normalized);
     if (!verifiedDomain) return json({ error: 'This API key is not authorized for the requested domain.' }, 403);
     const host = requestHost(request);
-    if (!host || host !== normalized) {
+    // Some customer sites deliberately use Referrer-Policy: no-referrer, and
+    // server-side image proxies have neither Origin nor Referer. The signed URL
+    // already binds this verified domain, client key, asset and five-minute TTL.
+    // When the browser supplies an origin/referrer, enforce an exact host match.
+    if (host && host !== normalized) {
       return json({ error: 'Image delivery is restricted to the registered customer website.' }, 403);
     }
     allowedDomain = normalized;
