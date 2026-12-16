@@ -168,6 +168,93 @@ function contributorDailyLimit(env: DashboardEnv): number {
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 250;
 }
 
+type AcropinSubscriptionRow = {
+  id: string;
+  owner_id: string;
+  razorpay_subscription_id: string;
+  razorpay_plan_id: string;
+  status: string;
+  current_start: number | null;
+  current_end: number | null;
+  charge_at: number | null;
+  paid_count: number;
+  total_count: number;
+  cancel_at_cycle_end: number;
+  monthly_requests_limit: number;
+  monthly_image_upload_limit: number;
+};
+
+function ownerIdForAccess(access: { role: 'admin' } | { role: 'contributor'; profile: ContributorProfile }): string {
+  return access.role === 'contributor' ? access.profile.id : 'admin_owner';
+}
+
+function subscriptionIsActive(subscription: Pick<AcropinSubscriptionRow, 'status' | 'current_end'> | null | undefined): boolean {
+  if (!subscription || !['active', 'resumed'].includes(subscription.status)) return false;
+  return subscription.current_end === null || subscription.current_end >= Math.floor(Date.now() / 1000);
+}
+
+async function latestOwnerSubscription(db: D1Database, ownerId: string): Promise<AcropinSubscriptionRow | null> {
+  return await db.prepare(`SELECT * FROM acropin_subscriptions
+    WHERE owner_id = ? ORDER BY created_at DESC LIMIT 1`)
+    .bind(ownerId).first<AcropinSubscriptionRow>() ?? null;
+}
+
+function subscriptionUsageWindow(subscription: AcropinSubscriptionRow) {
+  const now = Math.floor(Date.now() / 1000);
+  const start = subscription.current_start ?? now;
+  const end = subscription.current_end ?? start + 30 * 86_400;
+  return { start, end };
+}
+
+async function reserveCustomerUsage(
+  db: D1Database,
+  subscription: AcropinSubscriptionRow,
+  kind: 'api' | 'image-upload',
+): Promise<boolean> {
+  const { start, end } = subscriptionUsageWindow(subscription);
+  const now = new Date().toISOString();
+  const api = kind === 'api';
+  const column = api ? 'api_request_count' : 'custom_image_upload_count';
+  const limit = api ? subscription.monthly_requests_limit : subscription.monthly_image_upload_limit;
+  const result = await db.prepare(`INSERT INTO customer_usage
+    (owner_id, subscription_id, period_start, period_end, api_request_count, custom_image_upload_count, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(owner_id, period_start) DO UPDATE SET
+      subscription_id = excluded.subscription_id,
+      period_end = excluded.period_end,
+      ${column} = customer_usage.${column} + 1,
+      updated_at = excluded.updated_at
+    WHERE customer_usage.${column} < ?`)
+    .bind(subscription.owner_id, subscription.razorpay_subscription_id, start, end,
+      api ? 1 : 0, api ? 0 : 1, now, limit).run();
+  return result.meta.changes === 1;
+}
+
+async function readCustomerUsage(db: D1Database, subscription: AcropinSubscriptionRow) {
+  const { start, end } = subscriptionUsageWindow(subscription);
+  const row = await db.prepare(`SELECT api_request_count, custom_image_upload_count
+    FROM customer_usage WHERE owner_id = ? AND period_start = ? LIMIT 1`)
+    .bind(subscription.owner_id, start)
+    .first<{ api_request_count: number; custom_image_upload_count: number }>();
+  return {
+    periodStart: start,
+    periodEnd: end,
+    apiRequestsUsed: row?.api_request_count ?? 0,
+    customImagesUploaded: row?.custom_image_upload_count ?? 0,
+    monthlyApiLimit: subscription.monthly_requests_limit,
+    monthlyCustomImageLimit: subscription.monthly_image_upload_limit,
+  };
+}
+
+async function requireCustomerSubscription(
+  db: D1Database,
+  access: { role: 'admin' } | { role: 'contributor'; profile: ContributorProfile },
+): Promise<AcropinSubscriptionRow | null> {
+  if (access.role === 'admin' || !access.profile.id.startsWith('google_')) return null;
+  const subscription = await latestOwnerSubscription(db, access.profile.id);
+  return subscriptionIsActive(subscription) ? subscription : null;
+}
+
 async function readKvJson<T>(env: DashboardEnv, key: string, fallback: T): Promise<T> {
   const row = await env.DB.prepare('SELECT value_json FROM app_kv WHERE key = ? LIMIT 1')
     .bind(key)
