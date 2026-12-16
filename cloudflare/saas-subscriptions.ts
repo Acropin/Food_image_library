@@ -48,6 +48,8 @@ export interface RazorpayPayment {
   currency?: string;
   status?: string;
   captured?: boolean;
+  amount_refunded?: number;
+  refund_status?: 'partial' | 'full' | null;
   created_at?: number;
   invoice_id?: string | null;
 }
