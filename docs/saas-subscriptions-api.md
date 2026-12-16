@@ -8,9 +8,11 @@ This document describes the customer subscription flow implemented in the Worker
   - ₹99 monthly subscription plan.
   - ₹100 one-time upfront onboarding/image setup add-on collected during subscription authorization.
 - Renewal: **₹99 per month**.
-- Included per Razorpay billing cycle:
+- Provisional defaults per Razorpay billing cycle (not yet finalized as a customer commitment):
   - 5,000 API requests.
   - 10 custom image submissions for review.
+- Administrators can change the defaults for new subscriptions in the dashboard or through `GET/PUT /api/admin/subscription-limits`.
+  Existing subscriptions retain the limits stored when they were created.
 - The API key also has a 120 requests/minute and 5,000 requests/day ceiling. The per-cycle quota is an additional hard limit.
 - API usage includes both library lookup calls and signed image-delivery requests.
 - Usage resets using Razorpay's current billing-cycle timestamps.
@@ -56,8 +58,12 @@ Use the same value for the Worker secret `RAZORPAY_WEBHOOK_SECRET`. Subscribe to
 - `subscription.resumed`
 - `subscription.cancelled`
 - `subscription.completed`
+- `refund.created`
+- `refund.processed`
+- `refund.failed`
+- `refund.speed_changed`
 
-The endpoint verifies Razorpay's HMAC signature over the exact raw request body, deduplicates event IDs, and re-fetches the current subscription from Razorpay before updating local state. Razorpay should retry a webhook when the endpoint returns a 5xx response.
+The endpoint verifies Razorpay's HMAC signature over the exact raw request body and deduplicates event IDs. Subscription lifecycle events re-fetch the current subscription from Razorpay before changing entitlement. Refund events are linked to an Acropin subscription payment by Razorpay payment ID; processed refunds are recorded separately and update the payment's partial/full refund total. Refund notifications for payments not belonging to this subscription product are ignored. Refund recording does not itself cancel the recurring subscription; cancellation remains a separate subscription lifecycle action. Razorpay should retry a webhook when the endpoint returns a 5xx response.
 
 ## Customer onboarding
 
@@ -105,7 +111,9 @@ The domain is verified through DNS ownership and checked against the request's b
 
 ## Dashboard routes
 
-- `GET /api/restaurant/billing`: subscription, key prefix, domain list and usage.
+- `GET /api/restaurant/billing`: subscription, key prefix, domain list, usage, and payment/refund history.
+- `GET /api/admin/subscription-limits`: read the provisional or administrator-configured defaults.
+- `PUT /api/admin/subscription-limits`: set monthly API request and custom upload defaults for new subscriptions only.
 - `POST /api/restaurant/subscription/create`: create or reuse the pending Razorpay subscription.
 - `POST /api/restaurant/subscription/verify`: verify the Razorpay Checkout callback signature.
 - `POST /api/restaurant/subscription/cancel`: schedule renewal cancellation at the end of the paid cycle.
@@ -117,7 +125,7 @@ The domain is verified through DNS ownership and checked against the request's b
 
 ## Database migration
 
-Migration `0010_saas_subscriptions_api.sql` adds subscription, webhook, usage and domain tables plus API-key ownership fields. Apply it once to the production D1 database only after the phase-2 verification gate, and before deploying code that uses these tables:
+Migration `0010_saas_subscriptions_api.sql` adds subscription, webhook, usage and domain tables plus API-key ownership fields. Migration `0011_subscription_refunds.sql` adds the refund ledger and payment refund totals. Apply both in order to the production D1 database only after the phase-2 verification gate, and before deploying code that uses these tables:
 
 ```sh
 npx wrangler d1 migrations apply acropin-food-catalog --remote
