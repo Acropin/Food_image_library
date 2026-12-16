@@ -79,3 +79,12 @@ CREATE TABLE customer_domains (
   UNIQUE(owner_id, hostname)
 );
 CREATE INDEX customer_domains_owner ON customer_domains(owner_id, verified_at);
+
+
+-- Serialize API-key creation/rotation per customer so concurrent requests
+-- cannot revoke a key another response has just returned.
+CREATE TABLE api_key_rotation_locks (
+  owner_id TEXT PRIMARY KEY,
+  lock_token TEXT NOT NULL UNIQUE,
+  locked_at INTEGER NOT NULL
+);
