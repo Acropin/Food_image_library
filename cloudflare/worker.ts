@@ -32,6 +32,8 @@ interface ApiKeyRow {
   subscription_status?: string | null;
   subscription_current_start?: number | null;
   subscription_current_end?: number | null;
+  subscription_start_at?: number | null;
+  subscription_created_at?: string | null;
 }
 
 interface ImageVariant {
@@ -86,7 +88,9 @@ const API_CLIENT_COLUMNS = `id, label, requests_per_minute, requests_per_day, su
   owner_id, subscription_id, monthly_requests_limit,
   (SELECT status FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_status,
   (SELECT current_start FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_current_start,
-  (SELECT current_end FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_current_end`;
+  (SELECT current_end FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_current_end,
+  (SELECT start_at FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_start_at,
+  (SELECT created_at FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_created_at`;
 const VARIANT_SIZES = new Set(['128', '480', '960', '1600']);
 const PROHIBITED_SOURCE_HOSTS = [
   'unsplash.com', 'pexels.com', 'shutterstock.com', 'gettyimages.com',
@@ -179,7 +183,7 @@ function customerClient(row: ApiKeyRow): AuthenticatedClient {
     ownerId: row.owner_id ?? undefined,
     subscriptionId: row.subscription_id ?? undefined,
     subscriptionActive,
-    currentStart: row.subscription_current_start ?? undefined,
+    currentStart: row.subscription_current_start ?? row.subscription_start_at ?? (row.subscription_created_at ? Math.floor(Date.parse(row.subscription_created_at) / 1000) : undefined),
     currentEnd: row.subscription_current_end ?? undefined,
     monthlyRequestsLimit: Math.max(0, row.monthly_requests_limit ?? ACROPIN_MONTHLY_REQUEST_LIMIT),
     canDownloadClean: subscriptionActive,
