@@ -158,19 +158,52 @@ function randomToken(byteLength: number): string {
 }
 
 function ownerClient(): AuthenticatedClient {
-  return { id: 'owner', label: 'Acropin owner', owner: true, canDownloadClean: true, requestsPerMinute: Number.MAX_SAFE_INTEGER, requestsPerDay: Number.MAX_SAFE_INTEGER };
+  return {
+    id: 'owner', label: 'Acropin owner', owner: true, subscriptionActive: true,
+    monthlyRequestsLimit: Number.MAX_SAFE_INTEGER, canDownloadClean: true,
+    requestsPerMinute: Number.MAX_SAFE_INTEGER, requestsPerDay: Number.MAX_SAFE_INTEGER,
+  };
 }
 
 function customerClient(row: ApiKeyRow): AuthenticatedClient {
   const limits = TIER_LIMITS[row.tier ?? 'free'];
+  const subscriptionActive = row.subscription_id
+    ? ['active', 'resumed'].includes(row.subscription_status || '') &&
+      (row.subscription_current_end == null || row.subscription_current_end >= Math.floor(Date.now() / 1000))
+    : (row.subscription_expires_at ?? 0) > Date.now() && row.tier === 'premium';
   return {
     id: row.id,
     label: row.label,
     owner: false,
-    canDownloadClean: (row.subscription_expires_at ?? 0) > Date.now(),
+    ownerId: row.owner_id ?? undefined,
+    subscriptionId: row.subscription_id ?? undefined,
+    subscriptionActive,
+    currentStart: row.subscription_current_start ?? undefined,
+    currentEnd: row.subscription_current_end ?? undefined,
+    monthlyRequestsLimit: Math.max(0, row.monthly_requests_limit ?? ACROPIN_MONTHLY_REQUEST_LIMIT),
+    canDownloadClean: subscriptionActive,
     requestsPerMinute: Math.min(row.requests_per_minute, limits.minute),
     requestsPerDay: Math.min(row.requests_per_day, limits.day),
   };
+}
+
+async function reserveMonthlyApiRequest(env: Env, client: AuthenticatedClient): Promise<boolean> {
+  if (client.owner || !client.ownerId || !client.subscriptionId) return true;
+  const now = Math.floor(Date.now() / 1000);
+  const periodStart = client.currentStart ?? now;
+  const periodEnd = client.currentEnd ?? (periodStart + 30 * 86_400);
+  const result = await env.DB.prepare(`INSERT INTO customer_usage
+    (owner_id, subscription_id, period_start, period_end, api_request_count, custom_image_upload_count, updated_at)
+    VALUES (?, ?, ?, ?, 1, 0, ?)
+    ON CONFLICT(owner_id, period_start) DO UPDATE SET
+      subscription_id = excluded.subscription_id,
+      period_end = excluded.period_end,
+      api_request_count = customer_usage.api_request_count + 1,
+      updated_at = excluded.updated_at
+    WHERE customer_usage.api_request_count < ?`)
+    .bind(client.ownerId, client.subscriptionId, periodStart, periodEnd,
+      new Date().toISOString(), client.monthlyRequestsLimit).run();
+  return result.meta.changes === 1;
 }
 
 async function authenticate(request: Request, env: Env): Promise<AuthenticatedClient | null> {
@@ -192,6 +225,9 @@ async function authenticate(request: Request, env: Env): Promise<AuthenticatedCl
 
 async function enforceCustomerLimit(client: AuthenticatedClient, env: Env): Promise<Response | null> {
   if (client.owner) return null;
+  if (!client.subscriptionActive) {
+    return json({ error: 'An active Acropin subscription is required to use the Food Image Library API.', code: 'SUBSCRIPTION_REQUIRED' }, 402);
+  }
 
   const objectId = env.API_RATE_LIMITER.idFromName(client.id);
   const limiter = env.API_RATE_LIMITER.get(objectId);
@@ -226,6 +262,14 @@ async function enforceCustomerLimit(client: AuthenticatedClient, env: Env): Prom
         'X-RateLimit-Remaining-Day': String(decision.remainingDay),
       }
     );
+  }
+
+  if (!(await reserveMonthlyApiRequest(env, client))) {
+    return json({
+      error: 'Monthly API request allowance reached. Requests reset at the next subscription billing cycle.',
+      code: 'MONTHLY_QUOTA_REACHED',
+      monthlyLimit: client.monthlyRequestsLimit,
+    }, 429);
   }
   return null;
 }
