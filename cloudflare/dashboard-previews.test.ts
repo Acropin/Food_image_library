@@ -17,6 +17,8 @@ import { versionPath } from './dashboard-image-cache';
 
 const origin = 'https://food-img.example';
 const OWNER_EMAIL = 'manish.rathaur.dev@gmail.com';
+const OWNER_GITHUB_LOGIN = 'Rawdyrathaur';
+const OWNER_GITHUB_ID = '116822525';
 const OWNER_SESSION_SECRET = 'fixture-google-owner-session-secret-32-bytes';
 const ownerProfile = {
   id: 'google_fixture',
@@ -30,6 +32,13 @@ const ownerProfile = {
   createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-01T00:00:00.000Z',
   lastLoginAt: '2026-01-01T00:00:00.000Z',
+};
+const githubOwnerProfile = {
+  ...ownerProfile,
+  id: `github_${OWNER_GITHUB_ID}`,
+  githubId: OWNER_GITHUB_ID,
+  login: OWNER_GITHUB_LOGIN,
+  email: undefined,
 };
 function sessionHeader(id: string, secret = OWNER_SESSION_SECRET) {
   const payload = Buffer.from(JSON.stringify({ id, exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url');
@@ -54,7 +63,7 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
   }
   sqlite.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').run(
     'app-data/contributors.json',
-    JSON.stringify([ownerProfile]),
+    JSON.stringify([ownerProfile, githubOwnerProfile]),
     new Date().toISOString()
   );
   const db = { prepare(sql: string) {
@@ -112,38 +121,46 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
   return { db, env, entries, objects, call, transforms: () => transforms };
 }
 
-test('only the allowlisted verified Google email receives dashboard owner privileges', async (t) => {
+test('only the designated GitHub username and verified Google email receive owner privileges', async (t) => {
   const f = fixture(t);
-  const ownerStatus = await f.call('/api/auth/status', { headers: admin });
-  assert.equal(ownerStatus.status, 200);
-  assert.equal((await ownerStatus.json() as { administrator: boolean }).administrator, true);
+
+  const googleOwnerStatus = await f.call('/api/auth/status', { headers: sessionHeader(ownerProfile.id) });
+  assert.equal(googleOwnerStatus.status, 200);
+  assert.equal((await googleOwnerStatus.json() as { administrator: boolean }).administrator, true);
+
+  const githubOwnerStatus = await f.call('/api/auth/status', { headers: sessionHeader(githubOwnerProfile.id) });
+  assert.equal(githubOwnerStatus.status, 200);
+  assert.equal((await githubOwnerStatus.json() as { administrator: boolean }).administrator, true);
+  assert.equal((await f.call('/api/images/review-queue', { headers: sessionHeader(githubOwnerProfile.id) })).status, 200);
 
   await f.db.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?')
-    .bind(JSON.stringify([{ ...ownerProfile, accessStatus: 'blocked' }]), 'app-data/contributors.json').run();
-  const blockedOwnerStatus = await f.call('/api/auth/status', { headers: admin });
+    .bind(JSON.stringify([{ ...ownerProfile, accessStatus: 'blocked' }, githubOwnerProfile]), 'app-data/contributors.json').run();
+  const blockedOwnerStatus = await f.call('/api/auth/status', { headers: sessionHeader(ownerProfile.id) });
   assert.equal((await blockedOwnerStatus.json() as { administrator: boolean }).administrator, true,
-    'the allowlisted owner cannot lose owner access through contributor block status');
+    'the allowlisted Google owner cannot lose owner access through contributor block status');
 
-  const otherProfiles = [
-    ownerProfile,
+  const untrustedProfiles = [
+    { ...ownerProfile, id: 'google_other', email: 'other@example.com', login: 'other' },
     {
-      ...ownerProfile, id: 'google_other', email: 'other@example.com', login: 'other',
+      ...githubOwnerProfile,
+      id: 'github_999999',
+      githubId: '999999',
     },
     {
-      ...ownerProfile, id: 'github_116822525', email: OWNER_EMAIL, githubId: '116822525', login: 'old-github-owner',
+      ...githubOwnerProfile,
+      login: 'previous-handle',
     },
   ];
   await f.db.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?')
-    .bind(JSON.stringify(otherProfiles), 'app-data/contributors.json').run();
+    .bind(JSON.stringify(untrustedProfiles), 'app-data/contributors.json').run();
 
-  for (const id of ['google_other', 'github_116822525']) {
-    const status = await f.call('/api/auth/status', { headers: sessionHeader(id) });
+  for (const profile of untrustedProfiles) {
+    const status = await f.call('/api/auth/status', { headers: sessionHeader(profile.id) });
     assert.equal((await status.json() as { administrator: boolean }).administrator, false);
-    const queue = await f.call('/api/images/review-queue', { headers: sessionHeader(id) });
+    const queue = await f.call('/api/images/review-queue', { headers: sessionHeader(profile.id) });
     assert.equal(queue.status, 403);
   }
 });
-
 test('Sharp honors size budgets and strips EXIF from both WebPs', async () => {
   const image = await sharp({ create: { width: 1500, height: 1000, channels: 3, background: '#a95f26' } })
     .withExif({ IFD0: { Artist: 'fixture' } }).jpeg().toBuffer();
