@@ -835,6 +835,10 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     return json({ assets: responseAssets, count: responseAssets.length }, 200, { 'Cache-Control': 'private, no-store' });
   }
 
+  if (pathname === '/api/webhooks/razorpay' && method !== 'POST') {
+    return json({ error: 'Razorpay webhooks accept POST requests only.' }, 405, { Allow: 'POST' });
+  }
+
   // Razorpay webhooks authenticate with their HMAC signature, not a browser session.
   // All other remaining /api/* routes require a signed-in dashboard identity.
   const isRazorpayWebhook = pathname === '/api/webhooks/razorpay' && method === 'POST';
@@ -1987,7 +1991,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         }, 409);
       }
 
-      const rawKey = `acropin_live_${randomBytes(24).toString('hex')}`;
+      const keyMode = getRazorpayMode(env);
+      const rawKey = `acropin_${keyMode}_${randomBytes(24).toString('hex')}`;
       const keyId = crypto.randomUUID();
       const keyPrefix = rawKey.slice(0, 20) + '...';
       const expiry = (subscription.current_end ?? subscription.charge_at)
