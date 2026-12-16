@@ -63,6 +63,7 @@ export function mirrorUrl(env: ImageCacheEnv, asset: PreviewAssetIdentity) {
 export async function publishPreview(env: ImageCacheEnv, asset: DashboardAsset, getCurrent: () => Promise<DashboardAsset | undefined>) {
   const mirror = mirrorSettings(env);
   if (!mirror || !asset.preview480Key || !isPublicImage(asset)) return;
+  if (asset.publicPreviewVersion === previewVersion(asset)) return;
   const key = mirrorKey(asset);
   const stillCurrent = async () => {
     const current = await getCurrent();
