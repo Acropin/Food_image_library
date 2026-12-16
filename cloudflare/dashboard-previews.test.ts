@@ -989,6 +989,26 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
     headers: { Referer: 'https://menu.example.com/menu' },
   }), f.env as Parameters<typeof worker.fetch>[1], {} as ExecutionContext);
   assert.equal(oldImageRequest.status, 401, 'a previously issued image URL stops working when its API key is rotated');
+
+  await f.db.prepare('UPDATE acropin_subscriptions SET monthly_requests_limit = 2 WHERE razorpay_subscription_id = ?')
+    .bind(subscriptionId).run();
+  await f.db.prepare('UPDATE api_keys SET monthly_requests_limit = 2 WHERE owner_id = ? AND revoked_at IS NULL')
+    .bind('admin_owner').run();
+  const authorizedLookup = () => worker.fetch(new Request(origin + '/api/v1/library?q=dal', {
+    headers: {
+      Authorization: 'Bearer ' + rotationBody.apiKey,
+      'X-Acropin-Domain': 'menu.example.com',
+      Origin: 'https://menu.example.com',
+    },
+  }), f.env as Parameters<typeof worker.fetch>[1], {} as ExecutionContext);
+  const quotaSecond = await authorizedLookup();
+  assert.equal(quotaSecond.status, 200, 'the second call reaches the test monthly allowance');
+  const quotaThird = await authorizedLookup();
+  assert.equal(quotaThird.status, 429, 'the next call is rejected after the monthly allowance is exhausted');
+  assert.equal((await quotaThird.json() as { code: string }).code, 'MONTHLY_QUOTA_REACHED');
+  const usageAfterLimit = await f.db.prepare('SELECT api_request_count FROM customer_usage WHERE owner_id = ? AND period_start = ?')
+    .bind('admin_owner', cycleStart).first<{ api_request_count: number }>();
+  assert.equal(usageAfterLimit?.api_request_count, 2, 'rejected requests do not increment monthly usage');
 });
 
 test('Razorpay subscription webhook rejects invalid signatures and never activates an unverified event', async (t) => {
