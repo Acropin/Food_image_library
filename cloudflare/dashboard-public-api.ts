@@ -1,9 +1,10 @@
 import { toUniversalFoodName } from '../src/lib/images/universal-naming';
 import type { DashboardAsset as ImageAsset } from './dashboard-assets';
-import { versionPath } from './dashboard-image-cache';
+import { mirrorUrl, versionPath, type ImageCacheEnv } from './dashboard-image-cache';
 import { publicAssetSql, readRows } from './dashboard-catalog';
 
-export async function lookupDashboardImages(request: Request, db: D1Database) {
+export async function lookupDashboardImages(request: Request, env: ImageCacheEnv) {
+  const db = env.DB;
   const url = new URL(request.url);
   const cc0 = url.searchParams.get('license') === 'cc0';
   const licenseFilter = cc0 ? " AND lower(json_extract(data, '$.licenseType')) IN ('cc0', 'cc0-1.0') AND coalesce(json_extract(data, '$.requiredAttribution'), '') = ''" : '';
@@ -14,10 +15,11 @@ export async function lookupDashboardImages(request: Request, db: D1Database) {
     return Response.json({ error: 'Choose w=480 and format=webp.' }, { status: 400 });
   }
   const present = (asset: ImageAsset) => {
+    const cdnUrl = mirrorUrl(env, asset);
     const assetUrl = new URL(asset.preview480Key ? versionPath(asset) : '/api/images/' + asset.storageKey, url.origin);
     return {
       id: asset.id, dishName: asset.dishName, slug: asset.universalName, canonicalDishId: asset.canonicalDishId ?? null,
-      imageUrl: assetUrl.href, width, format, license: asset.licenseType, attribution: asset.requiredAttribution ?? null,
+      imageUrl: cdnUrl ?? assetUrl.href, width, format, license: asset.licenseType, attribution: asset.requiredAttribution ?? null,
     };
   };
   if (request.method === 'POST' && url.pathname.endsWith('/match')) {
