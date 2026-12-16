@@ -52,7 +52,7 @@ The customer API uses the current approved `dashboard_assets` library. Customers
 
 - First Razorpay authorization transaction: **₹199** (₹99 monthly plan + ₹100 one-time upfront setup add-on).
 - Recurring subscription: **₹99/month**.
-- Included each billing cycle: **5,000 API requests** and **10 custom image submissions**.
+- Provisional defaults per billing cycle: **5,000 API requests** and **10 custom image submissions**. These values are not final customer commitments and can be changed by an administrator for new subscriptions.
 - API-key ceilings: 120 requests/minute and 5,000 requests/day.
 - Customer websites must be DNS-verified before clean signed image URLs are issued.
 - Full API keys are shown once and must be stored server-side only.
@@ -85,7 +85,7 @@ See [SaaS subscriptions and API integration](docs/saas-subscriptions-api.md) for
 
 The preview system uses the existing private R2 bucket `acropin-food-images` and the Worker cache. **No second public R2 bucket, public R2 endpoint, or new preview-origin hostname is required.** Keep source/master images private.
 
-Follow the [production rollout runbook](docs/food-image-rollout.md) for deployment order, D1 migrations 0005–0009, backfill, verification probes, cache invalidation and rollback steps. The SaaS subscription migration `0010_saas_subscriptions_api.sql` is a separate release gate: apply it only after the implementation has passed the full verification phase and before deploying the subscription code.
+Follow the [production rollout runbook](docs/food-image-rollout.md) for deployment order, D1 migrations 0005–0009, backfill, verification probes, cache invalidation and rollback steps. The SaaS subscription migrations `0010_saas_subscriptions_api.sql` and `0011_subscription_refunds.sql` are separate release gates: apply them in order only after the implementation has passed the full verification phase and before deploying the subscription code.
 
 ### Contributor uploads and restaurant lookup
 
