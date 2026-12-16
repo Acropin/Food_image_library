@@ -1485,12 +1485,21 @@ export default function App() {
                 </div>
               </div>
               <div className="mt-5 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
-                <span className="rounded-full bg-slate-800 px-3 py-1.5">5,000 API requests / cycle</span>
-                <span className="rounded-full bg-slate-800 px-3 py-1.5">10 custom image uploads / cycle</span>
+                {billingInfo && (
+                  <>
+                    <span className="rounded-full bg-slate-800 px-3 py-1.5">{billingInfo.pricing.apiRequestsPerCycle.toLocaleString()} API requests / cycle</span>
+                    <span className="rounded-full bg-slate-800 px-3 py-1.5">{billingInfo.pricing.customImageUploadsPerCycle.toLocaleString()} custom image uploads / cycle</span>
+                  </>
+                )}
                 <span className="rounded-full bg-slate-800 px-3 py-1.5">Team image review</span>
                 <span className="rounded-full bg-slate-800 px-3 py-1.5">Private customer images</span>
                 <span className="rounded-full bg-slate-800 px-3 py-1.5">Verified-domain delivery</span>
               </div>
+              {billingInfo?.pricing.quotaSource === 'provisional-default' && (
+                <p className="mt-3 text-[11px] leading-relaxed text-amber-200/80">
+                  Usage allowances currently use provisional defaults. Acropin has not finalized these quota amounts as a permanent plan commitment.
+                </p>
+              )}
             </section>
 
             {checkoutNotice && (
@@ -1766,6 +1775,7 @@ const data = await response.json();`}</pre>
                                           <th className="px-3 py-2.5 font-medium">Date</th>
                                           <th className="px-3 py-2.5 font-medium">Payment</th>
                                           <th className="px-3 py-2.5 font-medium">Amount</th>
+                                          <th className="px-3 py-2.5 font-medium">Refunded</th>
                                           <th className="px-3 py-2.5 font-medium">Status</th>
                                         </tr>
                                       </thead>
@@ -1775,7 +1785,13 @@ const data = await response.json();`}</pre>
                                             <td className="px-3 py-2.5">{new Date((payment.paid_at || Math.floor(Date.parse(payment.created_at) / 1000)) * 1000).toLocaleDateString()}</td>
                                             <td className="px-3 py-2.5 font-mono">{payment.razorpay_payment_id}</td>
                                             <td className="px-3 py-2.5 tabular-nums">₹{(payment.amount_paise / 100).toFixed(2)}</td>
-                                            <td className="px-3 py-2.5">{payment.status}</td>
+                                            <td className="px-3 py-2.5 tabular-nums">
+                                              {payment.amount_refunded_paise > 0 ? `₹${(payment.amount_refunded_paise / 100).toFixed(2)}` : '—'}
+                                            </td>
+                                            <td className="px-3 py-2.5">
+                                              {payment.refund_status === 'full' ? 'Refunded' :
+                                                payment.refund_status === 'partial' ? 'Partially refunded' : payment.status}
+                                            </td>
                                           </tr>
                                         ))}
                                       </tbody>
