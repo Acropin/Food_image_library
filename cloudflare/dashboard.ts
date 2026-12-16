@@ -1852,6 +1852,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       }
 
       const planId = await getOrCreateAcropinMonthlyPlan(env.DB, env);
+      const quotaDefaults = await getSubscriptionQuotaDefaults(env.DB);
       const profile = access.role === 'contributor' ? await getContributorById(env, access.profile.id) : undefined;
       let provider: RazorpaySubscription | null = null;
       try {
@@ -1873,7 +1874,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
             provider.current_start ?? null, provider.current_end ?? null,
             provider.charge_at ?? null, provider.start_at ?? null, provider.end_at ?? null,
             provider.paid_count ?? 0, provider.total_count ?? ACROPIN_MONTHLY_TOTAL_COUNT,
-            ACROPIN_MONTHLY_REQUEST_LIMIT, ACROPIN_MONTHLY_IMAGE_UPLOAD_LIMIT, now, now,
+            quotaDefaults.monthlyRequestsLimit, quotaDefaults.monthlyImageUploadLimit, now, now,
           ).run();
       } catch (error) {
         // If Razorpay created a subscription but the local record failed, cancel
