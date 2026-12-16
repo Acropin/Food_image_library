@@ -1,6 +1,10 @@
 import type { ImageAsset, AssetApprovalStatus } from '../src/lib/images/types';
 
-export type DashboardAsset = ImageAsset & { visibility?: 'public' | 'private' };
+export type DashboardAsset = ImageAsset & {
+  visibility?: 'public' | 'private';
+  /** Version marker is written only after the immutable public R2 mirror exists. */
+  publicPreviewVersion?: string;
+};
 const catalogKey = 'app-data/catalog.json';
 const decode = (row: { data: string } | null) => row ? JSON.parse(row.data) as DashboardAsset : undefined;
 
@@ -41,17 +45,24 @@ export async function menuPhotos(db: D1Database, search: string) {
   // below when the query includes non-ASCII letters.
   const simple = /^[\x00-\x7f]*$/.test(search);
   try {
-    const { results } = await db.prepare(`SELECT json_extract(data, '$.dishName') AS dishName,
+    const { results } = await db.prepare(\`SELECT id,
+      json_extract(data, '$.dishName') AS dishName,
       universal_name AS universalName, public_url AS publicUrl, status AS approvalStatus,
-      coalesce(visibility, 'public') AS visibility, json_extract(data, '$.licenseType') AS licenseType
+      coalesce(visibility, 'public') AS visibility, json_extract(data, '$.licenseType') AS licenseType,
+      sha256 AS sha256Hash, json_extract(data, '$.preview480Key') AS preview480Key,
+      updated_at AS updatedAt, json_extract(data, '$.publicPreviewVersion') AS publicPreviewVersion
       FROM dashboard_assets WHERE deleting = 0 AND status = 'approved'
         AND coalesce(visibility, 'public') = 'public'
         AND json_extract(data, '$.licenseType') IN ('CC0', 'CC0-1.0')
         AND coalesce(trim(json_extract(data, '$.requiredAttribution')), '') = ''
         AND (? = '' OR instr(lower(json_extract(data, '$.dishName')), ?) > 0 OR instr(lower(universal_name), ?) > 0)
-      ORDER BY updated_at DESC, id LIMIT ?`)
+      ORDER BY updated_at DESC, id LIMIT ?\`)
       .bind(simple ? search : '', search, search, search && simple ? 20 : -1)
-      .all<{ dishName: string; universalName: string; publicUrl: string; approvalStatus: string; visibility: string; licenseType: string }>();
+      .all<{
+        id: string; dishName: string; universalName: string; publicUrl: string;
+        approvalStatus: string; visibility: string; licenseType: string; sha256Hash: string;
+        preview480Key?: string; updatedAt: string; publicPreviewVersion?: string;
+      }>();
     return simple ? results : results.filter((row) => row.dishName?.toLowerCase().includes(search) ||
       row.universalName?.toLowerCase().includes(search)).slice(0, 20);
   } catch (error) {
@@ -60,8 +71,45 @@ export async function menuPhotos(db: D1Database, search: string) {
       (asset.visibility ?? 'public') === 'public' && ['CC0', 'CC0-1.0'].includes(asset.licenseType) &&
       !asset.requiredAttribution?.trim() && (!search || asset.dishName?.toLowerCase().includes(search) ||
         asset.universalName?.toLowerCase().includes(search)));
-    return (search ? matches.slice(0, 20) : matches).map(({ dishName, universalName, publicUrl, approvalStatus, visibility, licenseType }) =>
-      ({ dishName, universalName, publicUrl, approvalStatus, visibility, licenseType }));
+    return (search ? matches.slice(0, 20) : matches).map((asset) => ({
+      id: asset.id, dishName: asset.dishName, universalName: asset.universalName, publicUrl: asset.publicUrl,
+      approvalStatus: asset.approvalStatus, visibility: asset.visibility ?? 'public', licenseType: asset.licenseType,
+      sha256Hash: asset.sha256Hash, preview480Key: asset.preview480Key, updatedAt: asset.updatedAt,
+      publicPreviewVersion: asset.publicPreviewVersion,
+    }));
+  }
+}
+
+export async function countContributionsByProfile(
+  db: D1Database,
+  profiles: Array<{ id: string; login: string; githubId?: string }>
+): Promise<Map<string, number>> {
+  if (!profiles.length) return new Map();
+  try {
+    const { results } = await db.prepare(\`WITH profiles AS (
+      SELECT json_extract(value, '$.id') AS id,
+        json_extract(value, '$.login') AS login,
+        json_extract(value, '$.githubId') AS github_id
+      FROM json_each(?)
+    )
+    SELECT profiles.id AS contributor_id, COUNT(dashboard_assets.id) AS contribution_count
+    FROM profiles LEFT JOIN dashboard_assets
+      ON dashboard_assets.deleting = 0
+      AND (
+        dashboard_assets.contributor_id = profiles.id
+        OR (profiles.github_id IS NOT NULL AND profiles.github_id <> ''
+          AND dashboard_assets.contributor_id IS NULL
+          AND dashboard_assets.contributor_github = profiles.login)
+      )
+    GROUP BY profiles.id\`).bind(JSON.stringify(profiles)).all<{ contributor_id: string; contribution_count: number }>();
+    return new Map(results.map((row) => [row.contributor_id, Number(row.contribution_count)]));
+  } catch (error) {
+    if (!missingTable(error) && !String(error).includes('no such column')) throw error;
+    const assets = await listAssets(db);
+    return new Map(profiles.map((profile) => [profile.id, assets.filter((asset) =>
+      asset.contributorId === profile.id ||
+      (Boolean(profile.githubId) && !asset.contributorId && asset.contributorGitHub === profile.login)
+    ).length]));
   }
 }
 
