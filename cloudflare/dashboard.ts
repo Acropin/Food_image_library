@@ -326,6 +326,47 @@ async function readKvJson<T>(env: DashboardEnv, key: string, fallback: T): Promi
   }
 }
 
+const SUBSCRIPTION_QUOTAS_KV_KEY = 'billing/acropin-food-library/quotas/v1';
+
+type SubscriptionQuotaDefaults = {
+  monthlyRequestsLimit: number;
+  monthlyImageUploadLimit: number;
+  source: 'provisional-default' | 'admin-configured';
+  updatedAt: string | null;
+};
+
+async function getSubscriptionQuotaDefaults(db: D1Database): Promise<SubscriptionQuotaDefaults> {
+  const fallback: SubscriptionQuotaDefaults = {
+    monthlyRequestsLimit: ACROPIN_MONTHLY_REQUEST_LIMIT,
+    monthlyImageUploadLimit: ACROPIN_MONTHLY_IMAGE_UPLOAD_LIMIT,
+    source: 'provisional-default',
+    updatedAt: null,
+  };
+  const row = await db.prepare('SELECT value_json, updated_at FROM app_kv WHERE key = ? LIMIT 1')
+    .bind(SUBSCRIPTION_QUOTAS_KV_KEY)
+    .first<{ value_json: string; updated_at: string }>();
+  if (!row) return fallback;
+  try {
+    const value = JSON.parse(row.value_json) as { monthlyRequestsLimit?: unknown; monthlyImageUploadLimit?: unknown };
+    const requests = value.monthlyRequestsLimit;
+    const uploads = value.monthlyImageUploadLimit;
+    if (!Number.isSafeInteger(requests) || Number(requests) < 1 || Number(requests) > 1_000_000 ||
+        !Number.isSafeInteger(uploads) || Number(uploads) < 0 || Number(uploads) > 10_000) {
+      console.error('Stored Acropin subscription quota settings are invalid; using provisional defaults.');
+      return fallback;
+    }
+    return {
+      monthlyRequestsLimit: Number(requests),
+      monthlyImageUploadLimit: Number(uploads),
+      source: 'admin-configured',
+      updatedAt: row.updated_at || null,
+    };
+  } catch {
+    console.error('Stored Acropin subscription quota settings are malformed; using provisional defaults.');
+    return fallback;
+  }
+}
+
 async function writeKvJson<T>(env: DashboardEnv, key: string, value: T): Promise<void> {
   const now = new Date().toISOString();
   await env.DB.prepare(
