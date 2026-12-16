@@ -121,7 +121,6 @@ function isLibraryOwner(profile: StoredContributorProfile | undefined): boolean 
   return Boolean(
     profile &&
     profile.id.startsWith('google_') &&
-    profile.accessStatus === 'active' &&
     profile.email &&
     safeEqual(profile.email.trim().toLowerCase(), LIBRARY_OWNER_EMAIL)
   );
