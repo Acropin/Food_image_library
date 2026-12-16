@@ -230,6 +230,14 @@ async function reserveCustomerUsage(
   return result.meta.changes === 1;
 }
 
+async function releaseCustomerImageUpload(db: D1Database, subscription: AcropinSubscriptionRow) {
+  const { start } = subscriptionUsageWindow(subscription);
+  await db.prepare(`UPDATE customer_usage SET custom_image_upload_count = CASE
+    WHEN custom_image_upload_count > 0 THEN custom_image_upload_count - 1 ELSE 0 END,
+    updated_at = ? WHERE owner_id = ? AND period_start = ?`)
+    .bind(new Date().toISOString(), subscription.owner_id, start).run();
+}
+
 async function readCustomerUsage(db: D1Database, subscription: AcropinSubscriptionRow) {
   const { start, end } = subscriptionUsageWindow(subscription);
   const row = await db.prepare(`SELECT api_request_count, custom_image_upload_count
