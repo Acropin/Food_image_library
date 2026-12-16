@@ -2460,8 +2460,12 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
             amount_paise = excluded.amount_paise,
             currency = excluded.currency,
             status = CASE
-              WHEN excluded.status IN ('captured', 'refunded', 'failed') THEN excluded.status
+              WHEN acropin_subscription_payments.status IN ('refunded', 'partially_refunded')
+                THEN acropin_subscription_payments.status
               WHEN acropin_subscription_payments.status = 'captured' THEN 'captured'
+              WHEN excluded.status = 'captured' THEN 'captured'
+              WHEN acropin_subscription_payments.status = 'failed' AND excluded.status = 'authorized'
+                THEN 'failed'
               ELSE excluded.status
             END,
             paid_at = COALESCE(excluded.paid_at, acropin_subscription_payments.paid_at)`)
