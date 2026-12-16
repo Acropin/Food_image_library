@@ -69,6 +69,8 @@ const OAUTH_STATE_COOKIE = 'acropin_github_oauth_state';
 const GOOGLE_OAUTH_STATE_COOKIE = 'acropin_google_oauth_state';
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
 const LIBRARY_OWNER_EMAIL = 'manish.rathaur.dev@gmail.com';
+const LIBRARY_OWNER_GITHUB_LOGIN = 'Rawdyrathaur';
+const LIBRARY_OWNER_GITHUB_ID = '116822525';
 
 const TARGETS_KV_KEY = 'app-data/dataset-targets.json';
 const RESTAURANTS_KV_KEY = 'app-data/restaurants.json';
@@ -118,12 +120,19 @@ function sessionSecret(env: DashboardEnv): string {
 type StoredContributorProfile = ContributorProfile & { email?: string };
 
 function isLibraryOwner(profile: StoredContributorProfile | undefined): boolean {
-  return Boolean(
-    profile &&
+  if (!profile) return false;
+
+  const isGoogleOwner =
     profile.id.startsWith('google_') &&
-    profile.email &&
-    safeEqual(profile.email.trim().toLowerCase(), LIBRARY_OWNER_EMAIL)
-  );
+    typeof profile.email === 'string' &&
+    safeEqual(profile.email.trim().toLowerCase(), LIBRARY_OWNER_EMAIL);
+
+  const isGitHubOwner =
+    profile.id === `github_${LIBRARY_OWNER_GITHUB_ID}` &&
+    profile.githubId === LIBRARY_OWNER_GITHUB_ID &&
+    safeEqual(profile.login.toLowerCase(), LIBRARY_OWNER_GITHUB_LOGIN.toLowerCase());
+
+  return isGoogleOwner || isGitHubOwner;
 }
 
 function countUserContributions(profile: StoredContributorProfile, catalog: ImageAsset[]): number {
