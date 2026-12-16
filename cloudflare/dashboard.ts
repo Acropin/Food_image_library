@@ -2015,7 +2015,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       if (previous?.status === 'processed') return json({ received: true, duplicate: true });
       const previousAge = previous ? Date.now() - Date.parse(previous.received_at) : Number.POSITIVE_INFINITY;
       if (previous?.status === 'processing' && Number.isFinite(previousAge) && previousAge < 120_000) {
-        return json({ received: true, processing: true });
+        // Ask Razorpay to retry rather than acknowledge an event whose first
+        // delivery may still fail after this concurrent duplicate returns.
+        return json({ received: true, processing: true, retry: true }, 503);
       }
       if (previous?.status === 'failed' || previous?.status === 'processing') {
         await env.DB.prepare(`UPDATE acropin_razorpay_webhook_events SET status = 'processing', received_at = ?, processed_at = NULL WHERE event_key = ? AND status IN ('failed', 'processing')`)
