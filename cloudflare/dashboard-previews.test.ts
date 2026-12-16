@@ -68,6 +68,7 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
     '0008_dashboard_upload_limits.sql',
     '0009_dashboard_dish_claims.sql',
     '0010_saas_subscriptions_api.sql',
+    '0011_subscription_refunds.sql',
   ]) {
     sqlite.exec(readFileSync(new URL('./migrations/' + filename, import.meta.url), 'utf8'));
   }
