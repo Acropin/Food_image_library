@@ -13,7 +13,9 @@ export interface ImageCacheEnv {
 }
 
 export const LEGACY_CACHE = 'public, max-age=300, stale-while-revalidate=60';
-export const BROWSER_CACHE = 'public, max-age=300';
+// Public previews use content-versioned immutable R2 keys. Long browser and
+// edge caching removes repeat Worker/D1/Images work; revocation purges the URL.
+export const BROWSER_CACHE = 'public, max-age=31536000, immutable';
 const CDN_CACHE = 'public, max-age=86400';
 
 export function isPublicImage(asset: DashboardAsset) {
