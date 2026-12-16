@@ -28,8 +28,8 @@ import type {
 import { downloadDashboardImage, ImageInputError, MAX_UPLOAD_BYTES, readLimited } from './dashboard-image-input';
 import { requestImageProcessing } from './dashboard-processor';
 
-import { assetById, changeAssetStatus, claimAssetDeletion, expiredAssets, findAsset, finishAssetDeletion,
-  listAssets, listAssetsByStatus, saveAsset, setAssetPreview } from './dashboard-assets';
+import { assetById, changeAssetStatus, claimAssetDeletion, countContributionsByProfile, expiredAssets, findAsset, finishAssetDeletion,
+  listAssets, listAssetsByStatus, saveAsset, setAssetPreview, type DashboardAsset } from './dashboard-assets';
 
 import { normalizeMenuInput } from '../src/lib/import/menu-input';
 import { menuPhotos } from './dashboard-assets';
@@ -133,12 +133,6 @@ function isLibraryOwner(profile: StoredContributorProfile | undefined): boolean 
     safeEqual(profile.login.toLowerCase(), LIBRARY_OWNER_GITHUB_LOGIN.toLowerCase());
 
   return isGoogleOwner || isGitHubOwner;
-}
-
-function countUserContributions(profile: StoredContributorProfile, catalog: ImageAsset[]): number {
-  return catalog.filter(
-    (asset) => asset.contributorId === profile.id || (Boolean(profile.githubId) && asset.contributorGitHub === profile.login)
-  ).length;
 }
 
 function publicContributor(profile: ContributorProfile) {
@@ -391,7 +385,7 @@ async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL
 
   if (asset.preview480Key) {
     const external = anonymous && !versioned ? mirrorUrl(env, asset) : undefined;
-    if (external && await env.PUBLIC_PREVIEWS?.head(new URL(external).pathname.slice(1))) {
+    if (external) {
       return new Response(null, { status: 302, headers: { Location: external, 'Cache-Control': LEGACY_CACHE, Vary: 'Cookie, Authorization' } });
     }
     const object = await env.FOOD_ASSETS.get(asset.preview480Key);
@@ -447,8 +441,10 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   if (pathname === '/api/auth/status' && method === 'GET') {
     const contributor = await getSessionContributor(request, env);
     const adminAuthenticated = isLibraryOwner(contributor);
-    const catalog = contributor && !adminAuthenticated ? await listAssets(env.DB) : [];
-    const contributionCount = contributor && !adminAuthenticated ? countUserContributions(contributor, catalog) : 0;
+    const contributionCounts = contributor && !adminAuthenticated
+      ? await countContributionsByProfile(env.DB, [contributor])
+      : new Map<string, number>();
+    const contributionCount = contributor ? (contributionCounts.get(contributor.id) ?? 0) : 0;
     const github = getGitHubConfig(env, url);
     const google = getGoogleConfig(env, url);
     return json(
@@ -668,7 +664,11 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     if (url.searchParams.get('view') === 'menu') {
       const search = (url.searchParams.get('search') || '').trim().slice(0, 120).toLowerCase();
       const assets = await menuPhotos(env.DB, search);
-      return json({ assets, count: assets.length }, 200, { 'Cache-Control': 'private, no-store' });
+      const publicAssets = assets.map((asset) => ({
+        ...asset,
+        publicUrl: mirrorUrl(env, asset as unknown as Parameters<typeof mirrorUrl>[1]) ?? asset.publicUrl,
+      }));
+      return json({ assets: publicAssets, count: publicAssets.length }, 200, { 'Cache-Control': 'private, no-store' });
     }
     let readAccess: ImageRequestAccess | undefined;
     const profile = await getSessionContributor(request, env);
@@ -689,7 +689,11 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       return true;
     });
     const visible = status === 'approved' ? uniqueAssetsByDish(filtered) : filtered;
-    return json({ assets: visible, count: visible.length }, 200, { 'Cache-Control': 'private, no-store' });
+    const responseAssets = visible.map((asset) => ({
+      ...asset,
+      publicUrl: mirrorUrl(env, asset) ?? asset.publicUrl,
+    }));
+    return json({ assets: responseAssets, count: responseAssets.length }, 200, { 'Cache-Control': 'private, no-store' });
   }
 
   // Require auth for all remaining /api/* routes
@@ -700,12 +704,10 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   // Admin contributors (only users who have actually made at least 1 contribution)
   if (pathname === '/api/admin/contributors' && method === 'GET') {
     if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
-    const [allContributors, catalog] = await Promise.all([
-      listContributors(env),
-      listAssets(env.DB),
-    ]);
+    const allContributors = await listContributors(env);
+    const contributionCounts = await countContributionsByProfile(env.DB, allContributors);
     const actualContributors = allContributors
-      .map((c) => ({ ...publicContributor(c), contributionCount: countUserContributions(c, catalog) }))
+      .map((c) => ({ ...publicContributor(c), contributionCount: contributionCounts.get(c.id) ?? 0 }))
       .filter((c) => c.contributionCount > 0);
     return json({ contributors: actualContributors });
   }
@@ -1084,17 +1086,27 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       listAssetsByStatus(env.DB, 'approved'),
       listAssetsByStatus(env.DB, 'pending_review'),
     ]);
-    const catalog = [...approvedAssets, ...pendingAssets].filter((asset) => canReadImage(asset, access));
-    const approvedSlugs = new Set(approvedAssets.filter((a) => canReadImage(a, access)).map((a) => a.universalName));
-    const pendingSlugs = new Set(pendingAssets.filter((a) => canReadImage(a, access)).map((a) => a.universalName));
+    const visibleApproved = approvedAssets.filter((asset) => canReadImage(asset, access));
+    const visiblePending = pendingAssets.filter((asset) => canReadImage(asset, access));
+    // The D1 status query is already ordered newest-first. One Map pass avoids
+    // repeated O(targets × images) Array.find scans during inventory refresh.
+    const approvedBySlug = new Map<string, DashboardAsset>();
+    for (const asset of visibleApproved) {
+      if (!approvedBySlug.has(asset.universalName)) approvedBySlug.set(asset.universalName, asset);
+    }
+    const pendingBySlug = new Map<string, DashboardAsset>();
+    for (const asset of visiblePending) {
+      if (!pendingBySlug.has(asset.universalName)) pendingBySlug.set(asset.universalName, asset);
+    }
     const rows = targets.map((t) => {
-      const asset = catalog.find((a) => a.universalName === t.universalSlug && a.approvalStatus === 'approved')
-        || catalog.find((a) => a.universalName === t.universalSlug);
-      const status = approvedSlugs.has(t.universalSlug)
-        ? 'approved'
-        : pendingSlugs.has(t.universalSlug)
-          ? 'pending_review'
-          : 'missing';
+      const approved = approvedBySlug.get(t.universalSlug);
+      const pending = pendingBySlug.get(t.universalSlug);
+      const sourceAsset = approved ?? pending;
+      const asset = sourceAsset ? {
+        ...sourceAsset,
+        publicUrl: mirrorUrl(env, sourceAsset) ?? sourceAsset.publicUrl,
+      } : undefined;
+      const status = approved ? 'approved' : pending ? 'pending_review' : 'missing';
       return {
         ...t,
         status,
@@ -1120,8 +1132,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       pendingCount,
       missingCount,
       coveragePercent,
-      approvedImages: catalog.filter((a) => a.approvalStatus === 'approved').length,
-      pendingImages: catalog.filter((a) => a.approvalStatus === 'pending_review').length,
+      approvedImages: visibleApproved.length,
+      pendingImages: visiblePending.length,
     });
   }
 
