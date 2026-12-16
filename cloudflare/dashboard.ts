@@ -115,7 +115,7 @@ function sessionSecret(env: DashboardEnv): string {
   return (env.CONTRIBUTOR_SESSION_SECRET || env.GITHUB_SESSION_SECRET || '').trim();
 }
 
-type StoredContributorProfiletype StoredContributorProfile = ContributorProfile & { email?: string };
+type StoredContributorProfile = ContributorProfile & { email?: string };
 
 function isLibraryOwner(profile: StoredContributorProfile | undefined): boolean {
   return Boolean(
@@ -127,7 +127,7 @@ function isLibraryOwner(profile: StoredContributorProfile | undefined): boolean 
   );
 }
 
-function countUserContributionsfunction countUserContributions(profile: StoredContributorProfile, catalog: ImageAsset[]): number {
+function countUserContributions(profile: StoredContributorProfile, catalog: ImageAsset[]): number {
   return catalog.filter(
     (asset) => asset.contributorId === profile.id || (Boolean(profile.githubId) && asset.contributorGitHub === profile.login)
   ).length;
@@ -307,7 +307,7 @@ function uniqueAssetsByDish(assets: ImageAsset[]): ImageAsset[] {
   return [...unique.values()];
 }
 
-function isAllowedContributorRequestfunction isAllowedContributorRequest(request: Request, pathname: string): boolean {
+function isAllowedContributorRequest(request: Request, pathname: string): boolean {
   const method = request.method.toUpperCase();
   if (
     method === 'GET' &&
@@ -349,7 +349,7 @@ async function resolveAccess(request: Request, env: DashboardEnv): Promise<{ rol
   return json({ error: 'Sign in with the authorized Google owner account or an active contributor account.' }, 401);
 }
 
-async function handleImageDeliveryasync function handleImageDelivery(request: Request, env: DashboardEnv, url: URL,
+async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL,
   access?: ImageRequestAccess, ctx?: ExecutionContext): Promise<Response> {
   const fail = (error: string, status: number) => json({ error }, status, { 'Cache-Control': 'private, no-store' });
   const versioned = /^\/api\/images\/preview\/([a-f0-9]{20})\/([a-zA-Z0-9_-]+)\.webp$/u.exec(url.pathname);
@@ -640,7 +640,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const profile = await getSessionContributor(request, env);
     if (isLibraryOwner(profile)) access = { role: 'admin' };
     else if (profile?.accessStatus === 'active') access = { role: 'contributor', profile };
-    return await handleImageDelivery    return await handleImageDelivery(request, env, url, access, ctx);
+    return await handleImageDelivery(request, env, url, access, ctx);
   }
 
   if (pathname === '/api/contributors/leaderboard' && method === 'GET') {
@@ -666,7 +666,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const profile = await getSessionContributor(request, env);
     if (isLibraryOwner(profile)) readAccess = { role: 'admin' };
     else if (profile?.accessStatus === 'active') readAccess = { role: 'contributor', profile };
-    const status = url.searchParams.get('status')    const status = url.searchParams.get('status') as AssetApprovalStatus | null;
+    const status = url.searchParams.get('status') as AssetApprovalStatus | null;
     const category = url.searchParams.get('category');
     const search = (url.searchParams.get('search') || '').trim().toLowerCase();
     const knownStatuses: AssetApprovalStatus[] = ['pending_review', 'approved', 'rejected', 'revoked'];
@@ -683,8 +683,6 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const visible = status === 'approved' ? uniqueAssetsByDish(filtered) : filtered;
     return json({ assets: visible, count: visible.length }, 200, { 'Cache-Control': 'private, no-store' });
   }
-
-  // Require auth for all remaining /api/* routes  }
 
   // Require auth for all remaining /api/* routes
   const accessOrResponse = await resolveAccess(request, env);
@@ -850,7 +848,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       return json({ error: 'A rejection reason is required.' }, 400);
     }
     if (rejectionReason.length > 500) return json({ error: 'Rejection reason must be 500 characters or fewer.' }, 400);
-    let purgeTask: Awaited<ReturnType<typeof queuePreviewPurge>>;
+    let purgeTask: Awaited<ReturnType<typeof queuePreviewPurge>> = undefined;
     const change = await changeAssetStatus(env.DB, id, body.decision === 'approve' ? 'approved' : 'rejected',
       body.decision === 'reject' ? rejectionReason : undefined, undefined,
       async (previous) => {
@@ -869,14 +867,13 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       if (body.decision === 'approve') await publishDashboardPreview(env, asset);
     };
     if (ctx) ctx.waitUntil(postReviewWork());
+    else await postReviewWork();
     return json({
       success: true,
       asset,
       message: body.decision === 'approve' ? 'Approved and committed to live database.' : 'Submission rejected.',
     });
   }
-
-  const catalogStatusMatch  }
 
   const catalogStatusMatch = /^\/api\/images\/catalog\/([^/]+)\/status$/u.exec(pathname);
   if (catalogStatusMatch && method === 'PATCH') {
@@ -892,7 +889,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const reason = String(body.reason || '').trim();
     if (body.status === 'rejected' && !reason) return json({ error: 'A rejection reason is required.' }, 400);
     if (reason.length > 500) return json({ error: 'Reason must be 500 characters or fewer.' }, 400);
-    let purgeTask: Awaited<ReturnType<typeof queuePreviewPurge>>;
+    let purgeTask: Awaited<ReturnType<typeof queuePreviewPurge>> = undefined;
     const change = await changeAssetStatus(env.DB, id, body.status, reason || undefined, body.visibility,
       async (previous) => {
         purgeTask = await queuePreviewPurge(env, url.origin, previous);
@@ -910,10 +907,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       await publishDashboardPreview(env, asset);
     };
     if (ctx) ctx.waitUntil(postStatusWork());
+    else await postStatusWork();
     return json({ asset });
   }
-
-  // Upload & ML inspect  }
 
   // Upload & ML inspect
   if (pathname === '/api/ml/inspect' && method === 'POST') {
@@ -1064,6 +1060,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         console.error('Could not finalize dish claim:', error);
       });
       if (ctx) ctx.waitUntil(publishDashboardPreview(env, record));
+      else await publishDashboardPreview(env, record);
       return json({ success: true, asset: record });
     } catch (error) {
       if (error instanceof ImageInputError) return json({ error: error.message }, error.status);
