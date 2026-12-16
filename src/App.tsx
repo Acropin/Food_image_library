@@ -862,6 +862,19 @@ export default function App() {
     }
   };
 
+  const handleResumeSubscription = async () => {
+    setCheckoutNotice(null);
+    try {
+      const response = await apiFetch('/api/restaurant/subscription/resume', { method: 'POST' });
+      const result = await response.json().catch(() => ({})) as { error?: string; status?: string };
+      if (!response.ok) throw new Error(result.error || 'Could not resume the subscription.');
+      setCheckoutNotice({ type: 'success', text: 'Your subscription resume request was accepted by Razorpay.' });
+      await fetchBilling();
+    } catch (error) {
+      setCheckoutNotice({ type: 'error', text: error instanceof Error ? error.message : 'Subscription resume failed.' });
+    }
+  };
+
   const handleAddDomain = async () => {
     const domain = domainInput.trim();
     if (!domain) return;
@@ -1355,14 +1368,25 @@ export default function App() {
                   <p className="mt-1 text-xs leading-relaxed text-slate-400">
                     Complete Razorpay authorization. API access and API-key creation become available only after Acropin receives and verifies the subscription activation event.
                   </p>
-                  <button
-                    type="button"
-                    disabled={checkoutBusy !== null || !billingInfo?.razorpayConfigured}
-                    onClick={() => void handleSelectPlan()}
-                    className="mt-4 inline-flex min-h-11 items-center justify-center rounded-xl bg-amber-500 px-5 py-2.5 text-sm font-bold text-slate-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {checkoutBusy ? 'Opening secure checkout…' : 'Subscribe · ₹199 first month'}
-                  </button>
+                  {billingInfo?.subscription?.status === 'paused' ? (
+                    <button
+                      type="button"
+                      disabled={!billingInfo?.razorpayConfigured}
+                      onClick={() => void handleResumeSubscription()}
+                      className="mt-4 inline-flex min-h-11 items-center justify-center rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-bold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      Resume subscription
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={checkoutBusy !== null || !billingInfo?.razorpayConfigured}
+                      onClick={() => void handleSelectPlan()}
+                      className="mt-4 inline-flex min-h-11 items-center justify-center rounded-xl bg-amber-500 px-5 py-2.5 text-sm font-bold text-slate-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {checkoutBusy ? 'Opening secure checkout…' : 'Subscribe · ₹199 first month'}
+                    </button>
+                  )}
                   {!billingInfo?.razorpayConfigured && (
                     <p className="mt-2 text-[11px] text-rose-300">Razorpay is not configured on the production Worker yet.</p>
                   )}
