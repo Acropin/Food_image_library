@@ -1635,7 +1635,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       FROM customer_domains WHERE owner_id = ? ORDER BY created_at DESC`)
       .bind(ownerId).all();
     const payments = subscription
-      ? await env.DB.prepare(`SELECT razorpay_payment_id, amount_paise, currency, status, paid_at, created_at
+      ? await env.DB.prepare(`SELECT razorpay_payment_id, amount_paise, amount_refunded_paise, refund_status,
+                 currency, status, paid_at, created_at
           FROM acropin_subscription_payments
           WHERE owner_id = ? AND razorpay_subscription_id = ?
           ORDER BY COALESCE(paid_at, 0) DESC, created_at DESC LIMIT 12`)
