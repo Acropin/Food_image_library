@@ -763,8 +763,6 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       mode: await isPrebuiltOnly(env.DB) ? 'prebuilt' : 'legacy',
       approvedMissingMetadata: await approvedMissingMetadata(env.DB),
       processorConfigured: typeof env.IMAGES?.input === 'function' && typeof env.IMAGES?.info === 'function',
-      purgeConfigured: Boolean(env.IMAGE_CACHE_ZONE_ID && env.IMAGE_CACHE_PURGE_TOKEN),
-      queuedPurges: await env.DB.prepare('SELECT count(*) AS total FROM dashboard_preview_purges').first<number>('total'),
     }, 200, { 'Cache-Control': 'private, no-store' });
   }
 
