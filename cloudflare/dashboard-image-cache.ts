@@ -36,22 +36,48 @@ export function previewCacheTag(assetId: string) {
   return 'food-image-' + encodeURIComponent(assetId);
 }
 
+type WorkerCachePurgeResult = { success: boolean; errors?: unknown[] };
 type WorkerCachePurger = {
-  purge(options: { tags: string[] }): Promise<{ success: boolean; errors?: unknown[] }>;
+  purge(options: { tags: string[] }): Promise<WorkerCachePurgeResult>;
+  invalidate?(options: { tags: string[] }): Promise<WorkerCachePurgeResult>;
 };
 
 /**
  * Purges every cached public preview response for one image. Workers Cache
- * invalidation is global and does not require a zone API token or a separate
- * R2 bucket.
+ * invalidation is scoped to this Worker's fetch entrypoint and needs no zone
+ * API token or separate R2 bucket. If a hard purge fails, marking the entries
+ * stale is a safer fallback: the next request must revalidate with this Worker.
  */
 export async function purgePreviewCache(ctx: ExecutionContext | undefined, asset: Pick<DashboardAsset, 'id'>) {
   const cache = (ctx as (ExecutionContext & { cache?: WorkerCachePurger }) | undefined)?.cache;
-  if (!cache) return;
-  const result = await cache.purge({ tags: [previewCacheTag(asset.id)] });
-  if (!result.success) {
-    throw new Error('Cloudflare Worker image cache purge failed: ' + JSON.stringify(result.errors ?? []));
+  if (!cache) {
+    throw new Error('Workers Cache is unavailable; refusing to complete an image visibility change without cache invalidation.');
   }
+
+  const tags = [previewCacheTag(asset.id)];
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const result = await cache.purge({ tags });
+      if (result.success) return;
+      lastError = result.errors ?? new Error('Cloudflare cache purge returned success=false.');
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  if (cache.invalidate) {
+    try {
+      const result = await cache.invalidate({ tags });
+      if (result.success) return;
+      lastError = result.errors ?? new Error('Cloudflare cache invalidation returned success=false.');
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  const detail = lastError instanceof Error ? lastError.message : JSON.stringify(lastError ?? []);
+  throw new Error('Cloudflare Worker image cache purge/invalidation failed: ' + detail);
 }
 
 export function previewHeaders(asset: DashboardAsset, versioned: boolean, anonymous: boolean) {
