@@ -161,6 +161,7 @@ export default function App() {
   // Inventory Table state
   const [datasetData, setDatasetData] = useState<DatasetResponse | null>(null);
   const [isLoadingDataset, setIsLoadingDataset] = useState<boolean>(false);
+  const lastDatasetFocusRefresh = useRef(0);
   const selectedTarget = (datasetData?.rows ?? []).find((row) => row.id === selectedTargetId);
   const dishTitle = selectedTarget?.name ?? customDishName.trim();
   const universalSlug = selectedTarget?.universalSlug ?? (dishTitle ? dishTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') : '');
@@ -335,19 +336,22 @@ export default function App() {
     }
   }, []);
 
-  // Keep already-open contributor inventories in sync with owner imports.
+  // No periodic polling: refresh only when the user returns to the inventory.
+  // Focus + visibility can fire together, so throttle them into one request.
   useEffect(() => {
     if (accessState !== 'authenticated' || activeTab !== 'inventory') return;
 
     const refreshWhenVisible = () => {
-      if (document.visibilityState === 'visible') void fetchDataset();
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastDatasetFocusRefresh.current < 2_000) return;
+      lastDatasetFocusRefresh.current = now;
+      void fetchDataset();
     };
-    const timer = window.setInterval(refreshWhenVisible, 30_000);
     window.addEventListener('focus', refreshWhenVisible);
     document.addEventListener('visibilitychange', refreshWhenVisible);
 
     return () => {
-      window.clearInterval(timer);
       window.removeEventListener('focus', refreshWhenVisible);
       document.removeEventListener('visibilitychange', refreshWhenVisible);
     };

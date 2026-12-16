@@ -13,10 +13,12 @@ export interface ImageCacheEnv {
 }
 
 export const LEGACY_CACHE = 'public, max-age=300, stale-while-revalidate=60';
-export const BROWSER_CACHE = 'public, max-age=300';
+// Public previews use content-versioned immutable R2 keys. Long browser and
+// edge caching removes repeat Worker/D1/Images work; revocation purges the URL.
+export const BROWSER_CACHE = 'public, max-age=31536000, immutable';
 const CDN_CACHE = 'public, max-age=86400';
 
-export function isPublicImage(asset: DashboardAsset) {
+export function isPublicImage(asset: Pick<DashboardAsset, 'approvalStatus' | 'visibility'>) {
   return asset.approvalStatus === 'approved' && (asset.visibility ?? 'public') === 'public';
 }
 export function canReadImage(asset: DashboardAsset, access?: ImageRequestAccess) {
@@ -29,7 +31,10 @@ export function isAnonymousImageRequest(request: Request) {
 export function edgeCache(): Cache | undefined {
   return (globalThis.caches as (CacheStorage & { default?: Cache }) | undefined)?.default;
 }
-export function previewVersion(asset: DashboardAsset) {
+export type PreviewAssetIdentity = Pick<DashboardAsset,
+  'id' | 'sha256Hash' | 'preview480Key' | 'updatedAt' | 'approvalStatus' | 'visibility' | 'publicPreviewVersion'>;
+
+export function previewVersion(asset: PreviewAssetIdentity) {
   return createHash('sha256').update(JSON.stringify([
     asset.sha256Hash, asset.preview480Key, asset.updatedAt, asset.approvalStatus, asset.visibility,
   ])).digest('hex').slice(0, 20);
@@ -46,17 +51,19 @@ function mirrorSettings(env: ImageCacheEnv) {
   }
   return { bucket: env.PUBLIC_PREVIEWS, origin: origin.origin };
 }
-function mirrorKey(asset: DashboardAsset) {
+function mirrorKey(asset: PreviewAssetIdentity) {
   return 'previews/' + previewVersion(asset) + '/' + encodeURIComponent(asset.id) + '.webp';
 }
-export function mirrorUrl(env: ImageCacheEnv, asset: DashboardAsset) {
+export function mirrorUrl(env: ImageCacheEnv, asset: PreviewAssetIdentity) {
   const mirror = mirrorSettings(env);
-  return mirror ? new URL('/' + mirrorKey(asset), mirror.origin).href : undefined;
+  if (!mirror || !isPublicImage(asset) || asset.publicPreviewVersion !== previewVersion(asset)) return undefined;
+  return new URL('/' + mirrorKey(asset), mirror.origin).href;
 }
 
 export async function publishPreview(env: ImageCacheEnv, asset: DashboardAsset, getCurrent: () => Promise<DashboardAsset | undefined>) {
   const mirror = mirrorSettings(env);
   if (!mirror || !asset.preview480Key || !isPublicImage(asset)) return;
+  if (asset.publicPreviewVersion === previewVersion(asset)) return;
   const key = mirrorKey(asset);
   const stillCurrent = async () => {
     const current = await getCurrent();
@@ -66,8 +73,19 @@ export async function publishPreview(env: ImageCacheEnv, asset: DashboardAsset, 
   if (!preview || !await stillCurrent()) return;
   await mirror.bucket.put(key, preview.body, { httpMetadata: { contentType: 'image/webp', cacheControl: BROWSER_CACHE } });
   if (!await stillCurrent()) {
-    await purgePreview(env, await queuePreviewPurge(env, env.IMAGE_PUBLIC_ORIGIN || mirror.origin, asset));
+    await mirror.bucket.delete(key);
+    return;
   }
+
+  // Mark the immutable CDN copy only after the R2 write succeeds and the
+  // D1 record is still the same approved/public version. Readers can then
+  // return the R2 URL directly without an R2 HEAD or a Worker redirect.
+  const marked = await env.DB.prepare(`UPDATE dashboard_assets
+    SET data = json_set(data, '$.publicPreviewVersion', ?)
+    WHERE id = ? AND deleting = 0 AND status = 'approved'
+      AND coalesce(visibility, 'public') = 'public' AND updated_at = ?`)
+    .bind(previewVersion(asset), asset.id, asset.updatedAt).run();
+  if (marked.meta.changes !== 1) await mirror.bucket.delete(key);
 }
 
 interface Purge { version_url: string; legacy_url: string; mirror_url: string | null; mirror_key: string | null }

@@ -284,3 +284,38 @@ Local checks exercised the cutover refusal with a missing R2 object, the
 approved-metadata gate, mode rollback, and mocked revocation. The operator
 must still measure CDN revocation time and verify Cloudflare settings, quotas,
 bindings, live redirects, header policy, and purge privileges.
+
+## Free-tier CDN-first delivery
+
+Public, approved image previews are copied from the private `acropin-food-images`
+bucket to the separate public `acropin-food-public-previews` bucket. Only
+versioned 480px WebP derivatives are mirrored; source masters and private or
+pending uploads remain in the private bucket.
+
+The Worker returns a direct URL on `https://images.acropin.com` only after the
+public object write succeeds and the D1 `publicPreviewVersion` marker matches
+the current asset version. Public preview URLs are immutable and cached for one
+year. Approval/revocation changes use the queued Cloudflare cache purge path.
+
+### One-time Cloudflare setup
+
+1. Create the R2 bucket `acropin-food-public-previews` in Standard storage.
+2. In that bucket's Settings, connect the custom domain `images.acropin.com`.
+   Do not enable the `r2.dev` development URL for production.
+3. Configure a zone-scoped API token with Cache Purge permission for the
+   `acropin.com` zone. Store the token as the Worker secret
+   `IMAGE_CACHE_PURGE_TOKEN`; store the zone ID as `IMAGE_CACHE_ZONE_ID`.
+4. Deploy with the `PUBLIC_PREVIEWS` R2 binding and
+   `PUBLIC_PREVIEW_ORIGIN=https://images.acropin.com`.
+5. Apply migration `0010_contributor_lookup_indexes.sql` before deploying
+   the Worker version that uses the new contributor lookup columns.
+
+The scheduled Worker trigger retries queued invalidations and mirrors up to five
+older approved previews per run. Newly approved images are mirrored immediately
+in the review background task. The public bucket must contain only approved
+public derivatives; never copy masters, private assets, or pending submissions.
+
+If the public-preview bucket or purge credentials are not configured, the
+application safely falls back to its existing Worker image route. This fallback
+preserves functionality but does not provide the Worker-request savings of the
+CDN path.
