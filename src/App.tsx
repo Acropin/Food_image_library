@@ -691,12 +691,9 @@ export default function App() {
     if (accessState !== 'authenticated') return;
     try {
       const res = await apiFetch('/api/restaurant/billing', { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        setBillingInfo(data);
-      }
+      if (res.ok) setBillingInfo(await res.json() as CustomerBillingInfo);
     } catch {
-      // Ignore transient billing fetch errors.
+      // Ignore transient billing fetch errors; the next dashboard visit retries.
     }
   }, [accessState]);
 
@@ -720,120 +717,203 @@ export default function App() {
     });
   };
 
-  const handleSelectPlan = async (plan: 'free' | 'monthly' | 'yearly') => {
+  const handleSelectPlan = async () => {
     setCheckoutNotice(null);
     if (accessState !== 'authenticated') {
-      setSignInModalMessage('Sign in with Google first to activate your Restaurant API key or subscribe.');
+      setSignInModalMessage('Sign in with Google to start your Acropin subscription.');
       setShowSignInModal(true);
       return;
     }
 
-    setCheckoutBusy(plan);
+    setCheckoutBusy('monthly');
     try {
-      if (plan === 'free') {
-        const res = await apiFetch('/api/restaurant/api-key/free', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ rotate: false }),
-        });
-        const data = await res.json().catch(() => ({})) as { apiKey?: string | null; billing?: typeof billingInfo extends { billing: infer B } | null ? B : never; error?: string };
-        if (!res.ok) throw new Error(data.error || 'Could not generate Free Tier API key.');
-        if (data.apiKey) setIssuedApiKey(data.apiKey);
-        if (data.billing) {
-          setBillingInfo((prev) => ({ razorpayConfigured: prev?.razorpayConfigured ?? false, billing: data.billing! }));
-        }
-        setCheckoutNotice({
-          type: 'success',
-          text: data.apiKey
-            ? 'Free Tier API key generated! Copy and save it below.'
-            : `Your Free Tier API key (${data.billing?.keyPrefix || 'active'}) is already active.`,
-        });
-        return;
-      }
-
-      const orderRes = await apiFetch('/api/restaurant/checkout/order', {
+      const createRes = await apiFetch('/api/restaurant/subscription/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ plan }),
+        body: JSON.stringify({ plan: 'monthly' }),
       });
-      const orderData = await orderRes.json().catch(() => ({})) as {
-        orderId?: string;
-        amount?: number;
-        currency?: string;
+      const createData = await createRes.json().catch(() => ({})) as {
+        subscriptionId?: string;
         keyId?: string;
-        prefill?: { name?: string; email?: string };
-        code?: string;
+        firstMonthInr?: number;
+        recurringInr?: number;
         error?: string;
+        code?: string;
       };
-      if (!orderRes.ok) {
-        if (orderData.code === 'RAZORPAY_NOT_CONFIGURED') {
-          throw new Error('Razorpay keys (RAZORPAY_KEY_ID & RAZORPAY_KEY_SECRET) are not uploaded to Cloudflare Worker yet.');
+      if (!createRes.ok || !createData.subscriptionId || !createData.keyId) {
+        if (createData.code === 'RAZORPAY_NOT_CONFIGURED') {
+          throw new Error('Razorpay API credentials are not configured on the Acropin Worker.');
         }
-        throw new Error(orderData.error || 'Could not start Razorpay checkout.');
+        throw new Error(createData.error || 'Could not create your Razorpay subscription.');
       }
 
       const loaded = await loadRazorpayScript();
-      if (!loaded) {
-        throw new Error('Could not load Razorpay Checkout script. Check your network and try again.');
-      }
+      if (!loaded) throw new Error('Could not load Razorpay Checkout. Check your connection and try again.');
 
       const RazorpayCtor = (window as unknown as {
         Razorpay: new (options: Record<string, unknown>) => { open: () => void };
       }).Razorpay;
-
-      const rzp = new RazorpayCtor({
-        key: orderData.keyId,
-        amount: orderData.amount,
-        currency: orderData.currency || 'INR',
-        name: 'Acropin Food Image API',
-        description: plan === 'yearly' ? 'Yearly Pro Plan (₹1,999/year)' : 'Monthly Pro Plan (₹199/month)',
-        order_id: orderData.orderId,
-        prefill: orderData.prefill,
-        theme: { color: plan === 'yearly' ? '#10b981' : '#f59e0b' },
+      const checkout = new RazorpayCtor({
+        key: createData.keyId,
+        subscription_id: createData.subscriptionId,
+        name: 'Acropin Food Image Library',
+        description: '₹199 for the first month, then ₹99/month',
+        prefill: {
+          name: currentContributor?.name || currentContributor?.login || '',
+        },
+        theme: { color: '#d97706' },
         handler: async (response: {
-          razorpay_order_id: string;
           razorpay_payment_id: string;
+          razorpay_subscription_id: string;
           razorpay_signature: string;
         }) => {
           try {
-            const verifyRes = await apiFetch('/api/restaurant/checkout/verify', {
+            const verifyRes = await apiFetch('/api/restaurant/subscription/verify', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ ...response, plan }),
+              body: JSON.stringify(response),
             });
             const verifyData = await verifyRes.json().catch(() => ({})) as {
               verified?: boolean;
-              apiKey?: string | null;
-              billing?: { keyPrefix: string; plan: 'free' | 'monthly' | 'yearly'; subscriptionExpiresAt: number | null; lastPaymentId?: string };
+              status?: string;
+              accessActive?: boolean;
+              message?: string;
               error?: string;
             };
             if (!verifyRes.ok || !verifyData.verified) {
-              throw new Error(verifyData.error || 'Payment verification failed.');
+              throw new Error(verifyData.error || 'Razorpay subscription verification failed.');
             }
-            if (verifyData.apiKey) setIssuedApiKey(verifyData.apiKey);
-            if (verifyData.billing) {
-              setBillingInfo((prev) => ({ razorpayConfigured: prev?.razorpayConfigured ?? true, billing: verifyData.billing! }));
-            }
+            await fetchBilling();
             setCheckoutNotice({
               type: 'success',
-              text: `${plan === 'yearly' ? 'Yearly Pro' : 'Monthly Pro'} activated! Clean unwatermarked WebP/AVIF delivery is now live on your API key.`,
+              text: verifyData.accessActive
+                ? 'Your subscription is active. Generate your API key below.'
+                : 'Payment authorization verified. Razorpay is activating your subscription; refresh the billing status shortly.',
             });
-          } catch (err) {
+          } catch (error) {
             setCheckoutNotice({
               type: 'error',
-              text: err instanceof Error ? err.message : 'Payment verification failed.',
+              text: error instanceof Error ? error.message : 'Subscription verification failed.',
             });
           }
         },
+        modal: {
+          ondismiss: () => {
+            setCheckoutNotice((current) => current || {
+              type: 'error',
+              text: 'Checkout was closed before authorization completed. You can resume from this page.',
+            });
+            void fetchBilling();
+          },
+        },
       });
-      rzp.open();
-    } catch (err) {
+      checkout.open();
+    } catch (error) {
       setCheckoutNotice({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Unable to process plan selection.',
+        text: error instanceof Error ? error.message : 'Unable to start subscription checkout.',
       });
     } finally {
       setCheckoutBusy(null);
+    }
+  };
+
+  const handleGenerateApiKey = async (rotate = false) => {
+    setCheckoutNotice(null);
+    try {
+      const response = await apiFetch('/api/restaurant/api-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rotate }),
+      });
+      const result = await response.json().catch(() => ({})) as {
+        apiKey?: string;
+        keyPrefix?: string;
+        message?: string;
+        error?: string;
+      };
+      if (!response.ok || !result.apiKey) {
+        throw new Error(result.error || result.message || 'Could not generate the API key.');
+      }
+      setIssuedApiKey(result.apiKey);
+      setCheckoutNotice({
+        type: 'success',
+        text: 'API key generated. Copy it now; the full key is shown only once.',
+      });
+      await fetchBilling();
+    } catch (error) {
+      setCheckoutNotice({
+        type: 'error',
+        text: error instanceof Error ? error.message : 'Could not generate your API key.',
+      });
+    }
+  };
+
+  const handleCancelSubscription = async () => {
+    if (!confirm('Cancel automatic renewal? Your access will remain active until the current paid billing period ends.')) return;
+    try {
+      const response = await apiFetch('/api/restaurant/subscription/cancel', { method: 'POST' });
+      const result = await response.json().catch(() => ({})) as { error?: string; success?: boolean };
+      if (!response.ok) throw new Error(result.error || 'Could not schedule subscription cancellation.');
+      setCheckoutNotice({ type: 'success', text: 'Automatic renewal has been scheduled to stop at the end of this billing period.' });
+      await fetchBilling();
+    } catch (error) {
+      setCheckoutNotice({ type: 'error', text: error instanceof Error ? error.message : 'Subscription cancellation failed.' });
+    }
+  };
+
+  const handleAddDomain = async () => {
+    const domain = domainInput.trim();
+    if (!domain) return;
+    setDomainBusy(true);
+    setDomainNotice(null);
+    try {
+      const response = await apiFetch('/api/restaurant/domains', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ domain }),
+      });
+      const result = await response.json().catch(() => ({})) as {
+        domain?: { id: string; hostname: string; verification_token: string; verified_at: string | null };
+        dnsRecord?: { type: string; name: string; value: string };
+        error?: string;
+      };
+      if (!response.ok || !result.domain || !result.dnsRecord) throw new Error(result.error || 'Could not register this domain.');
+      setDomainInput('');
+      setDomainNotice(`Add a DNS TXT record: ${result.dnsRecord.name} = ${result.dnsRecord.value}`);
+      await fetchBilling();
+    } catch (error) {
+      setDomainNotice(error instanceof Error ? error.message : 'Domain registration failed.');
+    } finally {
+      setDomainBusy(false);
+    }
+  };
+
+  const handleVerifyDomain = async (id: string) => {
+    setDomainBusy(true);
+    setDomainNotice(null);
+    try {
+      const response = await apiFetch(`/api/restaurant/domains/${encodeURIComponent(id)}/verify`, { method: 'POST' });
+      const result = await response.json().catch(() => ({})) as { verified?: boolean; hostname?: string; error?: string };
+      if (!response.ok || !result.verified) throw new Error(result.error || 'Domain verification failed.');
+      setDomainNotice(`${result.hostname} is verified and can now receive signed image URLs.`);
+      await fetchBilling();
+    } catch (error) {
+      setDomainNotice(error instanceof Error ? error.message : 'Domain verification failed.');
+    } finally {
+      setDomainBusy(false);
+    }
+  };
+
+  const handleDeleteDomain = async (id: string) => {
+    if (!confirm('Remove this verified domain? Existing image links from it will stop working.')) return;
+    try {
+      const response = await apiFetch(`/api/restaurant/domains/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const result = await response.json().catch(() => ({})) as { error?: string };
+      if (!response.ok) throw new Error(result.error || 'Could not remove the domain.');
+      await fetchBilling();
+    } catch (error) {
+      setDomainNotice(error instanceof Error ? error.message : 'Could not remove the domain.');
     }
   };
 
