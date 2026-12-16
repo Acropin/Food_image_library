@@ -1453,7 +1453,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
 
   type PaymentClaim =
     | { status: 'claimed'; key: string; valueJson: string }
-    | { status: 'completed' | 'busy' | 'conflict' };
+    | { status: 'completed' }
+    | { status: 'busy' }
+    | { status: 'conflict' };
 
   async function claimRazorpayPayment(
     db: D1Database,
