@@ -1,5 +1,10 @@
 -- Track full and partial refunds for Razorpay subscription payments.
 -- Additive only: existing subscription and payment records remain intact.
+-- Preserve whether each subscription inherited provisional or administrator-configured quotas.
+ALTER TABLE acropin_subscriptions
+  ADD COLUMN quota_source TEXT NOT NULL DEFAULT 'provisional-default'
+  CHECK (quota_source IN ('provisional-default', 'admin-configured'));
+
 ALTER TABLE acropin_subscription_payments
   ADD COLUMN amount_refunded_paise INTEGER NOT NULL DEFAULT 0 CHECK (amount_refunded_paise >= 0);
 
