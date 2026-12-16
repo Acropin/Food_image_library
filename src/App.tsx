@@ -129,6 +129,8 @@ interface CustomerSubscriptionView {
 interface CustomerPaymentView {
   razorpay_payment_id: string;
   amount_paise: number;
+  amount_refunded_paise: number;
+  refund_status: 'partial' | 'full' | null;
   currency: string;
   status: string;
   paid_at: number | null;
@@ -142,6 +144,7 @@ interface CustomerBillingInfo {
     recurringInr: number;
     apiRequestsPerCycle: number;
     customImageUploadsPerCycle: number;
+    quotaSource: 'subscription' | 'provisional-default' | 'admin-configured';
   };
   subscription: CustomerSubscriptionView | null;
   subscriptionActive: boolean;
@@ -257,6 +260,15 @@ export default function App() {
   const [adminSubscriptionsMode, setAdminSubscriptionsMode] = useState<'test' | 'live'>('test');
   const [adminSubscriptionsLoading, setAdminSubscriptionsLoading] = useState(false);
   const [adminSubscriptionsError, setAdminSubscriptionsError] = useState<string | null>(null);
+  const [adminQuotaSettings, setAdminQuotaSettings] = useState({
+    monthlyRequestsLimit: 5_000,
+    monthlyImageUploadLimit: 10,
+    source: 'provisional-default' as 'provisional-default' | 'admin-configured',
+    updatedAt: null as string | null,
+  });
+  const [adminQuotaDraft, setAdminQuotaDraft] = useState({ monthlyRequestsLimit: 5_000, monthlyImageUploadLimit: 10 });
+  const [adminQuotaSaving, setAdminQuotaSaving] = useState(false);
+  const [adminQuotaMessage, setAdminQuotaMessage] = useState<string | null>(null);
 
   // Review Queue state
   const [pendingAssets, setPendingAssets] = useState<ImageAsset[]>([]);
