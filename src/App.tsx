@@ -14,6 +14,7 @@ import {
   CheckCircle2,
   AlertCircle,
   Copy,
+  CreditCard,
   ExternalLink,
   Download,
   RefreshCw,
@@ -125,6 +126,15 @@ interface CustomerSubscriptionView {
   total_count: number;
 }
 
+interface CustomerPaymentView {
+  razorpay_payment_id: string;
+  amount_paise: number;
+  currency: string;
+  status: string;
+  paid_at: number | null;
+  created_at: string;
+}
+
 interface CustomerBillingInfo {
   razorpayConfigured: boolean;
   pricing: {
@@ -144,6 +154,39 @@ interface CustomerBillingInfo {
   } | null;
   apiKey: { id: string; prefix: string | null; label: string; createdAt: string } | null;
   domains: Array<{ id: string; hostname: string; verification_token: string; verified_at: string | null; created_at: string }>;
+  payments: CustomerPaymentView[];
+}
+
+interface AdminSubscriptionView {
+  id: string;
+  owner_id: string;
+  razorpay_subscription_id: string;
+  razorpay_mode: 'test' | 'live';
+  status: string;
+  amount_paise: number;
+  upfront_amount_paise: number;
+  current_start: number | null;
+  current_end: number | null;
+  charge_at: number | null;
+  paid_count: number;
+  total_count: number;
+  cancel_at_cycle_end: number;
+  monthly_requests_limit: number;
+  monthly_image_upload_limit: number;
+  last_payment_id: string | null;
+  created_at: string;
+  api_key_prefix: string | null;
+  verified_domain_count: number;
+  api_requests_used: number | null;
+  custom_images_uploaded: number | null;
+  payment_count: number;
+  customer: {
+    id: string;
+    name: string;
+    login: string | null;
+    email: string | null;
+    provider: string;
+  };
 }
 
 export default function App() {
@@ -161,7 +204,7 @@ export default function App() {
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const [roleView, setRoleView] = useState<UserRoleView>('landing');
   const hasAutoRoutedRef = useRef(false);
-  const [activeTab, setActiveTab] = useState<'inventory' | 'processor' | 'queue' | 'assets' | 'contributors' | 'leaderboard' | 'restaurant_plan'>('inventory');
+  const [activeTab, setActiveTab] = useState<'inventory' | 'processor' | 'queue' | 'assets' | 'contributors' | 'leaderboard' | 'restaurant_plan' | 'admin_subscriptions'>('inventory');
   const [inputMode, setInputMode] = useState<'upload' | 'bulk' | 'url'>('upload');
   const [selectionError, setSelectionError] = useState<string | null>(null);
   const [bulkWarning, setBulkWarning] = useState<string | null>(null);
@@ -210,6 +253,10 @@ export default function App() {
   const [domainInput, setDomainInput] = useState('');
   const [domainBusy, setDomainBusy] = useState(false);
   const [domainNotice, setDomainNotice] = useState<string | null>(null);
+  const [adminSubscriptions, setAdminSubscriptions] = useState<AdminSubscriptionView[]>([]);
+  const [adminSubscriptionsMode, setAdminSubscriptionsMode] = useState<'test' | 'live'>('test');
+  const [adminSubscriptionsLoading, setAdminSubscriptionsLoading] = useState(false);
+  const [adminSubscriptionsError, setAdminSubscriptionsError] = useState<string | null>(null);
 
   // Review Queue state
   const [pendingAssets, setPendingAssets] = useState<ImageAsset[]>([]);
@@ -673,6 +720,8 @@ export default function App() {
       setIsAdmin(false);
       setBillingInfo(null);
       setIssuedApiKey(null);
+      setAdminSubscriptions([]);
+      setAdminSubscriptionsError(null);
       setCheckoutNotice(null);
       setAuthNotice(null);
       setDatasetData(null);
@@ -709,6 +758,31 @@ export default function App() {
       void fetchBilling();
     }
   }, [activeTab, accessState, fetchBilling]);
+
+  const fetchAdminSubscriptions = useCallback(async () => {
+    if (!isAdmin) return;
+    setAdminSubscriptionsLoading(true);
+    setAdminSubscriptionsError(null);
+    try {
+      const response = await apiFetch('/api/admin/subscriptions', { cache: 'no-store' });
+      const result = await response.json().catch(() => ({})) as {
+        mode?: 'test' | 'live';
+        subscriptions?: AdminSubscriptionView[];
+        error?: string;
+      };
+      if (!response.ok) throw new Error(result.error || 'Could not load subscription records.');
+      setAdminSubscriptions(result.subscriptions || []);
+      setAdminSubscriptionsMode(result.mode || 'test');
+    } catch (error) {
+      setAdminSubscriptionsError(error instanceof Error ? error.message : 'Could not load subscription records.');
+    } finally {
+      setAdminSubscriptionsLoading(false);
+    }
+  }, [isAdmin]);
+
+  useEffect(() => {
+    if (activeTab === 'admin_subscriptions' && isAdmin) void fetchAdminSubscriptions();
+  }, [activeTab, isAdmin, fetchAdminSubscriptions]);
 
   const loadRazorpayScript = (): Promise<boolean> => {
     if (typeof window !== 'undefined' && (window as unknown as { Razorpay?: unknown }).Razorpay) {
@@ -1244,6 +1318,18 @@ export default function App() {
             )}
             {isAdmin && <button
               type="button"
+              aria-label="Customer subscriptions"
+              title="Customer subscriptions"
+              onClick={() => setActiveTab('admin_subscriptions')}
+              className={`min-h-10 shrink-0 px-3 sm:px-3.5 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors ${
+                activeTab === 'admin_subscriptions' ? 'bg-amber-600 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+              }`}
+            >
+              <CreditCard className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">Subscriptions</span>
+            </button>}
+            {isAdmin && <button
+              type="button"
               aria-label="Contributor access"
               title="Contributor access"
               onClick={() => setActiveTab('contributors')}
@@ -1584,9 +1670,105 @@ export default function App() {
                     ))}
                   </div>
                 </section>
+
+                <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 sm:p-6 space-y-3">
+                  <div>
+                    <h3 className="text-base font-semibold text-white">Payment history</h3>
+                    <p className="mt-1 text-xs text-slate-400">Recent Razorpay subscription charges recorded by Acropin.</p>
+                  </div>
+                  {(billingInfo.payments || []).length === 0 ? (
+                    <p className="rounded-lg bg-slate-950 p-4 text-xs text-slate-500">No subscription payment has been recorded yet.</p>
+                  ) : (
+                    <div className="overflow-x-auto rounded-xl border border-slate-800">
+                      <table className="w-full min-w-[520px] text-left text-xs">
+                        <thead className="bg-slate-950 text-slate-400">
+                          <tr>
+                            <th className="px-3 py-2.5 font-medium">Date</th>
+                            <th className="px-3 py-2.5 font-medium">Payment</th>
+                            <th className="px-3 py-2.5 font-medium">Amount</th>
+                            <th className="px-3 py-2.5 font-medium">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {billingInfo.payments.map((payment) => (
+                            <tr key={payment.razorpay_payment_id} className="border-t border-slate-800 text-slate-300">
+                              <td className="px-3 py-2.5">{new Date((payment.paid_at || Math.floor(Date.parse(payment.created_at) / 1000)) * 1000).toLocaleDateString()}</td>
+                              <td className="px-3 py-2.5 font-mono">{payment.razorpay_payment_id}</td>
+                              <td className="px-3 py-2.5 tabular-nums">₹{(payment.amount_paise / 100).toFixed(2)}</td>
+                              <td className="px-3 py-2.5">{payment.status}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
               </>
             )}
           </div>
+        )}
+
+        {/* TAB: ADMIN SUBSCRIPTION & CUSTOMER OVERVIEW */}
+        {activeTab === 'admin_subscriptions' && isAdmin && (
+          <section className="space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-xl font-bold text-white">Customer subscriptions</h2>
+                <p className="mt-1 text-xs text-slate-400">Razorpay {adminSubscriptionsMode.toUpperCase()} mode · Customer access, usage and renewals.</p>
+              </div>
+              <button type="button" onClick={() => void fetchAdminSubscriptions()} disabled={adminSubscriptionsLoading}
+                className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-slate-700 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-50">
+                <RefreshCw className="h-3.5 w-3.5" /> {adminSubscriptionsLoading ? 'Refreshing…' : 'Refresh'}
+              </button>
+            </div>
+            {adminSubscriptionsError && <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-950/30 p-3 text-xs text-rose-200">{adminSubscriptionsError}</p>}
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="rounded-xl border border-slate-800 bg-slate-900 p-4"><p className="text-[11px] text-slate-400">Subscriptions</p><p className="mt-1 text-2xl font-bold text-white">{adminSubscriptions.length}</p></div>
+              <div className="rounded-xl border border-slate-800 bg-slate-900 p-4"><p className="text-[11px] text-slate-400">Active</p><p className="mt-1 text-2xl font-bold text-emerald-300">{adminSubscriptions.filter((item) => ['active', 'resumed'].includes(item.status)).length}</p></div>
+              <div className="rounded-xl border border-slate-800 bg-slate-900 p-4"><p className="text-[11px] text-slate-400">Pending / Halted</p><p className="mt-1 text-2xl font-bold text-amber-300">{adminSubscriptions.filter((item) => ['created', 'authenticated', 'pending', 'halted'].includes(item.status)).length}</p></div>
+              <div className="rounded-xl border border-slate-800 bg-slate-900 p-4"><p className="text-[11px] text-slate-400">Recorded payments</p><p className="mt-1 text-2xl font-bold text-white">{adminSubscriptions.reduce((total, item) => total + Number(item.payment_count || 0), 0)}</p></div>
+            </div>
+            <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-900">
+              <table className="w-full min-w-[980px] text-left text-xs">
+                <thead className="bg-slate-950 text-slate-400">
+                  <tr>
+                    <th className="px-4 py-3 font-medium">Customer</th>
+                    <th className="px-4 py-3 font-medium">Status</th>
+                    <th className="px-4 py-3 font-medium">Usage this cycle</th>
+                    <th className="px-4 py-3 font-medium">Domains</th>
+                    <th className="px-4 py-3 font-medium">API key</th>
+                    <th className="px-4 py-3 font-medium">Next charge / end</th>
+                    <th className="px-4 py-3 font-medium">Payments</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {adminSubscriptions.map((item) => (
+                    <tr key={item.id} className="border-t border-slate-800 align-top text-slate-300">
+                      <td className="px-4 py-3">
+                        <p className="font-semibold text-white">{item.customer.name}</p>
+                        <p className="mt-1 text-[11px] text-slate-400">{item.customer.email || item.customer.login || item.owner_id}</p>
+                      </td>
+                      <td className="px-4 py-3">
+                        <span className="rounded-full bg-slate-800 px-2 py-1 text-[10px] font-semibold uppercase">{item.status}</span>
+                        <p className="mt-1 text-[10px] text-slate-500">{item.razorpay_mode}</p>
+                      </td>
+                      <td className="px-4 py-3 tabular-nums">
+                        {(item.api_requests_used || 0).toLocaleString()} / {item.monthly_requests_limit.toLocaleString()} requests
+                        <p className="mt-1 text-[11px] text-slate-400">{item.custom_images_uploaded || 0} / {item.monthly_image_upload_limit} custom uploads</p>
+                      </td>
+                      <td className="px-4 py-3">{item.verified_domain_count}</td>
+                      <td className="px-4 py-3 font-mono">{item.api_key_prefix || 'Not generated'}</td>
+                      <td className="px-4 py-3">{item.current_end ? new Date(item.current_end * 1000).toLocaleDateString() : 'Pending authorization'}</td>
+                      <td className="px-4 py-3 tabular-nums">{item.payment_count}</td>
+                    </tr>
+                  ))}
+                  {!adminSubscriptions.length && !adminSubscriptionsLoading && (
+                    <tr><td colSpan={7} className="px-4 py-8 text-center text-slate-500">No customer subscriptions found in this Razorpay mode.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
         )}
 
         {/* TAB 1: EXCEL-LIKE SPREADSHEET INVENTORY */}
