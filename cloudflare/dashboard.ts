@@ -1617,6 +1617,55 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     }, 200, { 'Cache-Control': 'private, no-store' });
   }
 
+  if (pathname === '/api/admin/subscriptions' && method === 'GET') {
+    if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
+    const requestedMode = url.searchParams.get('mode');
+    const mode = requestedMode === 'test' || requestedMode === 'live' ? requestedMode : getRazorpayMode(env);
+    const [rows, profiles] = await Promise.all([
+      env.DB.prepare(`SELECT
+          s.id, s.owner_id, s.razorpay_subscription_id, s.razorpay_plan_id,
+          s.razorpay_mode, s.status, s.amount_paise, s.upfront_amount_paise,
+          s.current_start, s.current_end, s.charge_at, s.paid_count, s.total_count,
+          s.cancel_at_cycle_end, s.monthly_requests_limit, s.monthly_image_upload_limit,
+          s.last_payment_id, s.created_at, s.updated_at,
+          (SELECT k.key_prefix FROM api_keys k
+            WHERE k.owner_id = s.owner_id AND k.subscription_id = s.razorpay_subscription_id
+              AND k.revoked_at IS NULL ORDER BY k.created_at DESC LIMIT 1) AS api_key_prefix,
+          (SELECT COUNT(*) FROM customer_domains d
+            WHERE d.owner_id = s.owner_id AND d.verified_at IS NOT NULL) AS verified_domain_count,
+          (SELECT u.api_request_count FROM customer_usage u
+            WHERE u.owner_id = s.owner_id AND u.razorpay_mode = s.razorpay_mode
+              AND u.period_start = COALESCE(s.current_start, s.start_at, CAST(strftime('%s', s.created_at) AS INTEGER))
+            LIMIT 1) AS api_requests_used,
+          (SELECT u.custom_image_upload_count FROM customer_usage u
+            WHERE u.owner_id = s.owner_id AND u.razorpay_mode = s.razorpay_mode
+              AND u.period_start = COALESCE(s.current_start, s.start_at, CAST(strftime('%s', s.created_at) AS INTEGER))
+            LIMIT 1) AS custom_images_uploaded,
+          (SELECT COUNT(*) FROM acropin_subscription_payments p
+            WHERE p.razorpay_subscription_id = s.razorpay_subscription_id) AS payment_count
+        FROM acropin_subscriptions s
+        WHERE s.razorpay_mode = ?
+        ORDER BY s.created_at DESC LIMIT 250`)
+        .bind(mode).all(),
+      listContributors(env),
+    ]);
+    const profileById = new Map(profiles.map((profile) => [profile.id, profile]));
+    const subscriptions = (rows.results ?? []).map((row) => {
+      const profile = profileById.get(String(row.owner_id));
+      return {
+        ...row,
+        customer: profile ? {
+          id: profile.id,
+          name: profile.name || profile.login,
+          login: profile.login,
+          email: profile.email || null,
+          provider: profile.id.startsWith('google_') ? 'google' : 'github',
+        } : { id: String(row.owner_id), name: 'Acropin owner', login: null, email: null, provider: 'owner' },
+      };
+    });
+    return json({ mode, subscriptions, count: subscriptions.length }, 200, { 'Cache-Control': 'private, no-store' });
+  }
+
   if (pathname === '/api/restaurant/subscription/create' && method === 'POST') {
     const ownerId = ownerIdForAccess(access);
     if (access.role !== 'admin' && !ownerId.startsWith('google_')) {
