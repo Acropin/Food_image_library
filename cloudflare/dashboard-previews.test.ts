@@ -206,6 +206,69 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
   return { db, env, entries, invalidatedTags, objects, call, transforms: () => transforms };
 }
 
+test('Google SaaS customers are isolated from contributor-only routes', async (t) => {
+  const f = fixture(t, [sample('shared-dal')]);
+  const customerProfile = {
+    ...ownerProfile,
+    id: 'google_customer_fixture',
+    login: 'restaurant-customer',
+    email: 'restaurant@example.com',
+    accountType: 'customer',
+  };
+  const legacyGoogleProfile = {
+    ...ownerProfile,
+    id: 'google_legacy_fixture',
+    login: 'legacy-customer',
+    email: 'legacy@example.com',
+  };
+  const githubContributorProfile = {
+    ...ownerProfile,
+    id: 'github_123456789',
+    githubId: '123456789',
+    login: 'menu-contributor',
+    email: undefined,
+    accountType: 'contributor',
+  };
+  await f.db.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?')
+    .bind(JSON.stringify([ownerProfile, githubOwnerProfile, customerProfile, legacyGoogleProfile, githubContributorProfile]),
+      'app-data/contributors.json').run();
+
+  const customerHeaders = sessionHeader(customerProfile.id);
+  const legacyCustomerHeaders = sessionHeader(legacyGoogleProfile.id);
+  const contributorHeaders = sessionHeader(githubContributorProfile.id);
+
+  assert.equal((await f.call('/api/restaurant/billing', { headers: customerHeaders })).status, 200);
+  assert.equal((await f.call('/api/restaurant/domains', { headers: customerHeaders })).status, 200);
+  assert.equal((await f.call('/api/images/catalog?status=approved', { headers: customerHeaders })).status, 200);
+  assert.equal((await f.call('/api/dataset/targets', { headers: customerHeaders })).status, 200);
+
+  // Upload routes remain on the customer allowlist but still require an active subscription.
+  assert.equal((await f.call('/api/images/upload', { method: 'POST', headers: customerHeaders })).status, 402);
+
+  const customerContributorWrite = await f.call('/api/dataset/targets/add', {
+    method: 'POST',
+    headers: { ...customerHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Customer Must Not Edit Library Targets' }),
+  });
+  assert.equal(customerContributorWrite.status, 403);
+  assert.equal((await f.call('/api/admin/subscriptions', { headers: customerHeaders })).status, 403);
+
+  // Legacy Google sessions without an explicit account type are safely treated as SaaS customers.
+  assert.equal((await f.call('/api/dataset/targets/add', {
+    method: 'POST',
+    headers: { ...legacyCustomerHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Legacy Customer Must Not Edit Targets' }),
+  })).status, 403);
+
+  // An ordinary GitHub contributor keeps the existing contributor workflow.
+  const contributorWrite = await f.call('/api/dataset/targets/add', {
+    method: 'POST',
+    headers: { ...contributorHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'GitHub Contributor Target' }),
+  });
+  assert.equal(contributorWrite.status, 200);
+});
+
 test('only the designated GitHub username and verified Google email receive owner privileges', async (t) => {
   const f = fixture(t);
 
