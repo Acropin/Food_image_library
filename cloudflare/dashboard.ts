@@ -2,6 +2,20 @@ import { PHOTO_LIMIT_BYTES, PHOTO_LIMIT_MESSAGE } from '../src/lib/images/photo-
 import { reserveUpload, releaseUploadReservation } from './dashboard-catalog';
 import { claimDish, commitDishClaim, releaseDishClaim } from './dashboard-dish-claims';
 import { mutateKvJson } from './dashboard-kv';
+import {
+  ACROPIN_FIRST_MONTH_UPFRONT_PAISE,
+  ACROPIN_MONTHLY_AMOUNT_PAISE,
+  ACROPIN_MONTHLY_IMAGE_UPLOAD_LIMIT,
+  ACROPIN_MONTHLY_REQUEST_LIMIT,
+  ACROPIN_MONTHLY_TOTAL_COUNT,
+  createAcropinSubscription,
+  getOrCreateAcropinMonthlyPlan,
+  razorpayRequest,
+  verifyRazorpaySubscriptionCheckoutSignature,
+  verifyRazorpayWebhookSignature,
+  type RazorpaySubscription,
+  type RazorpayPayment,
+} from './saas-subscriptions';
 /// <reference types="@cloudflare/workers-types" />
 
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -313,7 +327,7 @@ function isAllowedContributorRequest(request: Request, pathname: string): boolea
   if (
     method === 'GET' &&
     (
-      ['/api/dataset/targets', '/api/menu-tasks', '/api/images/catalog', '/api/canonical-dishes', '/api/contributors/leaderboard', '/api/restaurant/billing', '/api/restaurants'].includes(pathname) ||
+      ['/api/dataset/targets', '/api/menu-tasks', '/api/images/catalog', '/api/canonical-dishes', '/api/contributors/leaderboard', '/api/restaurant/billing', '/api/restaurant/domains', '/api/restaurants'].includes(pathname) ||
       /^\/api\/restaurants\/[^/]+\/menu$/u.test(pathname)
     )
   ) {
@@ -322,7 +336,10 @@ function isAllowedContributorRequest(request: Request, pathname: string): boolea
   if (
     method === 'POST' &&
     (
-      ['/api/images/upload', '/api/images/process-url', '/api/ml/inspect', '/api/dataset/targets/import', '/api/dataset/targets/add', '/api/restaurant/api-key/free', '/api/restaurant/checkout/order', '/api/restaurant/checkout/verify', '/api/restaurants'].includes(pathname) ||
+      ['/api/images/upload', '/api/images/process-url', '/api/ml/inspect', '/api/dataset/targets/import', '/api/dataset/targets/add',
+        '/api/restaurant/subscription/create', '/api/restaurant/subscription/verify', '/api/restaurant/subscription/cancel',
+        '/api/restaurant/api-key', '/api/restaurant/domains', '/api/restaurants'].includes(pathname) ||
+      /^\/api\/restaurant\/domains\/[^/]+\/verify$/u.test(pathname) ||
       /^\/api\/restaurants\/[^/]+\/(?:import-preview|import-commit)$/u.test(pathname)
     )
   ) {
@@ -331,6 +348,7 @@ function isAllowedContributorRequest(request: Request, pathname: string): boolea
   if (method === 'PATCH' && /^\/api\/restaurants\/[^/]+\/assignments\/[^/]+$/u.test(pathname)) {
     return true;
   }
+  if (method === 'DELETE' && /^\/api\/restaurant\/domains\/[^/]+$/u.test(pathname)) return true;
   return false;
 }
 
