@@ -370,7 +370,7 @@ test('legacy URLs retain watermarking until backfill; prebuilt public previews u
   assert.equal(first.headers.get('Cache-Tag'), 'food-image-built');
   const cached = await f.call(current);
   assert.equal(cached.headers.get('Cache-Control'), 'public, max-age=300, stale-while-revalidate=60');
-  assert.equal(f.entries.size, 1, 'the Worker response is stored in the edge cache');
+  assert.ok(f.entries.has(current), 'the versioned Worker response is stored in the edge cache');
   assert.equal((await f.call(current, { headers: { 'If-None-Match': cached.headers.get('ETag')! } })).status, 304);
   assert.equal(await (await f.call(current, { method: 'HEAD' })).text(), '');
   assert.equal((await f.call(built.publicUrl, { headers: admin })).headers.get('Cache-Control'), 'private, no-store');
