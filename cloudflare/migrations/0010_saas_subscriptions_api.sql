@@ -101,6 +101,16 @@ WHERE deleting = 0
   AND json_extract(data, '$.contributorId') GLOB 'google_*'
   AND status IN ('pending_review', 'approved', 'revoked');
 
+-- Older releases used a single global claim table for private restaurant images.
+-- Their claims have been copied to the owner-scoped table above; remove the
+-- obsolete global reservations so one restaurant cannot block another.
+DELETE FROM dashboard_dish_claims
+WHERE asset_id IN (
+  SELECT id FROM dashboard_assets
+  WHERE visibility = 'private'
+    AND json_extract(data, '$.contributorId') GLOB 'google_*'
+);
+
 -- Serialize API-key creation/rotation per customer so concurrent requests
 -- cannot revoke a key another response has just returned.
 CREATE TABLE api_key_rotation_locks (
