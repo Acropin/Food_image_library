@@ -118,6 +118,12 @@ test('only the allowlisted verified Google email receives dashboard owner privil
   assert.equal(ownerStatus.status, 200);
   assert.equal((await ownerStatus.json() as { administrator: boolean }).administrator, true);
 
+  await f.db.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?')
+    .bind(JSON.stringify([{ ...ownerProfile, accessStatus: 'blocked' }]), 'app-data/contributors.json').run();
+  const blockedOwnerStatus = await f.call('/api/auth/status', { headers: admin });
+  assert.equal((await blockedOwnerStatus.json() as { administrator: boolean }).administrator, true,
+    'the allowlisted owner cannot lose owner access through contributor block status');
+
   const otherProfiles = [
     ownerProfile,
     {
