@@ -8,7 +8,8 @@ export interface ImageCacheEnv {
 }
 
 export const LEGACY_CACHE = 'public, max-age=300, stale-while-revalidate=60';
-export const BROWSER_CACHE = 'public, max-age=31536000, immutable';
+export const BROWSER_CACHE = 'public, max-age=300, stale-while-revalidate=60';
+const EDGE_CACHE = 'public, max-age=31536000';
 
 export function isPublicImage(asset: Pick<DashboardAsset, 'approvalStatus' | 'visibility'>) {
   return asset.approvalStatus === 'approved' && (asset.visibility ?? 'public') === 'public';
@@ -62,7 +63,10 @@ export function previewHeaders(asset: DashboardAsset, versioned: boolean, anonym
     ETag: '"' + previewVersion(asset) + '"',
     Vary: 'Cookie, Authorization',
   });
-  if (anonymous) headers.set('Cache-Tag', previewCacheTag(asset.id));
+  if (anonymous) {
+    headers.set('Cache-Tag', previewCacheTag(asset.id));
+    if (versioned) headers.set('Cloudflare-CDN-Cache-Control', EDGE_CACHE);
+  }
   return headers;
 }
 
