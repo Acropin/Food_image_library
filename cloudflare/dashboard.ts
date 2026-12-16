@@ -671,10 +671,12 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     return json({ assets: responseAssets, count: responseAssets.length }, 200, { 'Cache-Control': 'private, no-store' });
   }
 
-  // Require auth for all remaining /api/* routes
-  const accessOrResponse = await resolveAccess(request, env);
+  // Razorpay webhooks authenticate with their HMAC signature, not a browser session.
+  // All other remaining /api/* routes require a signed-in dashboard identity.
+  const isRazorpayWebhook = pathname === '/api/webhooks/razorpay' && method === 'POST';
+  const accessOrResponse = isRazorpayWebhook ? undefined : await resolveAccess(request, env);
   if (accessOrResponse instanceof Response) return accessOrResponse;
-  const access = accessOrResponse;
+  const access = accessOrResponse ?? { role: 'admin' as const };
 
   // Admin contributors (only users who have actually made at least 1 contribution)
   if (pathname === '/api/admin/contributors' && method === 'GET') {
