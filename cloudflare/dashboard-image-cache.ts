@@ -68,7 +68,7 @@ export function previewHeaders(asset: DashboardAsset, versioned: boolean, anonym
 
 export function previewResponse(request: Request, response: Response) {
   const headers = new Headers(response.headers);
-  const etags = request.headers.get('If-None-Match')?.split(',').map((tag) => tag.trim().replace(/^W\\//, ''));
+  const etags = request.headers.get('If-None-Match')?.split(',').map((tag) => tag.trim().replace(/^W\//, ''));
   const notModified = etags?.some((tag) => tag === '*' || tag === headers.get('ETag'));
   return new Response(notModified || request.method === 'HEAD' ? null : response.body, {
     status: notModified ? 304 : response.status,
