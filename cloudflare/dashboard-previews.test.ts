@@ -135,15 +135,17 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
     IMAGES: { input() {
       return {
         transform() {
+          let hasWatermark = false;
           const transformed = {
-            draw() { return transformed; },
-            async output() {
+            draw() { hasWatermark = true; return transformed; },
+            async output(options?: { format?: string; quality?: number; anim?: boolean }) {
               transforms++;
-              const image = () => new Blob(['transformed-test-image']).stream();
+              const payload = hasWatermark ? 'legacy-watermarked' : 'transformed-test-image';
+              const image = () => new Blob([payload]).stream();
               return {
                 image,
-                response(headers?: HeadersInit) {
-                  return new Response(image(), { status: 200, headers });
+                response(init?: { headers?: HeadersInit }) {
+                  return new Response(image(), { status: 200, headers: init?.headers });
                 },
               };
             },
@@ -823,13 +825,16 @@ test('subscribed restaurant uploads can stay privately customer-owned without gr
   await f.db.prepare('INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES (?, ?, ?)')
     .bind('app-data/contributors.json', JSON.stringify([ownerProfile, githubOwnerProfile, customer, secondCustomer]), new Date().toISOString()).run();
   const now = new Date().toISOString();
+  const cycleStart = Math.floor(Date.now() / 1000) - 60;
+  const cycleEnd = cycleStart + 30 * 86_400;
   for (const [suffix, account] of [['one', customer], ['two', secondCustomer]] as const) {
     await f.db.prepare(`INSERT INTO acropin_subscriptions (
       id, owner_id, razorpay_subscription_id, razorpay_plan_id, razorpay_mode, status,
-      amount_paise, upfront_amount_paise, currency, monthly_requests_limit,
-      monthly_image_upload_limit, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'test', 'active', 9900, 10000, 'INR', 5000, 10, ?, ?)`)
-      .bind(`customer-subscription-${suffix}`, account.id, `sub_customer${suffix}`, 'plan_test123', now, now).run();
+      amount_paise, upfront_amount_paise, currency, current_start, current_end, charge_at,
+      monthly_requests_limit, monthly_image_upload_limit, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, 'test', 'active', 9900, 10000, 'INR', ?, ?, ?, 5000, 10, ?, ?)`)
+      .bind(`customer-subscription-${suffix}`, account.id, `sub_customer${suffix}`, 'plan_test123',
+        cycleStart, cycleEnd, cycleEnd, now, now).run();
   }
 
   const makeForm = (background: string, allowPublicUse = false) => async () => {
