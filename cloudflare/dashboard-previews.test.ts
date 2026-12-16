@@ -1196,6 +1196,53 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
     amount_refunded_paise: 19_900, refund_status: 'full', status: 'refunded',
   });
 
+  // Razorpay also sends refund webhooks for automatic refunds on uncaptured payments.
+  // Preserve the audit event, but do not count it as a refund of a successful charge.
+  const autoPaymentId = 'pay_autorefund001';
+  await f.db.prepare(`INSERT INTO acropin_subscription_payments
+    (razorpay_payment_id, razorpay_subscription_id, owner_id, amount_paise, currency, status, paid_at, created_at)
+    VALUES (?, ?, ?, ?, 'INR', 'failed', ?, ?)`)
+    .bind(autoPaymentId, subscriptionId, 'admin_owner', 19_900, cycleStart, nowIso).run();
+  const autoRefundPayload = JSON.stringify({
+    event: 'refund.processed',
+    payload: {
+      refund: { entity: {
+        id: 'rfnd_autorefund001', payment_id: autoPaymentId, amount: 19_900,
+        currency: 'INR', status: 'processed', created_at: cycleStart,
+      } },
+      payment: { entity: {
+        id: autoPaymentId, subscription_id: subscriptionId, amount: 19_900,
+        amount_refunded: 19_900, currency: 'INR', status: 'failed', captured: false,
+        refund_status: 'full',
+      } },
+    },
+  });
+  const autoRefundSignature = createHmac('sha256', 'fixture-webhook-secret').update(autoRefundPayload).digest('hex');
+  const autoRefundResponse = await f.call('/api/webhooks/razorpay', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Razorpay-Signature': autoRefundSignature,
+      'X-Razorpay-Event-Id': 'evt_auto_refund_001',
+    },
+    body: autoRefundPayload,
+  });
+  assert.equal(autoRefundResponse.status, 200, await autoRefundResponse.clone().text());
+  assert.deepEqual(await autoRefundResponse.json(), {
+    received: true, processed: true, paymentId: autoPaymentId,
+    autoRefund: true, refundedAmountPaise: 0, refundStatus: null,
+  });
+  const autoRefundRow = await f.db.prepare(`SELECT is_auto_refund, status FROM acropin_subscription_refunds
+    WHERE razorpay_refund_id = 'rfnd_autorefund001'`)
+    .first<{ is_auto_refund: number; status: string }>();
+  assert.deepEqual({ ...autoRefundRow }, { is_auto_refund: 1, status: 'processed' });
+  const failedPayment = await f.db.prepare(`SELECT amount_refunded_paise, refund_status, status
+    FROM acropin_subscription_payments WHERE razorpay_payment_id = ?`)
+    .bind(autoPaymentId).first<{ amount_refunded_paise: number; refund_status: string | null; status: string }>();
+  assert.deepEqual({ ...failedPayment }, {
+    amount_refunded_paise: 0, refund_status: null, status: 'failed',
+  });
+
   const domainResponse = await f.call('/api/restaurant/domains', {
     method: 'POST', headers: admin, body: JSON.stringify({ domain: 'menu.example.com' }),
   });
