@@ -449,7 +449,7 @@ function makeSessionToken(profileId: string, secret: string): string {
   return `${payload}.${sig}`;
 }
 
-async function getSessionContributor(request: Request, env: DashboardEnv): Promise<ContributorProfile | undefined> {
+async function getSessionContributor(request: Request, env: DashboardEnv): Promise<StoredContributorProfile | undefined> {
   const token = readCookie(request, SESSION_COOKIE);
   const secret = sessionSecret(env);
   if (!token || !secret) return undefined;
