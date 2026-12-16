@@ -575,6 +575,16 @@ test('GitHub and Google sessions submit photos at the size limit for review and 
     .bind(JSON.stringify(ids.map(id => ({ id, login: id, accessStatus: 'active' }))), new Date().toISOString(), 'app-data/contributors.json').run();
   // A valid PNG with trailing padding exercises the exact 2.2 MB boundary without a large fixture in Git.
   for (const [index, id] of ids.entries()) {
+    if (id.startsWith('google_')) {
+      const now = Math.floor(Date.now() / 1000);
+      await f.db.prepare(`INSERT INTO acropin_subscriptions (
+        id, owner_id, razorpay_subscription_id, razorpay_plan_id, status,
+        current_start, current_end, charge_at, start_at, end_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`)
+        .bind('sub_google_fixture', id, 'sub_google_fixture', 'plan_fixture',
+          now - 60, now + 30 * 86_400, now + 30 * 86_400, now - 60, now + 30 * 86_400,
+          new Date().toISOString(), new Date().toISOString()).run();
+    }
     const png = await sharp({ create: { width: 800, height: 600, channels: 3, background: index ? 'red' : 'green' } }).png().toBuffer();
     const file = new File([Uint8Array.from(png), new Uint8Array(2_200_000 - png.length)], 'dal.png', { type: 'image/png' });
     assert.equal(photoError(file), undefined);
@@ -913,7 +923,7 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
       Origin: 'https://menu.example.com',
     },
   }), f.env as Parameters<typeof worker.fetch>[1], {} as ExecutionContext);
-  assert.equal(lookup.status, 200);
+  assert.equal(lookup.status, 200, await lookup.clone().text());
   const lookupBody = await lookup.json() as { assets: { id: string; imageUrl: string }[] };
   assert.equal(lookupBody.assets.length, 1);
   assert.equal(lookupBody.assets[0].id, 'dal-image');
