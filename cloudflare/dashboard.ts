@@ -1375,6 +1375,135 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   // Restaurant Billing & Razorpay Checkout + API Key Provisioning
   const sha256Hex = (value: string) => createHash('sha256').update(value).digest('hex');
 
+  type PaidPlan = 'monthly' | 'yearly';
+  type RazorpayOrder = {
+    id?: string;
+    amount?: number;
+    amount_paid?: number;
+    amount_due?: number;
+    currency?: string;
+    status?: string;
+    notes?: { ownerId?: string; plan?: string };
+  };
+  type RazorpayPayment = {
+    id?: string;
+    order_id?: string;
+    amount?: number;
+    currency?: string;
+    status?: string;
+    captured?: boolean;
+    amount_refunded?: number;
+    refund_status?: string | null;
+  };
+
+  const planAmountPaise = (plan: PaidPlan) => plan === 'yearly' ? 199_900 : 19_900;
+  const normalizePaidPlan = (value: unknown): PaidPlan | null =>
+    value === 'monthly' || value === 'yearly' ? value : null;
+
+  async function fetchRazorpayEntity<T>(env: DashboardEnv, resource: 'orders' | 'payments', id: string): Promise<T> {
+    if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) throw new Error('Razorpay credentials are not configured.');
+    const response = await fetch(`https://api.razorpay.com/v1/${resource}/${encodeURIComponent(id)}`, {
+      method: 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(8_000),
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`).toString('base64')}`,
+        Accept: 'application/json',
+      },
+    });
+    const payload = await response.json().catch(() => null);
+    if (!response.ok || !payload || typeof payload !== 'object') {
+      throw new Error(`Razorpay ${resource} lookup failed with HTTP ${response.status}.`);
+    }
+    return payload as T;
+  }
+
+  async function verifyRazorpayPayment(
+    env: DashboardEnv,
+    orderId: string,
+    paymentId: string,
+    expectedOwnerId: string,
+  ): Promise<{ valid: true; plan: PaidPlan } | { valid: false }> {
+    const [order, payment] = await Promise.all([
+      fetchRazorpayEntity<RazorpayOrder>(env, 'orders', orderId),
+      fetchRazorpayEntity<RazorpayPayment>(env, 'payments', paymentId),
+    ]);
+    const plan = normalizePaidPlan(order.notes?.plan);
+    if (!plan) return { valid: false };
+    const amount = planAmountPaise(plan);
+    const validOrder = order.id === orderId
+      && order.notes?.ownerId === expectedOwnerId
+      && order.amount === amount
+      && order.amount_paid === amount
+      && order.amount_due === 0
+      && order.currency === 'INR'
+      && order.status === 'paid';
+    const validPayment = payment.id === paymentId
+      && payment.order_id === orderId
+      && payment.amount === amount
+      && payment.currency === 'INR'
+      && payment.status === 'captured'
+      && payment.captured === true
+      && (payment.amount_refunded ?? 0) === 0
+      && payment.refund_status !== 'full';
+    return validOrder && validPayment ? { valid: true, plan } : { valid: false };
+  }
+
+  type PaymentClaim =
+    | { status: 'claimed'; key: string; valueJson: string }
+    | { status: 'completed' | 'busy' | 'conflict' };
+
+  async function claimRazorpayPayment(
+    db: D1Database,
+    paymentId: string,
+    ownerId: string,
+    plan: PaidPlan,
+  ): Promise<PaymentClaim> {
+    const key = `razorpay-payment:${paymentId}`;
+    const now = Date.now();
+    const updatedAt = new Date(now).toISOString();
+    const claim = { ownerId, plan, status: 'processing', claimedAt: now };
+    const valueJson = JSON.stringify(claim);
+    const inserted = await db.prepare('INSERT OR IGNORE INTO app_kv (key, value_json, updated_at) VALUES (?, ?, ?)')
+      .bind(key, valueJson, updatedAt).run();
+    if (inserted.meta.changes === 1) return { status: 'claimed', key, valueJson };
+
+    const existingRow = await db.prepare('SELECT value_json FROM app_kv WHERE key = ? LIMIT 1')
+      .bind(key).first<{ value_json: string }>();
+    if (!existingRow) return { status: 'busy' };
+
+    let existing: { ownerId?: string; plan?: string; status?: string; claimedAt?: number };
+    try {
+      existing = JSON.parse(existingRow.value_json) as typeof existing;
+    } catch {
+      throw new Error('Stored Razorpay payment receipt is malformed.');
+    }
+    if (existing.ownerId !== ownerId || existing.plan !== plan) return { status: 'conflict' };
+    if (existing.status === 'completed') return { status: 'completed' };
+    if (existing.status !== 'processing' || !Number.isFinite(existing.claimedAt)) return { status: 'conflict' };
+    if (now - Number(existing.claimedAt) < 10 * 60_000) return { status: 'busy' };
+
+    const reclaimed = await db.prepare('UPDATE app_kv SET value_json = ?, updated_at = ? WHERE key = ? AND value_json = ?')
+      .bind(valueJson, updatedAt, key, existingRow.value_json).run();
+    return reclaimed.meta.changes === 1 ? { status: 'claimed', key, valueJson } : { status: 'busy' };
+  }
+
+  async function completeRazorpayPayment(db: D1Database, claim: Extract<PaymentClaim, { status: 'claimed' }>) {
+    const completed = JSON.stringify({
+      ...JSON.parse(claim.valueJson) as { ownerId: string; plan: PaidPlan },
+      status: 'completed',
+      completedAt: Date.now(),
+    });
+    const result = await db.prepare('UPDATE app_kv SET value_json = ?, updated_at = ? WHERE key = ? AND value_json = ?')
+      .bind(completed, new Date().toISOString(), claim.key, claim.valueJson).run();
+    if (result.meta.changes !== 1) throw new Error('Razorpay payment claim was lost before completion.');
+  }
+
+  async function releaseRazorpayPayment(db: D1Database, claim: Extract<PaymentClaim, { status: 'claimed' }>) {
+    await db.prepare('DELETE FROM app_kv WHERE key = ? AND value_json = ?')
+      .bind(claim.key, claim.valueJson).run();
+  }
+
   interface OwnerBillingRecord {
     keyId: string;
     keyPrefix: string;
@@ -1395,6 +1524,12 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const existing = await readKvJson<OwnerBillingRecord | null>(env, kvKey, null);
     const durationMs = plan === 'yearly' ? 365 * 86_400_000 : plan === 'monthly' ? 30 * 86_400_000 : 0;
     const subscriptionExpiresAt = durationMs > 0 ? Date.now() + durationMs : null;
+
+    // A retry after a crash between key provisioning and receipt completion must
+    // not extend the same paid subscription twice.
+    if (existing && !forceRotate && paymentId && existing.lastPaymentId === paymentId) {
+      return { apiKey: null, billing: existing };
+    }
 
     if (existing && !forceRotate) {
       const row = await env.DB.prepare('SELECT id FROM api_keys WHERE id = ? AND revoked_at IS NULL LIMIT 1')
@@ -1500,13 +1635,13 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       }),
     });
     const orderData = (await orderRes.json().catch(() => ({}))) as { id?: string; amount?: number; currency?: string; error?: { description?: string } };
-    if (!orderRes.ok || !orderData.id) {
-      return json({ error: orderData.error?.description || 'Failed to create Razorpay order.' }, 502);
+    if (!orderRes.ok || !orderData.id || orderData.amount !== amountPaise || orderData.currency !== 'INR') {
+      return json({ error: orderData.error?.description || 'Razorpay returned an invalid subscription order.' }, 502);
     }
     return json({
       orderId: orderData.id,
-      amount: orderData.amount ?? amountPaise,
-      currency: orderData.currency ?? 'INR',
+      amount: orderData.amount,
+      currency: orderData.currency,
       keyId: env.RAZORPAY_KEY_ID,
       plan,
       prefill: {
@@ -1531,9 +1666,10 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const orderId = String(body.razorpay_order_id || '');
     const paymentId = String(body.razorpay_payment_id || '');
     const signature = String(body.razorpay_signature || '');
-    const plan = body.plan === 'yearly' ? 'yearly' : body.plan === 'monthly' ? 'monthly' : null;
-    if (!orderId || !paymentId || !signature || !plan) {
-      return json({ error: 'Missing Razorpay verification fields.' }, 400);
+    const requestedPlan = body.plan === undefined ? null : normalizePaidPlan(body.plan);
+    if (!/^order_[A-Za-z0-9]+$/u.test(orderId) || !/^pay_[A-Za-z0-9]+$/u.test(paymentId) ||
+        !/^[a-f0-9]{64}$/u.test(signature) || (body.plan !== undefined && !requestedPlan)) {
+      return json({ error: 'Missing or invalid Razorpay verification fields.' }, 400);
     }
     const expected = createHmac('sha256', env.RAZORPAY_KEY_SECRET)
       .update(`${orderId}|${paymentId}`)
@@ -1543,17 +1679,39 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     }
 
     const ownerId = access.role === 'contributor' ? access.profile.id : 'admin_owner';
+    let verifiedPayment: Awaited<ReturnType<typeof verifyRazorpayPayment>>;
+    try {
+      verifiedPayment = await verifyRazorpayPayment(env, orderId, paymentId, ownerId);
+    } catch (error) {
+      console.error('Razorpay payment lookup failed:', error);
+      return json({ error: 'Unable to verify payment with Razorpay. Please retry.' }, 502);
+    }
+    if (!verifiedPayment.valid || (requestedPlan && requestedPlan !== verifiedPayment.plan)) {
+      return json({ error: 'Razorpay order, owner, plan, amount or captured payment does not match.' }, 403);
+    }
+
+    const claim = await claimRazorpayPayment(env.DB, paymentId, ownerId, verifiedPayment.plan);
+    if (claim.status === 'completed') return json({ verified: true, alreadyProcessed: true });
+    if (claim.status === 'busy') return json({ error: 'This payment is already being processed. Retry shortly.' }, 409);
+    if (claim.status === 'conflict') return json({ error: 'This payment has already been associated with another owner or plan.' }, 409);
+
     const profile = access.role === 'contributor' ? await getContributorById(env, access.profile.id) : undefined;
     const ownerLabel = profile
       ? `restaurant:${profile.login}`
       : 'restaurant:admin_owner';
-    const result = await issueOrUpgradeOwnerKey(ownerId, ownerLabel, plan, paymentId, false);
-    return json({ verified: true, ...result });
+    try {
+      const result = await issueOrUpgradeOwnerKey(ownerId, ownerLabel, verifiedPayment.plan, paymentId, false);
+      await completeRazorpayPayment(env.DB, claim);
+      return json({ verified: true, ...result });
+    } catch (error) {
+      await releaseRazorpayPayment(env.DB, claim).catch(() => undefined);
+      throw error;
+    }
   }
 
   if (pathname === '/api/webhooks/razorpay' && method === 'POST') {
-    if (!env.RAZORPAY_WEBHOOK_SECRET) {
-      return json({ error: 'Razorpay webhook secret not configured.' }, 503);
+    if (!env.RAZORPAY_WEBHOOK_SECRET || !env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) {
+      return json({ error: 'Razorpay webhook or API credentials are not configured.' }, 503);
     }
     const signature = request.headers.get('X-Razorpay-Signature') || '';
     const rawBody = await request.text();
@@ -1561,19 +1719,48 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     if (!signature || !safeEqual(expected, signature)) {
       return json({ error: 'Invalid webhook signature.' }, 403);
     }
-    const event = JSON.parse(rawBody) as {
-      event?: string;
-      payload?: { payment?: { entity?: { id?: string; notes?: { ownerId?: string; plan?: string } } } };
-    };
-    if (event.event === 'payment.captured' || event.event === 'order.paid') {
-      const entity = event.payload?.payment?.entity;
-      const ownerId = entity?.notes?.ownerId;
-      const plan = entity?.notes?.plan === 'yearly' ? 'yearly' : entity?.notes?.plan === 'monthly' ? 'monthly' : null;
-      if (ownerId && plan) {
-        await issueOrUpgradeOwnerKey(ownerId, `restaurant:${ownerId}`, plan, entity?.id, false);
-      }
+    let event: { event?: string; payload?: { payment?: { entity?: { id?: string; order_id?: string } } } };
+    try {
+      event = JSON.parse(rawBody) as typeof event;
+    } catch {
+      return json({ error: 'Invalid webhook JSON.' }, 400);
     }
-    return json({ received: true });
+    // payment.captured is the authoritative subscription event. order.paid
+    // does not contain a payment id in the same payload shape and is not used.
+    if (event.event !== 'payment.captured') return json({ received: true, ignored: true });
+
+    const paymentId = event.payload?.payment?.entity?.id || '';
+    const orderId = event.payload?.payment?.entity?.order_id || '';
+    if (!/^pay_[A-Za-z0-9]+$/u.test(paymentId) || !/^order_[A-Za-z0-9]+$/u.test(orderId)) {
+      return json({ error: 'Webhook is missing a valid payment or order ID.' }, 400);
+    }
+
+    let verifiedPayment: Awaited<ReturnType<typeof verifyRazorpayPayment>>;
+    try {
+      // Re-fetch both entities rather than trusting event notes or browser metadata.
+      const order = await fetchRazorpayEntity<RazorpayOrder>(env, 'orders', orderId);
+      const ownerId = order.notes?.ownerId;
+      if (!ownerId || ownerId.length > 128) return json({ error: 'Razorpay order is missing owner metadata.' }, 400);
+      verifiedPayment = await verifyRazorpayPayment(env, orderId, paymentId, ownerId);
+      if (!verifiedPayment.valid) return json({ error: 'Razorpay order or captured payment does not match.' }, 400);
+
+      const claim = await claimRazorpayPayment(env.DB, paymentId, ownerId, verifiedPayment.plan);
+      if (claim.status === 'completed') return json({ received: true, alreadyProcessed: true });
+      if (claim.status === 'busy') return json({ error: 'Payment is already being processed.' }, 409);
+      if (claim.status === 'conflict') return json({ error: 'Payment receipt conflicts with an existing owner or plan.' }, 409);
+
+      try {
+        await issueOrUpgradeOwnerKey(ownerId, `restaurant:${ownerId}`, verifiedPayment.plan, paymentId, false);
+        await completeRazorpayPayment(env.DB, claim);
+      } catch (error) {
+        await releaseRazorpayPayment(env.DB, claim).catch(() => undefined);
+        throw error;
+      }
+    } catch (error) {
+      console.error('Razorpay webhook verification failed:', error);
+      return json({ error: 'Razorpay webhook processing failed. Provider retry is required.' }, 502);
+    }
+    return json({ received: true, processed: true });
   }
 
   return json({ error: `API route not found: ${method} ${pathname}` }, 404);
