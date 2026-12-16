@@ -1013,7 +1013,15 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   }
 
   if (method === 'POST' && (pathname === '/api/images/upload' || pathname === '/api/images/process-url')) {
+    let customerSubscription: AcropinSubscriptionRow | null = null;
+    let customerUsageReserved = false;
     try {
+      if (access.role === 'contributor' && access.profile.id.startsWith('google_')) {
+        customerSubscription = await latestOwnerSubscription(env.DB, access.profile.id);
+        if (!subscriptionIsActive(customerSubscription)) {
+          return json({ error: 'An active Acropin subscription is required before uploading custom restaurant images.', code: 'SUBSCRIPTION_REQUIRED' }, 402);
+        }
+      }
       const remote = pathname.endsWith('/process-url');
       const limit = remote ? 64 * 1024 : PHOTO_LIMIT_BYTES + 64 * 1024;
       const length = Number(request.headers.get('Content-Length'));
@@ -1098,6 +1106,16 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         await releaseDishClaim(env.DB, naming.universalName, assetId);
         return json({ error: 'Daily image upload limit reached.' }, 429);
       }
+      if (customerSubscription) {
+        if (!await reserveCustomerUsage(env.DB, customerSubscription, 'image-upload')) {
+          await Promise.allSettled([
+            releaseUploadReservation(env.DB, subject, reservationDay),
+            releaseDishClaim(env.DB, naming.universalName, assetId),
+          ]);
+          return json({ error: 'Your monthly custom-image upload allowance is used up. It resets with your next billing cycle.', code: 'IMAGE_UPLOAD_QUOTA_REACHED' }, 429);
+        }
+        customerUsageReserved = true;
+      }
       try {
         const options = { httpMetadata: { contentType: 'image/webp' } };
         const writes = await Promise.allSettled([
@@ -1124,6 +1142,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
             env.FOOD_ASSETS.delete(preview480Key),
             releaseUploadReservation(env.DB, subject, reservationDay),
             releaseDishClaim(env.DB, naming.universalName, assetId),
+            ...(customerUsageReserved && customerSubscription
+              ? [releaseCustomerImageUpload(env.DB, customerSubscription)]
+              : []),
           ]);
           for (const result of cleanup) if (result.status === 'rejected') {
             console.error('Upload compensation failed:', result.reason);
