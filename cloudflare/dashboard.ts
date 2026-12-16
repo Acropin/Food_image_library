@@ -1774,7 +1774,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       `/subscriptions/${encodeURIComponent(subscription.razorpay_subscription_id)}/resume`,
       { method: 'POST', body: JSON.stringify({ resume_at: 'now' }) },
     );
-    await env.DB.prepare(`UPDATE acropin_subscriptions SET status = ?,
+    await env.DB.prepare(`UPDATE acropin_subscriptions SET status = ?, cancel_at_cycle_end = 0,
       current_start = ?, current_end = ?, charge_at = ?, start_at = ?, end_at = ?,
       paid_count = ?, total_count = ?, updated_at = ?
       WHERE razorpay_subscription_id = ? AND owner_id = ?`)
@@ -2071,14 +2071,15 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       const now = new Date().toISOString();
       await env.DB.prepare(`UPDATE acropin_subscriptions SET status = ?, current_start = ?,
         current_end = ?, charge_at = ?, start_at = ?, end_at = ?, paid_count = ?,
-        total_count = ?, cancel_at_cycle_end = ?, last_payment_id = ?, updated_at = ?
+        total_count = ?,
+        cancel_at_cycle_end = CASE WHEN ? IN ('cancelled', 'completed', 'expired', 'resumed') THEN 0 ELSE cancel_at_cycle_end END,
+        last_payment_id = COALESCE(?, last_payment_id), updated_at = ?
         WHERE razorpay_subscription_id = ? AND owner_id = ?`)
         .bind(
           status, authoritative.current_start ?? null, authoritative.current_end ?? null,
           authoritative.charge_at ?? null, authoritative.start_at ?? null, authoritative.end_at ?? null,
           authoritative.paid_count ?? 0, authoritative.total_count ?? ACROPIN_MONTHLY_TOTAL_COUNT,
-          (authoritative as RazorpaySubscription & { has_scheduled_changes?: boolean }).has_scheduled_changes ? 1 : 0,
-          payment?.id ?? null, now, subscriptionId, local.owner_id,
+          status, payment?.id ?? null, now, subscriptionId, local.owner_id,
         ).run();
 
       if (payment?.id) {
