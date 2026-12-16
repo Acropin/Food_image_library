@@ -8,6 +8,7 @@ import {
   ACROPIN_MONTHLY_IMAGE_UPLOAD_LIMIT,
   ACROPIN_MONTHLY_REQUEST_LIMIT,
   ACROPIN_MONTHLY_TOTAL_COUNT,
+  getRazorpayMode,
   createAcropinSubscription,
   getOrCreateAcropinMonthlyPlan,
   razorpayRequest,
@@ -174,6 +175,7 @@ type AcropinSubscriptionRow = {
   owner_id: string;
   razorpay_subscription_id: string;
   razorpay_plan_id: string;
+  razorpay_mode: 'test' | 'live';
   status: string;
   current_start: number | null;
   current_end: number | null;
@@ -227,10 +229,15 @@ function subscriptionIsActive(subscription: Pick<AcropinSubscriptionRow, 'status
   return subscription.current_end === null || subscription.current_end >= Math.floor(Date.now() / 1000);
 }
 
-async function latestOwnerSubscription(db: D1Database, ownerId: string): Promise<AcropinSubscriptionRow | null> {
+async function latestOwnerSubscription(
+  db: D1Database,
+  ownerId: string,
+  mode: 'test' | 'live',
+): Promise<AcropinSubscriptionRow | null> {
   return await db.prepare(`SELECT * FROM acropin_subscriptions
-    WHERE owner_id = ? ORDER BY created_at DESC LIMIT 1`)
-    .bind(ownerId).first<AcropinSubscriptionRow>() ?? null;
+    WHERE owner_id = ? AND razorpay_mode = ?
+    ORDER BY created_at DESC LIMIT 1`)
+    .bind(ownerId, mode).first<AcropinSubscriptionRow>() ?? null;
 }
 
 function subscriptionUsageWindow(subscription: AcropinSubscriptionRow) {
@@ -293,9 +300,10 @@ async function readCustomerUsage(db: D1Database, subscription: AcropinSubscripti
 async function requireCustomerSubscription(
   db: D1Database,
   access: { role: 'admin' } | { role: 'contributor'; profile: ContributorProfile },
+  mode: 'test' | 'live',
 ): Promise<AcropinSubscriptionRow | null> {
   if (access.role === 'admin' || !access.profile.id.startsWith('google_')) return null;
-  const subscription = await latestOwnerSubscription(db, access.profile.id);
+  const subscription = await latestOwnerSubscription(db, access.profile.id, mode);
   return subscriptionIsActive(subscription) ? subscription : null;
 }
 
@@ -1053,7 +1061,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     let customerUsageReserved = false;
     try {
       if (access.role === 'contributor' && access.profile.id.startsWith('google_')) {
-        customerSubscription = await latestOwnerSubscription(env.DB, access.profile.id);
+        customerSubscription = await latestOwnerSubscription(env.DB, access.profile.id, getRazorpayMode(env));
         if (!subscriptionIsActive(customerSubscription)) {
           return json({ error: 'An active Acropin subscription is required before uploading custom restaurant images.', code: 'SUBSCRIPTION_REQUIRED' }, 402);
         }
@@ -1549,11 +1557,15 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
 
   if (pathname === '/api/restaurant/billing' && method === 'GET') {
     const ownerId = ownerIdForAccess(access);
-    const subscription = await latestOwnerSubscription(env.DB, ownerId);
+    const subscription = await latestOwnerSubscription(env.DB, ownerId, getRazorpayMode(env));
     const usage = subscription ? await readCustomerUsage(env.DB, subscription) : null;
-    const apiKey = await env.DB.prepare(`SELECT id, key_prefix, label, created_at
-      FROM api_keys WHERE owner_id = ? AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1`)
-      .bind(ownerId).first<{ id: string; key_prefix: string | null; label: string; created_at: string }>();
+    const apiKey = await env.DB.prepare(`SELECT k.id, k.key_prefix, k.label, k.created_at
+      FROM api_keys k JOIN acropin_subscriptions s ON s.razorpay_subscription_id = k.subscription_id
+      WHERE k.owner_id = ? AND k.revoked_at IS NULL AND s.razorpay_mode = ?
+        AND s.status IN ('active', 'resumed')
+      ORDER BY k.created_at DESC LIMIT 1`)
+      .bind(ownerId, getRazorpayMode(env))
+      .first<{ id: string; key_prefix: string | null; label: string; created_at: string }>();
     const domains = await env.DB.prepare(`SELECT id, hostname, verification_token, verified_at, created_at
       FROM customer_domains WHERE owner_id = ? ORDER BY created_at DESC`)
       .bind(ownerId).all();
@@ -1649,13 +1661,13 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         }
         const now = new Date().toISOString();
         await env.DB.prepare(`INSERT INTO acropin_subscriptions (
-          id, owner_id, razorpay_subscription_id, razorpay_plan_id, status,
+          id, owner_id, razorpay_subscription_id, razorpay_plan_id, razorpay_mode, status,
           amount_paise, upfront_amount_paise, currency, current_start, current_end,
           charge_at, start_at, end_at, paid_count, total_count, cancel_at_cycle_end,
           monthly_requests_limit, monthly_image_upload_limit, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`)
           .bind(
-            crypto.randomUUID(), ownerId, provider.id, planId,
+            crypto.randomUUID(), ownerId, provider.id, planId, getRazorpayMode(env),
             provider.status || 'created',
             ACROPIN_MONTHLY_AMOUNT_PAISE, ACROPIN_FIRST_MONTH_UPFRONT_PAISE,
             provider.current_start ?? null, provider.current_end ?? null,
