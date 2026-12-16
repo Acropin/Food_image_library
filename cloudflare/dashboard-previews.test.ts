@@ -374,8 +374,10 @@ test('contributors see watermarked previews of other uploads and cannot preview 
   f.objects.set(asset.preview480Key!, Buffer.from('preview'));
   const secret = 'local-test-only';
   const settings = { ...f.env, CONTRIBUTOR_SESSION_SECRET: secret };
-  const save = (key: string, value: object) => f.db.prepare('INSERT INTO app_kv VALUES (?, ?, ?)')
-    .bind('app-data/' + key + '.json', JSON.stringify(value), '').run();
+  const save = (key: string, value: object) => f.db.prepare(
+    `INSERT INTO app_kv VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+  ).bind('app-data/' + key + '.json', JSON.stringify(value), '').run();
   await save('contributors', ['uploader', 'reader'].map((id) => ({ id, accessStatus: 'active' })));
   await save('restaurants', [{ id: 'venue', restaurantId: 'venue', ownerId: 'uploader', items: [] }]);
   const auth = (id: string) => {
@@ -462,8 +464,8 @@ test('GitHub and Google sessions submit photos at the size limit for review and 
   const f = fixture(t);
   const secret = 'test-session-signature-for-contributors';
   const ids = ['github_1', 'google_2'];
-  await f.db.prepare('INSERT INTO app_kv VALUES (?, ?, ?)')
-    .bind('app-data/contributors.json', JSON.stringify(ids.map(id => ({ id, login: id, accessStatus: 'active' }))), '').run();
+  await f.db.prepare('UPDATE app_kv SET value_json = ?, updated_at = ? WHERE key = ?')
+    .bind(JSON.stringify(ids.map(id => ({ id, login: id, accessStatus: 'active' }))), new Date().toISOString(), 'app-data/contributors.json').run();
   // A valid PNG with trailing padding exercises the exact 2.2 MB boundary without a large fixture in Git.
   for (const [index, id] of ids.entries()) {
     const png = await sharp({ create: { width: 800, height: 600, channels: 3, background: index ? 'red' : 'green' } }).png().toBuffer();
