@@ -207,6 +207,21 @@ async function releaseApiKeyRotationLock(db: D1Database, ownerId: string, token:
     .bind(ownerId, token).run();
 }
 
+async function acquireSubscriptionCreationLock(db: D1Database, ownerId: string): Promise<string | null> {
+  const now = Date.now();
+  const token = crypto.randomUUID();
+  await db.prepare('DELETE FROM acropin_subscription_creation_locks WHERE locked_at < ?')
+    .bind(now - 120_000).run();
+  const result = await db.prepare(`INSERT OR IGNORE INTO acropin_subscription_creation_locks (owner_id, lock_token, locked_at)
+    VALUES (?, ?, ?)`).bind(ownerId, token, now).run();
+  return result.meta.changes === 1 ? token : null;
+}
+
+async function releaseSubscriptionCreationLock(db: D1Database, ownerId: string, token: string): Promise<void> {
+  await db.prepare('DELETE FROM acropin_subscription_creation_locks WHERE owner_id = ? AND lock_token = ?')
+    .bind(ownerId, token).run();
+}
+
 function subscriptionIsActive(subscription: Pick<AcropinSubscriptionRow, 'status' | 'current_end'> | null | undefined): boolean {
   if (!subscription || !['active', 'resumed'].includes(subscription.status)) return false;
   return subscription.current_end === null || subscription.current_end >= Math.floor(Date.now() / 1000);
