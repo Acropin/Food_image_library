@@ -1630,6 +1630,26 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
 
 export async function expireDashboardAssets(env: DashboardEnv) {
   await retryPreviewPurges(env);
+
+  // Gradually mirror old approved images after CDN setup. This work happens
+  // on the scheduled trigger, never on image reads. Five records per run
+  // keeps free-tier CPU and R2 operations bounded.
+  if (env.PUBLIC_PREVIEWS && env.PUBLIC_PREVIEW_ORIGIN && env.IMAGE_CACHE_ZONE_ID && env.IMAGE_CACHE_PURGE_TOKEN) {
+    const { results } = await env.DB.prepare(`SELECT data FROM dashboard_assets
+      WHERE deleting = 0 AND status = 'approved'
+        AND coalesce(visibility, 'public') = 'public'
+        AND coalesce(json_extract(data, '$.preview480Key'), '') <> ''
+        AND coalesce(json_extract(data, '$.publicPreviewVersion'), '') = ''
+      ORDER BY updated_at DESC, id LIMIT 5`).all<{ data: string }>();
+    for (const row of results) {
+      try {
+        await publishDashboardPreview(env, JSON.parse(row.data) as DashboardAsset);
+      } catch (error) {
+        console.error('Public preview backfill deferred:', error);
+      }
+    }
+  }
+
   const days = (value: string | undefined, fallback: number) => Math.max(1, Math.min(365, Number(value) || fallback));
   const assets = await expiredAssets(env.DB, days(env.REJECTED_RETENTION_DAYS, 30), days(env.PENDING_RETENTION_DAYS, 90));
   for (const candidate of assets) {
