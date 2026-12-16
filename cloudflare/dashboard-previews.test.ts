@@ -897,13 +897,16 @@ test('subscribed restaurant uploads can stay privately customer-owned without gr
   }, { ...f.env, IMAGES: testBinding() });
   assert.equal(publicSharedUpload.status, 200,
     'a private customer copy must not block a properly licensed shared-library image of the same dish');
+  const sharedBody = await publicSharedUpload.json() as { asset: DashboardAsset };
+  assert.equal(sharedBody.asset.visibility, 'public');
+  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM dashboard_dish_claims WHERE asset_id = ?')
+    .bind(sharedBody.asset.id).first('n'), 1,
+    'the public shared contribution occupies the global dish claim');
 
   assert.equal(await f.db.prepare(`SELECT count(*) AS n FROM dashboard_assets WHERE json_extract(data, '$.contributorId') = ?`)
     .bind(customer.id).first('n'), 1);
   assert.equal(await f.db.prepare(`SELECT count(*) AS n FROM dashboard_assets WHERE json_extract(data, '$.contributorId') = ?`)
     .bind(secondCustomer.id).first('n'), 1);
-  assert.equal(await f.db.prepare(`SELECT count(*) AS n FROM dashboard_dish_claims WHERE universal_name = 'restaurant_signature_curry'`)
-    .first('n'), 1, 'only the shared public contribution occupies the global dish claim');
 });
 
 test('different photos cannot concurrently claim an already-submitted dish', async (t) => {
