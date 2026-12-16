@@ -667,6 +667,9 @@ export default function App() {
       if (!response.ok) throw new Error('Sign-out failed.');
       setCurrentContributor(null);
       setIsAdmin(false);
+      setBillingInfo(null);
+      setIssuedApiKey(null);
+      setCheckoutNotice(null);
       setAuthNotice(null);
       setDatasetData(null);
       setPendingAssets([]);
