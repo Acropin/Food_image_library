@@ -1612,7 +1612,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     }
 
     try {
-      const existing = await latestOwnerSubscription(env.DB, ownerId);
+      const existing = await latestOwnerSubscription(env.DB, ownerId, getRazorpayMode(env));
       if (existing && ['active', 'resumed', 'pending', 'halted', 'paused'].includes(existing.status)) {
         return json({ error: 'An existing subscription must be resumed or cancelled before creating another one.', subscriptionStatus: existing.status }, 409);
       }
@@ -1764,7 +1764,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
 
   if (pathname === '/api/restaurant/subscription/resume' && method === 'POST') {
     const ownerId = ownerIdForAccess(access);
-    const subscription = await latestOwnerSubscription(env.DB, ownerId);
+    const subscription = await latestOwnerSubscription(env.DB, ownerId, getRazorpayMode(env));
     if (!subscription) return json({ error: 'No subscription was found.' }, 404);
     if (subscription.status !== 'paused') {
       return json({ error: 'Only a paused Razorpay subscription can be resumed from this screen.', status: subscription.status }, 409);
@@ -1790,7 +1790,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
 
   if (pathname === '/api/restaurant/subscription/cancel' && method === 'POST') {
     const ownerId = ownerIdForAccess(access);
-    const subscription = await latestOwnerSubscription(env.DB, ownerId);
+    const subscription = await latestOwnerSubscription(env.DB, ownerId, getRazorpayMode(env));
     if (!subscription) return json({ error: 'No subscription was found.' }, 404);
 
     const active = subscriptionIsActive(subscription);
@@ -1833,7 +1833,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
 
   if (pathname === '/api/restaurant/api-key' && method === 'POST') {
     const ownerId = ownerIdForAccess(access);
-    const subscription = await latestOwnerSubscription(env.DB, ownerId);
+    const subscription = await latestOwnerSubscription(env.DB, ownerId, getRazorpayMode(env));
     if (!subscriptionIsActive(subscription) || !subscription) {
       return json({ error: 'An active paid subscription is required before creating an API key.', code: 'SUBSCRIPTION_REQUIRED' }, 402);
     }
@@ -1914,7 +1914,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
 
   if (pathname === '/api/restaurant/domains' && method === 'POST') {
     const ownerId = ownerIdForAccess(access);
-    const subscription = await latestOwnerSubscription(env.DB, ownerId);
+    const subscription = await latestOwnerSubscription(env.DB, ownerId, getRazorpayMode(env));
     if (!subscriptionIsActive(subscription)) return json({ error: 'An active subscription is required to register a domain.' }, 402);
     const body = await request.json().catch(() => null) as { domain?: unknown } | null;
     const rawDomain = typeof body?.domain === 'string' ? body.domain.trim().toLowerCase() : '';
