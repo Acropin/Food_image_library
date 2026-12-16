@@ -1100,6 +1100,7 @@ export default {
         });
       }
 
+      if (url.pathname.startsWith('/api/v1/assets/')) return await handleSignedDashboardAsset(request, env, url, context);
       if (url.pathname.startsWith('/api/v1/images/')) return await handleSignedImage(request, env, url, context);
       if (url.pathname.startsWith('/api/v1/admin/')) return await handleAdmin(request, env, url);
 
@@ -1108,11 +1109,7 @@ export default {
         if (!client) return json({ error: 'API access requires an approved key.' }, 401);
         const limit = await enforceCustomerLimit(client, env);
         if (limit) return limit;
-        const response = await lookupDashboardImages(request, env);
-        const headers = new Headers(response.headers);
-        for (const [name, value] of Object.entries(corsHeaders())) headers.set(name, value);
-        headers.set('Cache-Control', 'private, no-store');
-        return new Response(response.body, { status: response.status, headers });
+        return await handleDashboardLibraryLookup(request, env, url, client);
       }
 
       if (url.pathname === '/api/v1/catalog' || url.pathname.startsWith('/api/v1/catalog/')) {
@@ -1144,7 +1141,7 @@ export default {
         if (!client) return json({ error: 'API access requires an approved key. Contact the owner to request access.', contact: env.ACCESS_CONTACT_URL }, 401);
         const limitResponse = await enforceCustomerLimit(client, env);
         if (limitResponse) return limitResponse;
-        return await handleCatalogRequest(request, env, client);
+        return await handleDashboardLibraryLookup(request, env, url, client);
       }
 
       return json({ error: `API route not found: ${request.method} ${url.pathname}` }, 404);
