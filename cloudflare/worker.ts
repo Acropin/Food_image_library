@@ -325,6 +325,137 @@ async function verifyImageUrl(
   return crypto.subtle.verify('HMAC', hmacKey, signature as BufferSource, new TextEncoder().encode(payload));
 }
 
+function normalizeDomainHost(value: string): string | null {
+  try {
+    const parsed = new URL(value.includes('://') ? value : `https://${value}`);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port ||
+        parsed.pathname !== '/' || parsed.search || parsed.hash ||
+        !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$/u.test(parsed.hostname)) {
+      return null;
+    }
+    return parsed.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function signatureTextToBytes(value: string): Uint8Array | null {
+  if (!/^[A-Za-z0-9_-]{32,64}$/u.test(value)) return null;
+  const normalized = value.replaceAll('-', '+').replaceAll('_', '/');
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+  try { return Uint8Array.from(atob(padded), (character) => character.charCodeAt(0)); }
+  catch { return null; }
+}
+
+async function signDashboardAssetUrl(env: Env, clientId: string, assetId: string, domain: string, origin: string): Promise<string> {
+  if (!env.IMAGE_URL_SECRET) throw new Error('IMAGE_URL_SECRET is not configured on the Worker.');
+  const expires = Math.floor(Date.now() / 1000) + 300;
+  const payload = `${clientId}\n${assetId}\n480\n${domain}\n${expires}`;
+  const key = await importImageSigningKey(env, 'sign');
+  const signed = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload));
+  const signature = toBase64Url(new Uint8Array(signed));
+  const path = `/api/v1/assets/${encodeURIComponent(assetId)}/480.webp?client=${encodeURIComponent(clientId)}&domain=${encodeURIComponent(domain)}&exp=${expires}&sig=${signature}`;
+  return new URL(path, origin).toString();
+}
+
+async function verifyDashboardAssetUrl(env: Env, clientId: string, assetId: string, domain: string, expires: number, signatureText: string): Promise<boolean> {
+  const now = Math.floor(Date.now() / 1000);
+  if (!Number.isSafeInteger(expires) || expires < now || expires > now + 330) return false;
+  if (!env.IMAGE_URL_SECRET) return false;
+  const signature = signatureTextToBytes(signatureText);
+  if (!signature) return false;
+  const payload = `${clientId}\n${assetId}\n480\n${domain}\n${expires}`;
+  const key = await importImageSigningKey(env, 'verify');
+  return crypto.subtle.verify('HMAC', key, signature as BufferSource, new TextEncoder().encode(payload));
+}
+
+async function findVerifiedCustomerDomain(db: D1Database, ownerId: string, hostname: string) {
+  return db.prepare(`SELECT id, hostname FROM customer_domains
+    WHERE owner_id = ? AND hostname = ? AND verified_at IS NOT NULL LIMIT 1`)
+    .bind(ownerId, hostname).first<{ id: string; hostname: string }>();
+}
+
+function requestHost(request: Request): string | null {
+  const value = request.headers.get('Origin') || request.headers.get('Referer');
+  if (!value) return null;
+  try { return new URL(value).hostname.toLowerCase(); } catch { return null; }
+}
+
+async function handleSignedDashboardAsset(request: Request, env: Env, url: URL, clientHint?: string): Promise<Response> {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return json({ error: 'Method not allowed.' }, 405, { Allow: 'GET, HEAD' });
+  }
+  const match = /^\\/api\\/v1\\/assets\\/([A-Za-z0-9_-]{8,64})\\/480\\.webp$/u.exec(url.pathname);
+  if (!match) return json({ error: 'Image not found.' }, 404);
+  const assetId = match[1];
+  const clientId = url.searchParams.get('client') || '';
+  const domain = url.searchParams.get('domain') || '';
+  const expires = Number(url.searchParams.get('exp') || 0);
+  const signature = url.searchParams.get('sig') || '';
+  if (!clientId || clientId.length > 80 ||
+      !(await verifyDashboardAssetUrl(env, clientId, assetId, domain, expires, signature))) {
+    return json({ error: 'This image link is invalid or expired. Fetch a fresh library response using your API key.' }, 401);
+  }
+
+  const row = await env.DB.prepare(`SELECT ${API_CLIENT_COLUMNS}, tier FROM api_keys
+    WHERE id = ? AND revoked_at IS NULL LIMIT 1`)
+    .bind(clientId).first<ApiKeyRow>();
+  if (!row) return json({ error: 'The API key used to create this image link was revoked.' }, 401);
+  const client = customerClient(row);
+  const limitResponse = await enforceCustomerLimit(client, env);
+  if (limitResponse) return limitResponse;
+
+  let allowedDomain = '';
+  if (!client.owner) {
+    const normalized = normalizeDomainHost(domain);
+    if (!normalized || !client.ownerId) return json({ error: 'A verified customer domain is required.' }, 403);
+    const verifiedDomain = await findVerifiedCustomerDomain(env.DB, client.ownerId, normalized);
+    if (!verifiedDomain) return json({ error: 'This API key is not authorized for the requested domain.' }, 403);
+    const host = requestHost(request);
+    if (!host || host !== normalized) {
+      return json({ error: 'Image delivery is restricted to the registered customer website.' }, 403);
+    }
+    allowedDomain = normalized;
+  }
+
+  const asset = await assetById(env.DB, assetId);
+  if (!asset || asset.approvalStatus !== 'approved' || asset.deleting) {
+    return json({ error: 'Image is no longer available in the approved library.' }, 404);
+  }
+  const isPublic = (asset.visibility ?? 'public') === 'public';
+  const isOwnedPrivate = !isPublic && Boolean(client.ownerId) && asset.contributorId === client.ownerId;
+  if (!isPublic && !isOwnedPrivate) return json({ error: 'This image is not available to this customer.' }, 403);
+
+  const sourceKey = asset.storageKey;
+  const cache = (caches as CacheStorage & { default: Cache }).default;
+  const cacheKey = new Request(`${url.origin}/__acropin_paid_assets/${encodeURIComponent(asset.id)}?v=${encodeURIComponent(asset.updatedAt || '')}`);
+  let response = await cache.match(cacheKey);
+  if (!response) {
+    const object = await env.FOOD_ASSETS.get(sourceKey);
+    if (!object?.body) return json({ error: 'Image file is missing from storage.' }, 404);
+    const transformed = await env.IMAGES.input(object.body)
+      .transform({ width: 480, height: 480, fit: 'scale-down' })
+      .output({ format: 'image/webp', quality: menuImageQuality(480), anim: false });
+    response = transformed.response({
+      headers: {
+        'Content-Type': 'image/webp',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Acropin-Watermarked': '0',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+        'Cache-Control': 'private, no-store',
+        ...(allowedDomain ? { 'Access-Control-Allow-Origin': `https://${allowedDomain}`, Vary: 'Origin' } : {}),
+      },
+    });
+    context.waitUntil(Promise.resolve(cache.put(cacheKey, response.clone())));
+  }
+  const headers = new Headers(response.headers);
+  headers.set('Cache-Control', 'private, max-age=60');
+  headers.set('X-Acropin-Watermarked', '0');
+  if (allowedDomain) headers.set('Access-Control-Allow-Origin', `https://${allowedDomain}`);
+  if (request.method === 'HEAD') return new Response(null, { status: 200, headers });
+  return new Response(response.body, { status: response.status, headers });
+}
+
 function parseVariants(row: FoodImageRow): Record<string, ImageVariant> {
   try {
     const parsed = JSON.parse(row.variants_json) as Record<string, ImageVariant>;
