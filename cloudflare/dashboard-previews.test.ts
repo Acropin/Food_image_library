@@ -925,11 +925,34 @@ test('Razorpay payment.captured webhook fetches provider records before provisio
 
   const first = await webhook();
   assert.equal(first.status, 200);
-  assert.deepEqual(await first.json(), { received: true, processed: true });
+  assert.deepEqual(await first.json(), { received: true, verified: true, awaitingCheckoutVerification: true });
+  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM api_keys').first('n'), 0,
+    'the webhook must not issue a one-time plaintext API key that the customer cannot receive');
+
   const replay = await webhook();
   assert.equal(replay.status, 200);
-  assert.deepEqual(await replay.json(), { received: true, alreadyProcessed: true });
+  assert.deepEqual(await replay.json(), { received: true, verified: true, awaitingCheckoutVerification: true });
+
+  const paymentSignature = createHmac('sha256', secret).update(`${orderId}|${paymentId}`).digest('hex');
+  const checkout = await f.call('/api/restaurant/checkout/verify', {
+    method: 'POST',
+    headers: { ...admin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      razorpay_order_id: orderId,
+      razorpay_payment_id: paymentId,
+      razorpay_signature: paymentSignature,
+      plan: 'monthly',
+    }),
+  }, env);
+  assert.equal(checkout.status, 200);
+  const checkoutBody = await checkout.json() as { apiKey: string; verified: boolean };
+  assert.equal(checkoutBody.verified, true);
+  assert.match(checkoutBody.apiKey, /^acropin_live_/u);
   assert.equal(await f.db.prepare('SELECT count(*) AS n FROM api_keys').first('n'), 1);
+
+  const completedWebhook = await webhook();
+  assert.equal(completedWebhook.status, 200);
+  assert.deepEqual(await completedWebhook.json(), { received: true, alreadyProcessed: true });
 });
 
 test('concurrent dataset target additions do not overwrite one another or create duplicate slugs', async (t) => {
