@@ -1092,6 +1092,70 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   assert.equal(keyBody.monthlyRequestsLimit, 5_000);
   assert.ok(keyBody.keyPrefix.endsWith('...'));
 
+  const wrongMethod = await f.call('/api/webhooks/razorpay', { method: 'GET' });
+  assert.equal(wrongMethod.status, 405, 'Razorpay webhook endpoint accepts POST only');
+
+  // Refund webhooks are recorded in a separate ledger and update payment status.
+  const refundPaymentId = 'pay_refundfixture';
+  const nowIso = new Date().toISOString();
+  await f.db.prepare(`INSERT INTO acropin_subscription_payments
+    (razorpay_payment_id, razorpay_subscription_id, owner_id, amount_paise, currency, status, paid_at, created_at)
+    VALUES (?, ?, ?, ?, 'INR', 'captured', ?, ?)`)
+    .bind(refundPaymentId, subscriptionId, 'admin_owner', 19_900, cycleStart, nowIso).run();
+
+  const sendRefund = async (refundId: string, refundAmount: number, totalRefunded: number, eventId: string) => {
+    const rawRefund = JSON.stringify({
+      event: 'refund.processed',
+      payload: {
+        refund: { entity: {
+          id: refundId, payment_id: refundPaymentId, amount: refundAmount,
+          currency: 'INR', status: 'processed', created_at: cycleStart,
+        } },
+        payment: { entity: {
+          id: refundPaymentId, subscription_id: subscriptionId, amount: 19_900,
+          amount_refunded: totalRefunded, currency: 'INR', status: 'captured',
+          refund_status: totalRefunded >= 19_900 ? 'full' : 'partial',
+        } },
+      },
+    });
+    const signature = createHmac('sha256', 'fixture-webhook-secret').update(rawRefund).digest('hex');
+    return f.call('/api/webhooks/razorpay', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Razorpay-Signature': signature,
+        'X-Razorpay-Event-Id': eventId,
+      },
+      body: rawRefund,
+    });
+  };
+
+  const partialRefund = await sendRefund('rfnd_partial001', 9_900, 9_900, 'evt_refund_partial_001');
+  assert.equal(partialRefund.status, 200, await partialRefund.clone().text());
+  assert.deepEqual(await partialRefund.json(), {
+    received: true, processed: true, paymentId: refundPaymentId,
+    refundedAmountPaise: 9_900, refundStatus: 'partial',
+  });
+  const partialPayment = await f.db.prepare(`SELECT amount_refunded_paise, refund_status, status
+    FROM acropin_subscription_payments WHERE razorpay_payment_id = ?`)
+    .bind(refundPaymentId).first<{ amount_refunded_paise: number; refund_status: string; status: string }>();
+  assert.deepEqual(partialPayment, {
+    amount_refunded_paise: 9_900, refund_status: 'partial', status: 'partially_refunded',
+  });
+
+  const finalRefund = await sendRefund('rfnd_final001', 10_000, 19_900, 'evt_refund_final_001');
+  assert.equal(finalRefund.status, 200, await finalRefund.clone().text());
+  assert.equal((await finalRefund.json() as { refundStatus: string }).refundStatus, 'full');
+  assert.equal(await f.db.prepare(`SELECT COUNT(*) AS n FROM acropin_subscription_refunds
+    WHERE razorpay_payment_id = ? AND status = 'processed'`)
+    .bind(refundPaymentId).first('n'), 2);
+  const fullyRefundedPayment = await f.db.prepare(`SELECT amount_refunded_paise, refund_status, status
+    FROM acropin_subscription_payments WHERE razorpay_payment_id = ?`)
+    .bind(refundPaymentId).first<{ amount_refunded_paise: number; refund_status: string; status: string }>();
+  assert.deepEqual(fullyRefundedPayment, {
+    amount_refunded_paise: 19_900, refund_status: 'full', status: 'refunded',
+  });
+
   const domainResponse = await f.call('/api/restaurant/domains', {
     method: 'POST', headers: admin, body: JSON.stringify({ domain: 'menu.example.com' }),
   });
