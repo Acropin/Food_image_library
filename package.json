@@ -13,6 +13,7 @@
     "prestart": "npm run build:food-images",
     "start": "tsx server.ts",
     "prebuild": "npm run build:food-images",
+    "pretest": "npm run build:food-images",
     "build": "vite build",
     "cloudflare:dev": "wrangler dev",
     "cloudflare:lint": "tsc --noEmit -p cloudflare/tsconfig.json",
