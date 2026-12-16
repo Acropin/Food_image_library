@@ -8,7 +8,8 @@ export interface RazorpayCredentials {
 
 export const ACROPIN_MONTHLY_AMOUNT_PAISE = 9_900;
 export const ACROPIN_FIRST_MONTH_UPFRONT_PAISE = 10_000;
-export const ACROPIN_MONTHLY_TOTAL_COUNT = 120;
+// Razorpay allows subscriptions up to 100 years; 1,200 monthly cycles avoids a forced ten-year renewal.
+export const ACROPIN_MONTHLY_TOTAL_COUNT = 1_200;
 export const ACROPIN_MONTHLY_REQUEST_LIMIT = 5_000;
 export const ACROPIN_MONTHLY_IMAGE_UPLOAD_LIMIT = 10;
 
