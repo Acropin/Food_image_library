@@ -191,6 +191,7 @@ type AcropinSubscriptionRow = {
   cancel_at_cycle_end: number;
   monthly_requests_limit: number;
   monthly_image_upload_limit: number;
+  quota_source: 'provisional-default' | 'admin-configured';
 };
 
 function ownerIdForAccess(access: { role: 'admin' } | { role: 'contributor'; profile: ContributorProfile }): string {
@@ -1695,7 +1696,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         period: 'monthly',
         apiRequestsPerCycle: subscription?.monthly_requests_limit ?? quotaDefaults.monthlyRequestsLimit,
         customImageUploadsPerCycle: subscription?.monthly_image_upload_limit ?? quotaDefaults.monthlyImageUploadLimit,
-        quotaSource: subscription ? 'subscription' : quotaDefaults.source,
+        quotaSource: subscription?.quota_source ?? quotaDefaults.source,
       },
       subscription,
       subscriptionActive: subscriptionIsActive(subscription),
@@ -1865,8 +1866,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
           id, owner_id, razorpay_subscription_id, razorpay_plan_id, razorpay_mode, status,
           amount_paise, upfront_amount_paise, currency, current_start, current_end,
           charge_at, start_at, end_at, paid_count, total_count, cancel_at_cycle_end,
-          monthly_requests_limit, monthly_image_upload_limit, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`)
+          monthly_requests_limit, monthly_image_upload_limit, quota_source, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`)
           .bind(
             crypto.randomUUID(), ownerId, provider.id, planId, getRazorpayMode(env),
             provider.status || 'created',
@@ -1874,7 +1875,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
             provider.current_start ?? null, provider.current_end ?? null,
             provider.charge_at ?? null, provider.start_at ?? null, provider.end_at ?? null,
             provider.paid_count ?? 0, provider.total_count ?? ACROPIN_MONTHLY_TOTAL_COUNT,
-            quotaDefaults.monthlyRequestsLimit, quotaDefaults.monthlyImageUploadLimit, now, now,
+            quotaDefaults.monthlyRequestsLimit, quotaDefaults.monthlyImageUploadLimit, quotaDefaults.source, now, now,
           ).run();
       } catch (error) {
         // If Razorpay created a subscription but the local record failed, cancel
