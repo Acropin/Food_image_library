@@ -438,9 +438,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   // Auth status
   if (pathname === '/api/auth/status' && method === 'GET') {
     const contributor = await getSessionContributor(request, env);
-    const catalog = contributor ? await listAssets(env.DB) : [];
-    const contributionCount = contributor ? countUserContributions(contributor, catalog) : 0;
     const adminAuthenticated = isLibraryOwner(contributor);
+    const catalog = contributor && !adminAuthenticated ? await listAssets(env.DB) : [];
+    const contributionCount = contributor && !adminAuthenticated ? countUserContributions(contributor, catalog) : 0;
     const github = getGitHubConfig(env, url);
     const google = getGoogleConfig(env, url);
     return json(
