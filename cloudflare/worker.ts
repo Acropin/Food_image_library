@@ -2,7 +2,7 @@
 
 import { reserveUpload } from './dashboard-catalog';
 import { lookupDashboardImages } from './dashboard-public-api';
-import { assetById, type DashboardAsset } from './dashboard-assets';
+import { assetById } from './dashboard-assets';
 import { menuImageQuality, negotiatePhotoFormat } from '../src/lib/images/delivery-policy';
 import { previewWatermark, previewWatermarkWidth } from '../src/lib/images/preview-watermark';
 import { expireDashboardAssets, handleDashboardApi, type DashboardEnv } from './dashboard';
@@ -419,7 +419,7 @@ async function handleSignedDashboardAsset(request: Request, env: Env, url: URL, 
   }
 
   const asset = await assetById(env.DB, assetId);
-  if (!asset || asset.approvalStatus !== 'approved' || asset.deleting) {
+  if (!asset || asset.approvalStatus !== 'approved') {
     return json({ error: 'Image is no longer available in the approved library.' }, 404);
   }
   const isPublic = (asset.visibility ?? 'public') === 'public';
@@ -641,10 +641,15 @@ async function handleSignedImage(request: Request, env: Env, url: URL, context: 
   let client = ownerClient();
   if (clientId !== 'owner') {
     const row = await env.DB.prepare(
-      `SELECT ${API_CLIENT_COLUMNS} FROM api_keys WHERE id = ? AND revoked_at IS NULL LIMIT 1`
+      `SELECT ${API_CLIENT_COLUMNS}, tier FROM api_keys WHERE id = ? AND revoked_at IS NULL LIMIT 1`
     ).bind(clientId).first<ApiKeyRow>();
     if (!row) return json({ error: 'The API key used to create this image link was revoked.' }, 401);
     client = customerClient(row);
+    if (!client.ownerId) return json({ error: 'This legacy image link is no longer supported. Fetch a fresh library response.' }, 403);
+    const host = requestHost(request);
+    if (!host || !(await findVerifiedCustomerDomain(env.DB, client.ownerId, host))) {
+      return json({ error: 'Image delivery is restricted to verified customer domains.' }, 403);
+    }
   }
 
   const limitResponse = await enforceCustomerLimit(client, env);
