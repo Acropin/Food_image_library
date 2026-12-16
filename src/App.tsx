@@ -67,7 +67,7 @@ interface DatasetResponse {
   rows: InventoryTableRow[];
 }
 
-type ContributionLicense = '' | 'CC0' | 'CC-BY-4.0';
+type ContributionLicense = '' | 'CC0' | 'CC-BY-4.0' | 'CUSTOMER_PRIVATE';
 
 type AccessState = 'checking' | 'required' | 'unconfigured' | 'authenticated' | 'blocked' | 'unavailable';
 type UserRoleView = 'landing' | 'viewer' | 'contributor' | 'restaurant_owner';
@@ -197,6 +197,10 @@ export default function App() {
   const selectedTarget = (datasetData?.rows ?? []).find((row) => row.id === selectedTargetId);
   const dishTitle = selectedTarget?.name ?? customDishName.trim();
   const universalSlug = selectedTarget?.universalSlug ?? (dishTitle ? dishTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') : '');
+  const isPrivateCustomerUpload = roleView === 'restaurant_owner' && !allowPublicUse;
+  const effectiveContributionLicense: ContributionLicense = isPrivateCustomerUpload
+    ? 'CUSTOMER_PRIVATE'
+    : licenseType === 'CUSTOMER_PRIVATE' ? '' : licenseType;
 
   // Acropin SaaS subscription, API key and verified domain state
   const [billingInfo, setBillingInfo] = useState<CustomerBillingInfo | null>(null);
@@ -495,11 +499,11 @@ export default function App() {
       setErrorMessage('Select a dish from the menu list or enter a dish name.');
       return;
     }
-    if (!licenseType || !rightsAttested) {
-      setErrorMessage('Select a license and confirm you have the right to share this image.');
+    if (!effectiveContributionLicense || !rightsAttested) {
+      setErrorMessage('Confirm that you have the rights needed for this image and its selected use.');
       return;
     }
-    if (licenseType === 'CC-BY-4.0' && !requiredAttribution.trim()) {
+    if (effectiveContributionLicense === 'CC-BY-4.0' && !requiredAttribution.trim()) {
       setErrorMessage('Attribution text is required for CC-BY-4.0 images.');
       return;
     }
@@ -523,7 +527,7 @@ export default function App() {
             const fd = new FormData();
             fd.append('image', item);
             fd.append('dishTitle', item.name.replace(/\.[^.]+$/u, '').replace(/[-_]+/g, ' ').trim() || 'Food Dish');
-            fd.append('licenseType', licenseType);
+            fd.append('licenseType', effectiveContributionLicense);
             fd.append('rightsAttested', 'true');
             fd.append('requiredAttribution', requiredAttribution);
             fd.append('allowPublicUse', String(roleView !== 'restaurant_owner' || allowPublicUse));
@@ -552,7 +556,7 @@ export default function App() {
         formData.append('universalName', universalSlug);
         formData.append('contributorGitHub', contributorGitHub);
         formData.append('submitDirect', String(submitDirect));
-        formData.append('licenseType', licenseType);
+        formData.append('licenseType', effectiveContributionLicense);
         formData.append('requiredAttribution', requiredAttribution);
         formData.append('rightsAttested', String(rightsAttested));
         formData.append('allowPublicUse', String(roleView === 'restaurant_owner' ? allowPublicUse : true));
@@ -1868,19 +1872,30 @@ export default function App() {
                       <label htmlFor="contribution-license" className="block text-[11px] text-slate-400 mb-1">License *</label>
                       <select
                         id="contribution-license"
-                        value={licenseType}
+                        value={effectiveContributionLicense}
                         onChange={(e) => setLicenseType(e.target.value as ContributionLicense)}
                         required
-                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-hidden"
+                        disabled={isPrivateCustomerUpload}
+                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-hidden disabled:opacity-80"
                       >
-                        <option value="">Select a license</option>
-                        <option value="CC0">CC0-1.0</option>
-                        <option value="CC-BY-4.0">CC-BY-4.0</option>
+                        {isPrivateCustomerUpload ? (
+                          <option value="CUSTOMER_PRIVATE">Customer-owned · Private to your restaurant</option>
+                        ) : (
+                          <>
+                            <option value="">Select a license</option>
+                            <option value="CC0">CC0-1.0</option>
+                            <option value="CC-BY-4.0">CC-BY-4.0</option>
+                          </>
+                        )}
                       </select>
                     </div>
                   </div>
 
-                  <p className="text-[11px] leading-relaxed text-slate-500">No source or proof links are needed here. Choose the license you can grant and confirm the rights checkbox; reviewers can still reject submissions that do not meet the library license rules.</p>
+                  <p className="text-[11px] leading-relaxed text-slate-500">
+                    {isPrivateCustomerUpload
+                      ? 'Private customer images stay isolated to your restaurant account. Acropin may process and optimize the image for your menu, but it will not enter the public shared library.'
+                      : 'Public shared-library images require CC0-1.0 or CC-BY-4.0 rights and team review before release.'}
+                  </p>
 
                   {licenseType === 'CC-BY-4.0' && (
                     <div>
@@ -1918,7 +1933,11 @@ export default function App() {
                       required
                       className="mt-0.5 rounded border-slate-700 text-emerald-500 focus:ring-0"
                     />
-                    <span>I created this image or have permission to redistribute it under the selected license.</span>
+                    <span>
+                      {isPrivateCustomerUpload
+                        ? 'I own this image or have permission for Acropin to process and display it privately for my restaurant.'
+                        : 'I created this image or have permission to redistribute it under the selected Creative Commons license.'}
+                    </span>
                   </label>
 
                   {!isAdmin && <p className="border-t border-slate-800/80 pt-3 text-[11px] leading-relaxed text-amber-200/80">
