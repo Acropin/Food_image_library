@@ -1760,44 +1760,70 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     if (!subscriptionIsActive(subscription) || !subscription) {
       return json({ error: 'An active paid subscription is required before creating an API key.', code: 'SUBSCRIPTION_REQUIRED' }, 402);
     }
-    const body = await request.json().catch(() => ({})) as { rotate?: boolean; label?: string };
-    const label = String(body.label || (access.role === 'contributor' ? access.profile.login : 'Acropin owner')).trim().slice(0, 80);
-    const existing = await env.DB.prepare(`SELECT id, key_prefix FROM api_keys
-      WHERE owner_id = ? AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1`)
-      .bind(ownerId).first<{ id: string; key_prefix: string | null }>();
-    if (existing && !body.rotate) {
+    const body = await request.json().catch(() => ({})) as { rotate?: unknown; label?: unknown };
+    if (body.rotate !== undefined && typeof body.rotate !== 'boolean') {
+      return json({ error: 'rotate must be true or false.' }, 400);
+    }
+    if (body.label !== undefined && (typeof body.label !== 'string' || body.label.length > 160)) {
+      return json({ error: 'API key label must be 160 characters or fewer.' }, 400);
+    }
+
+    // Serialize create/rotate per customer. Otherwise two simultaneous rotate
+    // requests can revoke the key returned by the other request.
+    const lockToken = await acquireApiKeyRotationLock(env.DB, ownerId);
+    if (!lockToken) {
       return json({
-        apiKey: null,
-        keyPrefix: existing.key_prefix,
-        alreadyExists: true,
-        message: 'For security, an existing API key cannot be displayed again. Rotate it to create a new key.',
+        error: 'An API key operation is already in progress for this account. Retry in a few seconds.',
+        code: 'API_KEY_OPERATION_IN_PROGRESS',
       }, 409);
     }
 
-    if (existing && body.rotate) {
-      await env.DB.prepare('UPDATE api_keys SET revoked_at = ? WHERE owner_id = ? AND revoked_at IS NULL')
-        .bind(new Date().toISOString(), ownerId).run();
-    }
-    const rawKey = `acropin_live_${randomBytes(24).toString('hex')}`;
-    const keyId = crypto.randomUUID();
-    const keyPrefix = rawKey.slice(0, 20) + '...';
-    const expiry = subscription.current_end ? subscription.current_end * 1000 : null;
-    await env.DB.prepare(`INSERT INTO api_keys (
-      id, key_hash, label, requests_per_minute, requests_per_day, created_at,
-      subscription_expires_at, tier, owner_id, subscription_id,
-      monthly_requests_limit, key_prefix
-    ) VALUES (?, ?, ?, 120, ?, ?, ?, 'premium', ?, ?, ?, ?)`)
-      .bind(keyId, sha256Hex(rawKey), label || 'Acropin customer', ACROPIN_MONTHLY_REQUEST_LIMIT,
-        new Date().toISOString(), expiry, ownerId, subscription.razorpay_subscription_id,
-        subscription.monthly_requests_limit, keyPrefix).run();
+    try {
+      const existing = await env.DB.prepare(`SELECT id, key_prefix FROM api_keys
+        WHERE owner_id = ? AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1`)
+        .bind(ownerId).first<{ id: string; key_prefix: string | null }>();
+      if (existing && body.rotate !== true) {
+        return json({
+          apiKey: null,
+          keyPrefix: existing.key_prefix,
+          alreadyExists: true,
+          message: 'For security, an existing API key cannot be displayed again. Rotate it to create a new key.',
+        }, 409);
+      }
 
-    return json({
-      apiKey: rawKey,
-      keyPrefix,
-      message: 'Copy this API key now. The full key is shown only once.',
-      monthlyRequestsLimit: subscription.monthly_requests_limit,
-      subscriptionId: subscription.razorpay_subscription_id,
-    }, 201);
+      const rawKey = `acropin_live_${randomBytes(24).toString('hex')}`;
+      const keyId = crypto.randomUUID();
+      const keyPrefix = rawKey.slice(0, 20) + '...';
+      const expiry = subscription.current_end ? subscription.current_end * 1000 : null;
+      const statements: D1PreparedStatement[] = [];
+      if (existing) {
+        statements.push(env.DB.prepare('UPDATE api_keys SET revoked_at = ? WHERE owner_id = ? AND revoked_at IS NULL')
+          .bind(new Date().toISOString(), ownerId));
+      }
+      statements.push(env.DB.prepare(`INSERT INTO api_keys (
+        id, key_hash, label, requests_per_minute, requests_per_day, created_at,
+        subscription_expires_at, tier, owner_id, subscription_id,
+        monthly_requests_limit, key_prefix
+      ) VALUES (?, ?, ?, 120, ?, ?, ?, 'premium', ?, ?, ?, ?)`)
+        .bind(keyId, sha256Hex(rawKey), String(body.label || (access.role === 'contributor' ? access.profile.login : 'Acropin owner')).trim().slice(0, 80) || 'Acropin customer',
+          5_000, new Date().toISOString(), expiry, ownerId, subscription.razorpay_subscription_id,
+          subscription.monthly_requests_limit, keyPrefix));
+
+      // D1 batch executes the revoke + insert atomically. If insertion fails,
+      // the previous active key remains valid.
+      await env.DB.batch(statements);
+      return json({
+        apiKey: rawKey,
+        keyPrefix,
+        message: 'Copy this API key now. The full key is shown only once.',
+        monthlyRequestsLimit: subscription.monthly_requests_limit,
+        subscriptionId: subscription.razorpay_subscription_id,
+      }, 201);
+    } finally {
+      await releaseApiKeyRotationLock(env.DB, ownerId, lockToken).catch((error) => {
+        console.error('Could not release customer API-key lock:', error);
+      });
+    }
   }
 
   if (pathname === '/api/restaurant/domains' && method === 'GET') {
