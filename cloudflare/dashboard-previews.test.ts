@@ -1171,7 +1171,7 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   const partialPayment = await f.db.prepare(`SELECT amount_refunded_paise, refund_status, status
     FROM acropin_subscription_payments WHERE razorpay_payment_id = ?`)
     .bind(refundPaymentId).first<{ amount_refunded_paise: number; refund_status: string; status: string }>();
-  assert.deepEqual(partialPayment, {
+  assert.deepEqual({ ...partialPayment }, {
     amount_refunded_paise: 9_900, refund_status: 'partial', status: 'partially_refunded',
   });
 
@@ -1184,7 +1184,7 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   const fullyRefundedPayment = await f.db.prepare(`SELECT amount_refunded_paise, refund_status, status
     FROM acropin_subscription_payments WHERE razorpay_payment_id = ?`)
     .bind(refundPaymentId).first<{ amount_refunded_paise: number; refund_status: string; status: string }>();
-  assert.deepEqual(fullyRefundedPayment, {
+  assert.deepEqual({ ...fullyRefundedPayment }, {
     amount_refunded_paise: 19_900, refund_status: 'full', status: 'refunded',
   });
 
