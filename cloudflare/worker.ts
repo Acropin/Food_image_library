@@ -489,7 +489,15 @@ async function handleDashboardLibraryLookup(
   let lookupRequest = request;
   if (url.pathname === '/api/v1/catalog' || url.pathname.startsWith('/api/v1/catalog/')) {
     const target = new URL(url);
-    target.pathname = target.pathname.replace('/api/v1/catalog', '/api/v1/library');
+    const suffix = target.pathname.slice('/api/v1/catalog'.length).replace(/^\\/+|\\/+$/gu, '');
+    target.pathname = '/api/v1/library';
+    if (suffix) {
+      let slug = '';
+      try { slug = decodeURIComponent(suffix); }
+      catch { return json({ error: 'Invalid image slug encoding.' }, 400); }
+      if (!/^[a-z0-9_-]{1,100}$/u.test(slug)) return json({ error: 'Invalid food image slug.' }, 400);
+      target.searchParams.set('slug', slug);
+    }
     if (!target.searchParams.has('q') && target.searchParams.has('search')) {
       target.searchParams.set('q', target.searchParams.get('search') || '');
     }
