@@ -1,6 +1,7 @@
 import { PHOTO_LIMIT_BYTES, PHOTO_LIMIT_MESSAGE } from '../src/lib/images/photo-limit';
 import { reserveUpload, releaseUploadReservation } from './dashboard-catalog';
 import { claimDish, commitDishClaim, releaseDishClaim } from './dashboard-dish-claims';
+import { mutateKvJson } from './dashboard-kv';
 /// <reference types="@cloudflare/workers-types" />
 
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -167,7 +168,7 @@ async function readKvJson<T>(env: DashboardEnv, key: string, fallback: T): Promi
   try {
     return JSON.parse(row.value_json) as T;
   } catch {
-    return fallback;
+    throw new Error(`Stored JSON value at ${key} is malformed. Refusing to treat it as empty data.`);
   }
 }
 
@@ -176,9 +177,7 @@ async function writeKvJson<T>(env: DashboardEnv, key: string, value: T): Promise
   await env.DB.prepare(
     `INSERT INTO app_kv (key, value_json, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
-  )
-    .bind(key, JSON.stringify(value), now)
-    .run();
+  ).bind(key, JSON.stringify(value), now).run();
 }
 
 async function listContributors(env: DashboardEnv): Promise<StoredContributorProfile[]> {
@@ -202,20 +201,7 @@ async function upsertContributor(
     profileUrl: string;
   }
 ): Promise<StoredContributorProfile> {
-  const all = await listContributors(env);
   const now = new Date().toISOString();
-  const existing = all.find((c) => c.id === input.id);
-  if (existing) {
-    existing.login = input.login;
-    existing.name = input.name;
-    if (input.email) existing.email = input.email;
-    existing.avatarUrl = input.avatarUrl;
-    existing.profileUrl = input.profileUrl;
-    existing.updatedAt = now;
-    existing.lastLoginAt = now;
-    await writeKvJson(env, CONTRIBUTORS_KV_KEY, all);
-    return existing;
-  }
   const created: StoredContributorProfile = {
     id: input.id,
     githubId: input.githubId,
@@ -230,9 +216,28 @@ async function upsertContributor(
     updatedAt: now,
     lastLoginAt: now,
   };
-  all.push(created);
-  await writeKvJson(env, CONTRIBUTORS_KV_KEY, all);
-  return created;
+  return mutateKvJson<StoredContributorProfile[], StoredContributorProfile>(env.DB, CONTRIBUTORS_KV_KEY, [], (all) => {
+    const index = all.findIndex((profile) => profile.id === input.id);
+    if (index >= 0) {
+      const existing = all[index];
+      const updated: StoredContributorProfile = {
+        ...existing,
+        githubId: input.githubId ?? existing.githubId,
+        login: input.login,
+        name: input.name ?? existing.name,
+        email: input.email || existing.email,
+        avatarUrl: input.avatarUrl,
+        profileUrl: input.profileUrl,
+        // Preserve accessStatus and contributionCount across OAuth logins.
+        updatedAt: now,
+        lastLoginAt: now,
+      };
+      const next = [...all];
+      next[index] = updated;
+      return { value: next, result: updated };
+    }
+    return { value: [...all, created], result: created };
+  });
 }
 
 function makeSessionToken(profileId: string, secret: string): string {
@@ -726,13 +731,21 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     if (!body.status || !['active', 'blocked'].includes(body.status)) {
       return json({ error: 'Access status must be active or blocked.' }, 400);
     }
-    const all = await listContributors(env);
-    const target = all.find((c) => c.id === decodeURIComponent(contributorAccessMatch[1]));
+    const target = await mutateKvJson<StoredContributorProfile[], { ownerManaged: true } | { contributor: StoredContributorProfile } | undefined>(env.DB, CONTRIBUTORS_KV_KEY, [], (all) => {
+      const index = all.findIndex((profile) => profile.id === decodeURIComponent(contributorAccessMatch[1]));
+      if (index < 0) return { value: all, result: undefined };
+      const current = all[index];
+      if (isGitHubOwner(current, env)) {
+        return { value: all, result: { ownerManaged: true as const } };
+      }
+      const updated = { ...current, accessStatus: body.status!, updatedAt: new Date().toISOString() };
+      const next = [...all];
+      next[index] = updated;
+      return { value: next, result: { contributor: updated } };
+    });
     if (!target) return json({ error: 'Contributor profile not found.' }, 404);
-    if (isGitHubOwner(target, env)) return json({ error: 'Owner access is managed through the dashboard configuration.' }, 403);
-    target.accessStatus = body.status;
-    await writeKvJson(env, CONTRIBUTORS_KV_KEY, all);
-    return json({ contributor: publicContributor(target) });
+    if ('ownerManaged' in target) return json({ error: 'Owner access is managed through the dashboard configuration.' }, 403);
+    return json({ contributor: publicContributor(target.contributor) });
   }
 
   // Canonical dishes
@@ -1125,13 +1138,13 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     } catch (err) {
       return json({ error: err instanceof Error ? err.message : 'Invalid CSV/spreadsheet data.' }, 400);
     }
-    const existing = await readKvJson<DatasetTargetItem[]>(env, TARGETS_KV_KEY, []);
-    const merged = [...existing];
-    const seenSlugs = new Set(existing.map((item) => item.universalSlug));
-    let addedCount = 0;
-    for (const row of imported) {
-      const slug = toUniversalFoodName(row.name).universalName;
-      if (!seenSlugs.has(slug)) {
+    const importedResult = await mutateKvJson<DatasetTargetItem[], { addedCount: number; total: number }>(env.DB, TARGETS_KV_KEY, [], (existing) => {
+      const merged = [...existing];
+      const seenSlugs = new Set(existing.map((item) => item.universalSlug));
+      let addedCount = 0;
+      for (const row of imported) {
+        const slug = toUniversalFoodName(row.name).universalName;
+        if (!slug || seenSlugs.has(slug)) continue;
         seenSlugs.add(slug);
         addedCount += 1;
         merged.push({
@@ -1146,35 +1159,41 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
           createdAt: new Date().toISOString(),
         });
       }
-    }
-    await writeKvJson(env, TARGETS_KV_KEY, merged);
-    return json({ success: true, importedCount: imported.length, addedCount, total: merged.length });
+      return { value: merged, result: { addedCount, total: merged.length } };
+    });
+    return json({ success: true, importedCount: imported.length, ...importedResult });
   }
 
   if (pathname === '/api/dataset/targets/add' && method === 'POST') {
     const body = (await request.json().catch(() => ({}))) as { name?: string; category?: string; dietary?: DatasetTargetDietary };
     const name = (body.name || '').trim();
     if (!name) return json({ error: 'Dish name is required.' }, 400);
-    const existing = await readKvJson<DatasetTargetItem[]>(env, TARGETS_KV_KEY, []);
+    const universalSlug = toUniversalFoodName(name).universalName;
+    if (!universalSlug) return json({ error: 'Dish name must produce a valid inventory identity.' }, 400);
     const created: DatasetTargetItem = {
       id: crypto.randomUUID(),
       name,
-      universalSlug: toUniversalFoodName(name).universalName,
+      universalSlug,
       category: body.category || 'Uncategorized',
       dietary: body.dietary || 'unknown',
       createdAt: new Date().toISOString(),
     };
-    existing.push(created);
-    await writeKvJson(env, TARGETS_KV_KEY, existing);
-    return json({ success: true, target: created });
+    const target = await mutateKvJson<DatasetTargetItem[], { target: DatasetTargetItem; created: boolean }>(env.DB, TARGETS_KV_KEY, [], (existing) => {
+      const duplicate = existing.find((item) => item.universalSlug === universalSlug);
+      if (duplicate) return { value: existing, result: { target: duplicate, created: false } };
+      return { value: [...existing, created], result: { target: created, created: true } };
+    });
+    if (!target.created) return json({ error: 'This dish already exists in the inventory.', target: target.target }, 409);
+    return json({ success: true, target: target.target });
   }
 
   const deleteTargetMatch = /^\/api\/dataset\/targets\/([^/]+)$/u.exec(pathname);
   if (deleteTargetMatch && method === 'DELETE') {
     const id = decodeURIComponent(deleteTargetMatch[1]);
-    const existing = await readKvJson<DatasetTargetItem[]>(env, TARGETS_KV_KEY, []);
-    const next = existing.filter((t) => t.id !== id);
-    await writeKvJson(env, TARGETS_KV_KEY, next);
+    await mutateKvJson(env.DB, TARGETS_KV_KEY, [], (existing) => ({
+      value: existing.filter((target) => target.id !== id),
+      result: undefined,
+    }));
     return json({ success: true });
   }
 
