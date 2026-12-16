@@ -482,7 +482,7 @@ async function handleDashboardLibraryLookup(
     }
   }
 
-  if (!env.IMAGE_URL_SECRET) {
+  if (!client.owner && !env.IMAGE_URL_SECRET) {
     return json({ error: 'Signed image delivery is not configured. Contact Acropin support.' }, 503);
   }
 
@@ -496,10 +496,12 @@ async function handleDashboardLibraryLookup(
     lookupRequest = new Request(target, request);
   }
 
-  const response = await lookupDashboardImages(lookupRequest, env, {
-    ...(client.owner ? {} : { ownerId: client.ownerId! }),
-    createImageUrl: (asset) => signDashboardAssetUrl(env, client.id, asset.id, domain, url.origin),
-  });
+  const response = client.owner
+    ? await lookupDashboardImages(lookupRequest, env)
+    : await lookupDashboardImages(lookupRequest, env, {
+      ownerId: client.ownerId!,
+      createImageUrl: (asset) => signDashboardAssetUrl(env, client.id, asset.id, domain, url.origin),
+    });
   const headers = new Headers(response.headers);
   for (const [name, value] of Object.entries(corsHeaders())) headers.set(name, value);
   const origin = request.headers.get('Origin');
