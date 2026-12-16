@@ -12,8 +12,8 @@ import { test, type TestContext } from 'node:test';
 import sharp from 'sharp';
 import { processDashboardImage } from '../src/lib/images/dashboard-preview';
 import { handleDashboardApi, type DashboardEnv } from './dashboard';
-import { assetById, changeAssetStatus, listAssets, saveAsset, type DashboardAsset } from './dashboard-assets';
-import { versionPath } from './dashboard-image-cache';
+import { assetById, changeAssetStatus, countContributionsByProfile, listAssets, saveAsset, type DashboardAsset } from './dashboard-assets';
+import { mirrorUrl, previewVersion, publishPreview, versionPath } from './dashboard-image-cache';
 
 const origin = 'https://food-img.example';
 const OWNER_EMAIL = 'manish.rathaur.dev@gmail.com';
@@ -57,7 +57,7 @@ const sample = (id: string, partial: Partial<DashboardAsset> = {}) => ({
 function fixture(t: TestContext, seed: DashboardAsset[] = []) {
   const sqlite = new DatabaseSync(':memory:');
   t.after(() => sqlite.close());
-  for (const filename of ['0003_app_kv.sql', '0005_dashboard_asset_rows.sql', '0006_dashboard_preview_purges.sql', '0008_dashboard_upload_limits.sql', '0009_dashboard_dish_claims.sql']) {
+  for (const filename of ['0003_app_kv.sql', '0005_dashboard_asset_rows.sql', '0006_dashboard_preview_purges.sql', '0008_dashboard_upload_limits.sql', '0009_dashboard_dish_claims.sql', '0010_contributor_lookup_indexes.sql']) {
     if (filename.startsWith('0005')) sqlite.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').run('app-data/catalog.json', JSON.stringify(seed), '');
     sqlite.exec(readFileSync(new URL('./migrations/' + filename, import.meta.url), 'utf8'));
   }
@@ -268,6 +268,62 @@ test('approved image library shows one latest image per canonical dish slug', as
   const body = await response.json() as { count: number; assets: DashboardAsset[] };
   assert.equal(body.count, 2);
   assert.deepEqual(body.assets.map((asset) => asset.id), ['rajma-new', 'dal-fry']);
+});
+
+test('approved public previews are mirrored once and expose a direct immutable CDN URL', async (t) => {
+  const asset = sample('cdn-dal', {
+    universalName: 'dal-fry',
+    preview480Key: 'food-assets/cdn-dal/preview-480.webp',
+  });
+  const f = fixture(t, [asset]);
+  f.objects.set(asset.preview480Key!, fakeWebp);
+  const publicObjects = new Map<string, Uint8Array>();
+  let objectCacheControl = '';
+  const publicBucket = {
+    async put(key: string, body: ReadableStream<Uint8Array>, options: { httpMetadata?: { cacheControl?: string } }) {
+      publicObjects.set(key, new Uint8Array(await new Response(body).arrayBuffer()));
+      objectCacheControl = options.httpMetadata?.cacheControl || '';
+    },
+    async delete(keys: string | string[]) {
+      for (const key of [keys].flat()) publicObjects.delete(key);
+    },
+  } as unknown as R2Bucket;
+  const env = {
+    ...f.env,
+    PUBLIC_PREVIEWS: publicBucket,
+    PUBLIC_PREVIEW_ORIGIN: 'https://images.example',
+    IMAGE_CACHE_ZONE_ID: 'test-zone',
+    IMAGE_CACHE_PURGE_TOKEN: 'test-purge-token',
+  };
+
+  await publishPreview(env, asset, () => assetById(f.db, asset.id));
+  const stored = await assetById(f.db, asset.id);
+  assert.equal(stored?.publicPreviewVersion, previewVersion(asset));
+  assert.equal(publicObjects.size, 1);
+  assert.equal(objectCacheControl, 'public, max-age=31536000, immutable');
+  assert.equal(
+    mirrorUrl(env, stored!),
+    `https://images.example/previews/${previewVersion(asset)}/cdn-dal.webp`,
+  );
+
+  const revoked = { ...stored!, approvalStatus: 'revoked' as const };
+  assert.equal(mirrorUrl(env, revoked), undefined, 'revoked assets must never receive a public CDN URL');
+});
+
+test('contributor counts use indexed D1 identity columns', async (t) => {
+  const f = fixture(t, [
+    sample('github-asset', { contributorId: 'github_1', contributorGitHub: 'Rawdyrathaur' }),
+    sample('legacy-github-asset', { contributorGitHub: 'Rawdyrathaur' }),
+    sample('other-asset', { contributorId: 'google_2' }),
+  ]);
+  const counts = await countContributionsByProfile(f.db, [
+    { id: 'github_1', login: 'Rawdyrathaur', githubId: '116822525' },
+    { id: 'google_2', login: 'manish.rathaur.dev' },
+    { id: 'google_3', login: 'other' },
+  ]);
+  assert.equal(counts.get('github_1'), 2);
+  assert.equal(counts.get('google_2'), 1);
+  assert.equal(counts.get('google_3'), 0);
 });
 
 test('legacy migration retains duplicate IDs and keys, and concurrent review decisions persist', async (t) => {
