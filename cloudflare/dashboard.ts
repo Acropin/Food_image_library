@@ -1190,7 +1190,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   const deleteTargetMatch = /^\/api\/dataset\/targets\/([^/]+)$/u.exec(pathname);
   if (deleteTargetMatch && method === 'DELETE') {
     const id = decodeURIComponent(deleteTargetMatch[1]);
-    await mutateKvJson(env.DB, TARGETS_KV_KEY, [], (existing) => ({
+    await mutateKvJson<DatasetTargetItem[], void>(env.DB, TARGETS_KV_KEY, [], (existing) => ({
       value: existing.filter((target) => target.id !== id),
       result: undefined,
     }));
