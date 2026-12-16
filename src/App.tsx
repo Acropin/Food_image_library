@@ -1823,6 +1823,42 @@ const data = await response.json();`}</pre>
               <div className="rounded-xl border border-slate-800 bg-slate-900 p-4"><p className="text-[11px] text-slate-400">Pending / Halted</p><p className="mt-1 text-2xl font-bold text-amber-300">{adminSubscriptions.filter((item) => ['created', 'authenticated', 'pending', 'halted'].includes(item.status)).length}</p></div>
               <div className="rounded-xl border border-slate-800 bg-slate-900 p-4"><p className="text-[11px] text-slate-400">Recorded payments</p><p className="mt-1 text-2xl font-bold text-white">{adminSubscriptions.reduce((total, item) => total + Number(item.payment_count || 0), 0)}</p></div>
             </div>
+            <section className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+              <div>
+                <h3 className="text-base font-semibold text-white">Default quotas for new subscriptions</h3>
+                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  These allowances remain provisional until the customer package is finalized. Changes apply to new subscriptions only; existing subscriptions retain their saved limits.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="space-y-1 text-xs text-slate-300">
+                  Monthly API requests
+                  <input type="number" min={1} max={1000000} step={1}
+                    value={adminQuotaDraft.monthlyRequestsLimit}
+                    onChange={(event) => setAdminQuotaDraft((current) => ({ ...current, monthlyRequestsLimit: Number(event.target.value) }))}
+                    className="min-h-10 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 text-sm text-white" />
+                </label>
+                <label className="space-y-1 text-xs text-slate-300">
+                  Custom image uploads per cycle
+                  <input type="number" min={0} max={10000} step={1}
+                    value={adminQuotaDraft.monthlyImageUploadLimit}
+                    onChange={(event) => setAdminQuotaDraft((current) => ({ ...current, monthlyImageUploadLimit: Number(event.target.value) }))}
+                    className="min-h-10 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 text-sm text-white" />
+                </label>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <button type="button" disabled={adminQuotaSaving}
+                  onClick={() => void handleSaveAdminQuotaSettings()}
+                  className="min-h-10 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50">
+                  {adminQuotaSaving ? 'Saving…' : 'Save defaults'}
+                </button>
+                <span className="text-[11px] text-slate-400">
+                  Current setting: {adminQuotaSettings.source === 'admin-configured' ? 'Admin configured' : 'Provisional default'}
+                  {adminQuotaSettings.updatedAt ? ` · Updated ${new Date(adminQuotaSettings.updatedAt).toLocaleString()}` : ''}
+                </span>
+              </div>
+              {adminQuotaMessage && <p role="status" className="text-xs text-slate-300">{adminQuotaMessage}</p>}
+            </section>
             <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-900">
               <table className="w-full min-w-[980px] text-left text-xs">
                 <thead className="bg-slate-950 text-slate-400">
