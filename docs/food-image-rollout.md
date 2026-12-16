@@ -10,55 +10,35 @@ umask 077
 git branch --show-current
 npm ci
 export FOOD_LIBRARY_ORIGIN=https://food-img.acropin.com
-export FOOD_PROCESSOR_URL=https://YOUR_PROCESSOR_HOST/process
 export FOOD_PREVIEW_ORIGIN=https://YOUR_PREVIEW_HOST
 export FOOD_PREVIEW_BUCKET=acropin-food-public-previews
 export FOOD_ZONE_ID=YOUR_ACROPIN_COM_ZONE_ID
 export FOOD_OLD_MENU_URLS='https://food-img.acropin.com/api/images/food-assets/YOUR_SAVED_ASSET/v1/480.webp'
-export FOOD_SMOKE_JPEG=/absolute/path/to/test-food-photo.jpg
 ```
 
-Load `FOOD_LIBRARY_OWNER_KEY`, `IMAGE_PROCESSOR_TOKEN`, and
-`IMAGE_CACHE_PURGE_TOKEN` separately from your password manager. Disable shell
-tracing. Use actual saved menu URLs in `FOOD_OLD_MENU_URLS`, separated by
-spaces. Save verification output in the rollout log.
+Use the existing Worker owner key as `FOOD_LIBRARY_OWNER_KEY` for verification.
+The preview hostname and bucket are optional until step 4. The zone ID and
+`IMAGE_CACHE_PURGE_TOKEN` are for step 5. Keep all secrets out of Git.
 
-## 1. Host the Sharp processor and provision its shared secret
-
-On the Node host, check out the same rollout commit. Give the process the
-`IMAGE_PROCESSOR_TOKEN` environment variable, then run it under the host's
-service supervisor. The local listener binds to loopback by default.
+## 1. Verify the existing Cloudflare project
 
 ```bash
-npm ci
-PORT=8788 BIND_HOST=127.0.0.1 npx --no-install tsx scripts/dashboard-image-processor.ts
-```
-
-Point the processor hostname at this host. On a host using Caddy, add this
-site block to its config, then validate and reload it.
-
-```caddyfile
-YOUR_PROCESSOR_HOST {
-    reverse_proxy 127.0.0.1:8788
-}
-```
-
-```bash
-sudo caddy validate --config /etc/caddy/Caddyfile
-sudo systemctl reload caddy
-curl -fsS "$FOOD_PROCESSOR_URL" -H "Authorization: Bearer $IMAGE_PROCESSOR_TOKEN" \
-  -H 'Content-Type: application/octet-stream' --data-binary @"$FOOD_SMOKE_JPEG" |
-  jq -e '.cleanExif == true and (.master.base64 | length > 0) and (.preview.base64 | length > 0)'
+export CLOUDFLARE_ACCOUNT_ID=277e9a5ff18c63bed6e324cf7aa313e5
 npx wrangler whoami
-printf '%s' "$IMAGE_PROCESSOR_TOKEN" | npx wrangler secret put IMAGE_PROCESSOR_TOKEN
+npm test
+npm run cloudflare:lint
+npm run build
+node scripts/prepare-food-rollout-config.mjs 3
+npx wrangler deploy --dry-run --config .food-rollout-3.json
 ```
 
-**Expect** `true` from the processor probe and Wrangler's secret success
-message. The secret command may create a deployment of the current Worker to
-attach the binding. **Rollback** stop the new service and remove its Caddy
-site. If newly introduced, remove its Worker secret with
-`npx wrangler secret delete IMAGE_PROCESSOR_TOKEN`. Keep the processor up
-once the new Worker starts accepting uploads.
+Expect the acropin account, passing tests and bindings for IMAGES, DB
+(acropin-food-catalog), FOOD_ASSETS (acropin-food-images) and ASSETS.
+No remote change needs rollback at this step. Use only the Cloudflare
+Images binding for uploads and backfill. No external Sharp server is required.
+Each new upload requests two outputs, with at most two additional attempts
+per output if oversized. Backfill requests only the preview. Monitor the
+[Images allowance](https://developers.cloudflare.com/images/pricing/).
 
 ## 2. Freeze legacy writes
 
@@ -89,12 +69,13 @@ command. Keep the backup restricted and outside Git.
 
 ```bash
 npx wrangler deployments list
-npx wrangler d1 export acropin-food-catalog --remote --output=food-catalog-before-rollout.sql
+npx wrangler d1 export acropin-food-catalog --remote --output="$HOME/food-catalog-$(date +%Y%m%d-%H%M%S).sql"
 npx wrangler d1 migrations list acropin-food-catalog --remote
 npx wrangler d1 migrations apply acropin-food-catalog --remote
 node scripts/prepare-food-rollout-config.mjs 3
 npm run build
-npx wrangler deploy --config .food-rollout-3.json
+npx wrangler deploy --keep-vars --config .food-rollout-3.json
+npx --no-install tsx scripts/verify-food-rollout.ts --watermark
 FOOD_ROLLOUT_STAGE=3 npx --no-install tsx scripts/verify-food-rollout.ts --status
 npx --no-install tsx scripts/verify-food-rollout.ts --legacy
 npx wrangler d1 execute acropin-food-catalog --remote --command \
@@ -108,6 +89,11 @@ before post-cutover writes. Keep legacy alternate hosts disabled during the
 rollout. Disable the freeze after checks pass and verify one authorized test
 upload before inviting contributors back.
 
+The owner-only watermark probe processes a gray control and checks actual
+lettering contrast. It writes no R2 or D1 records. Expect both probe checks
+to pass. A failure means keep writes paused and roll back. Local Wrangler
+may silently skip draw operations, so never publish simulator output.
+
 **Rollback while writes are still frozen** use
 `npx wrangler rollback YOUR_PREVIOUS_WORKER_VERSION_ID` and verify old menu
 URLs. Leave the additive tables in place. **After writes resume**, freeze
@@ -120,7 +106,7 @@ post-cutover writes before returning to a legacy release.
 ```bash
 npx wrangler r2 bucket create "$FOOD_PREVIEW_BUCKET"
 node scripts/prepare-food-rollout-config.mjs 4
-npx wrangler deploy --config .food-rollout-4.json
+npx wrangler deploy --keep-vars --config .food-rollout-4.json
 FOOD_ROLLOUT_STAGE=4 npx --no-install tsx scripts/verify-food-rollout.ts --status
 ```
 
@@ -158,7 +144,7 @@ both hostnames, and verify `FOOD_ZONE_ID` is that zone's ID.
 ```bash
 printf '%s' "$IMAGE_CACHE_PURGE_TOKEN" | npx wrangler secret put IMAGE_CACHE_PURGE_TOKEN
 node scripts/prepare-food-rollout-config.mjs 5
-npx wrangler deploy --config .food-rollout-5.json
+npx wrangler deploy --keep-vars --config .food-rollout-5.json
 FOOD_ROLLOUT_STAGE=5 npx --no-install tsx scripts/verify-food-rollout.ts --status
 ```
 
@@ -171,7 +157,7 @@ disable the preview rules, disconnect the preview hostname, and deploy
 
 ```bash
 node scripts/prepare-food-rollout-config.mjs 6
-npx wrangler deploy --config .food-rollout-6.json
+npx wrangler deploy --keep-vars --config .food-rollout-6.json
 FOOD_ROLLOUT_STAGE=6 npx --no-install tsx scripts/verify-food-rollout.ts --status
 ```
 
@@ -265,7 +251,7 @@ declare this test passed.
   CDN hits do not repeatedly fetch from R2.
 - **Images:** public dashboard views should cause zero transforms after
   cutover. Separate signed API and other workloads from dashboard traffic.
-  Any dashboard transforms indicate an incomplete cutover or a rollback.
+  Uploads, the watermark probe and backfill still use transformations.
 
 [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/) ·
 [D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/) ·
@@ -273,7 +259,7 @@ declare this test passed.
 
 ## Local rollout preparation report
 
-The processor was run locally on 22 original real food photographs. Six
+This historical Sharp benchmark does not measure the Cloudflare binding. The local tool ran on 22 original real food photographs. Six
 Wikimedia Commons originals carried Apple iPhone 15 Pro Max EXIF and were
 5.67–7.96 MiB. Two additional Unsplash originals were above 5 MiB, with no
 camera model in their metadata. Five 48.77 MP iPhone files were rejected by

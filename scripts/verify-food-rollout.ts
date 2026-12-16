@@ -1,3 +1,4 @@
+import { hasWatermark } from './check-watermark';
 import { createHash } from 'node:crypto';
 import sharp from 'sharp';
 
@@ -43,7 +44,15 @@ async function inspect(response: Response) {
 }
 const blocked = (status: number) => status === 401 || status === 403 || status === 404 || status === 410;
 
-if (mode === '--status') {
+if (mode === '--watermark') {
+  const url = new URL('/api/admin/preview-rollout/watermark', httpsUrl(required('FOOD_LIBRARY_ORIGIN')));
+  const response = await fetch(url, {
+    headers: { Authorization: 'Bearer ' + required('FOOD_LIBRARY_OWNER_KEY') },
+    redirect: 'error', signal: AbortSignal.timeout(30_000),
+  });
+  check('Cloudflare Images probe', response.ok, 'HTTP ' + response.status);
+  if (response.ok) check('visible watermark on gray control', await hasWatermark(await response.arrayBuffer()));
+} else if (mode === '--status') {
   const url = new URL('/api/admin/preview-rollout', httpsUrl(required('FOOD_LIBRARY_ORIGIN')));
   const response = await fetch(url, {
     headers: { Authorization: 'Bearer ' + required('FOOD_LIBRARY_OWNER_KEY') },
@@ -141,6 +150,6 @@ if (mode === '--status') {
   }
   console.log('Already cached browser responses may remain usable through their short browser TTL.');
 } else {
-  throw new Error('Use --status, --legacy, --media, or --watch-revocation.');
+  throw new Error('Use --watermark, --status, --legacy, --media, or --watch-revocation.');
 }
 if (failures) process.exitCode = 1;

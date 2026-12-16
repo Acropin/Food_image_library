@@ -63,7 +63,7 @@ export function MetadataInspectorModal({ asset, onClose }: MetadataInspectorModa
           <div className="p-3.5 rounded-xl bg-emerald-950/40 border border-emerald-800/40 flex items-start gap-3">
             <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
             <div className="text-xs text-emerald-200">
-              <span className="font-semibold text-emerald-100">Third-Party Metadata Stripped:</span> All camera model, GPS geolocation coordinates, personal EXIF tags, and external metadata have been cleanly removed by Sharp. The asset is stamped exclusively with Acropin standard tags.
+              <span className="font-semibold text-emerald-100">Third-Party Metadata Stripped:</span> The processed image passed the metadata check.
             </div>
           </div>
 

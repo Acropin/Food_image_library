@@ -1,6 +1,9 @@
 # Cloudflare food image API
 
-This is the controlled-access API for restaurant apps. The current Vercel website remains live as the contributor/admin interface; this Worker is a separate API service and does not replace the current site.
+The `acropin-food-api` Worker serves the dashboard, login callbacks and API at
+`food-img.acropin.com`. The Images binding generates the two dashboard WebPs.
+D1 stores catalog metadata and R2 stores the images. Sharp is used for local
+tools and tests only. No external processor endpoint is required.
 
 ## Access policy
 
@@ -8,11 +11,11 @@ This is the controlled-access API for restaurant apps. The current Vercel websit
 - New keys and keys carried over by migration start with watermarked preview access. The owner can grant clean downloads until a specified UTC time. Expiry or manual downgrade returns the same key to preview access.
 - This controls hosted delivery. Previously published open-license images and copies already downloaded remain subject to their existing licenses.
 - Customer keys are read-only. They are stored as SHA-256 hashes in D1 and are shown once when created.
-- New contributors submit images through reviewed GitHub pull requests. Do not give contributors the owner key or direct database access.
+- Dashboard contributors submit photos to the review queue. Package contributions use GitHub pull requests. Do not give contributors the owner key or direct database access.
 - The owner key bypasses the application rate limiter. Cloudflare's account and free-plan request quotas still apply.
 - Each customer key gets a strict, globally consistent Durable Object limit of 120 requests per minute and 5,000 requests per UTC day by default. The owner can lower limits for individual keys when issuing them.
 - Image links expire after 15 minutes. Each request checks the current key and subscription. The internal cache separates clean and watermarked bytes, and client responses are marked private and no-store.
-- Dashboard images are watermarked for viewers without owner access. The website and Worker deploy separately.
+- Dashboard images are watermarked for viewers without owner access. The Worker serves the compiled website from public/.
 
 The contact link is the owner's email from the supplied account screenshot. It is displayed by the app and returned on unauthenticated API responses. Change it in `wrangler.jsonc` if the public contact route changes.
 
@@ -32,21 +35,10 @@ npx wrangler r2 bucket info acropin-food-images
 npx wrangler d1 info acropin-food-catalog
 ```
 
-Confirm the D1 ID matches `wrangler.jsonc`, apply pending migrations, and deploy the Worker:
-
-```sh
-npm run cloudflare:migrate
-npm run cloudflare:deploy
-```
-
-The first deploy publishes the API at its `workers.dev` URL. It does not replace the Vercel website. Then create two long random secrets (use a password manager; never commit them or put them in Vite variables):
-
-```sh
-npx wrangler secret put OWNER_API_KEY
-npx wrangler secret put IMAGE_URL_SECRET
-```
-
-Wrangler deploys the new secret versions when each command completes. Confirm with `curl https://YOUR_WORKER_DOMAIN/api/v1/health`.
+Confirm the D1 ID matches `wrangler.jsonc`. Use the [rollout instructions](../docs/food-image-rollout.md)
+to freeze writes, back up D1, apply pending migrations and replace the existing Worker.
+Keep the current OAuth, session, owner and image signing secrets. Check the
+watermark probe before resuming uploads.
 
 ## Inspect uploaded folders
 

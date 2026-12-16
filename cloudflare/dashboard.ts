@@ -24,7 +24,7 @@ import type {
 } from '../src/lib/images/types';
 
 import { downloadDashboardImage, ImageInputError, MAX_UPLOAD_BYTES, readLimited } from './dashboard-image-input';
-import { requestImageProcessing, type ImageProcessorEnv } from './dashboard-processor';
+import { requestImageProcessing } from './dashboard-processor';
 
 import { assetById, changeAssetStatus, claimAssetDeletion, expiredAssets, findAsset, finishAssetDeletion,
   listAssets, saveAsset, setAssetPreview } from './dashboard-assets';
@@ -37,7 +37,7 @@ import { canReadImage, edgeCache, LEGACY_CACHE, isAnonymousImageRequest, isPubli
 
 import { approvedMissingMetadata, isPrebuiltOnly, previewExists, recordPreviewCheck, setDeliveryMode } from './dashboard-rollout';
 
-export interface DashboardEnv extends ImageProcessorEnv, ImageCacheEnv {
+export interface DashboardEnv extends ImageCacheEnv {
   DB: D1Database;
   FOOD_ASSETS: R2Bucket;
   IMAGES: ImagesBinding;
@@ -739,6 +739,19 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     return json({ dishes: CANONICAL_DISHES });
   }
 
+  // A fixed gray control lets the operator verify actual overlay pixels without publishing a dish.
+  if (pathname === '/api/admin/preview-rollout/watermark' && method === 'GET') {
+    if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
+    const gray = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAeAAAACgCAMAAADjJU9/AAAAA1BMVEWAgICQdD0xAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAYklEQVR4nO3BMQEAAADCoPVPbQlPoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAoJsBLK8AATkhr/cAAAAASUVORK5CYII='), c => c.charCodeAt(0));
+    try {
+      const { preview } = await requestImageProcessing(env, gray.buffer, true);
+      return new Response(preview.bytes, { headers: { 'Content-Type': 'image/webp', 'Cache-Control': 'private, no-store' } });
+    } catch (error) {
+      if (error instanceof ImageInputError) return json({ error: error.message }, error.status);
+      throw error;
+    }
+  }
+
   if (pathname === '/api/admin/preview-rollout/check' && method === 'POST') {
     if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
     const body = await request.json<{ ids?: unknown[] }>().catch(() => null);
@@ -773,7 +786,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     return json({
       mode: await isPrebuiltOnly(env.DB) ? 'prebuilt' : 'legacy',
       approvedMissingMetadata: await approvedMissingMetadata(env.DB),
-      processorConfigured: Boolean(env.IMAGE_PROCESSOR_URL && env.IMAGE_PROCESSOR_TOKEN),
+      processorConfigured: typeof env.IMAGES?.input === 'function' && typeof env.IMAGES?.info === 'function',
       mirrorConfigured: Boolean(env.PUBLIC_PREVIEWS && env.PUBLIC_PREVIEW_ORIGIN),
       purgeConfigured: Boolean(env.IMAGE_CACHE_ZONE_ID && env.IMAGE_CACHE_PURGE_TOKEN),
       queuedPurges: await env.DB.prepare('SELECT count(*) AS total FROM dashboard_preview_purges').first<number>('total'),

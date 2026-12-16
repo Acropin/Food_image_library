@@ -1,3 +1,4 @@
+import { hasWatermark } from '../scripts/check-watermark';
 import { photoError, submitPhoto } from '../src/lib/client/photo-upload';
 import worker from './worker';
 import { reserveUpload } from './dashboard-catalog';
@@ -55,7 +56,6 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
   } as unknown as R2Bucket;
   const env = {
     DB: db, FOOD_ASSETS: bucket, OWNER_API_KEY: 'fixture',
-    IMAGE_PROCESSOR_URL: 'https://processor.example/process', IMAGE_PROCESSOR_TOKEN: 'test-secret',
     IMAGES: { input() { return { transform() { return { draw() { return { async output() {
       transforms++;
       return { image: () => new Blob(['legacy-watermarked']).stream() };
@@ -99,25 +99,56 @@ test('Sharp honors size budgets and strips EXIF from both WebPs', async () => {
   }
 });
 
+// Offline Wrangler ignores draw(). This test adapter actually composites
+// the supplied raster, while the rollout probe checks the deployed binding.
+function testBinding(oversize = false) {
+  const read = (stream: ReadableStream) => new Response(stream).arrayBuffer();
+  function input(stream: ReadableStream) {
+    let resize: { width: number; height?: number; fit?: string };
+    let overlay: ReturnType<typeof input> | undefined;
+    const frame = async () => sharp(await read(stream)).rotate().resize({
+      width: resize.width, height: resize.height, fit: 'inside', withoutEnlargement: !!resize.fit,
+    }).png().toBuffer();
+    return {
+      frame,
+      transform(opts: typeof resize) { resize = opts; return this; },
+      draw(stamp: ReturnType<typeof input>) { overlay = stamp; return this; },
+      async output({ quality }: { quality: number }) {
+        const photo = sharp(await frame());
+        if (overlay) photo.composite([{ input: await overlay.frame(), top: 0, left: 0 }]);
+        const webp = oversize ? Buffer.alloc(201 * 1024) : await photo.webp({ quality }).toBuffer();
+        return { image: () => new Blob([Uint8Array.from(webp)]).stream() };
+      },
+    };
+  }
+  return { input, async info(stream: ReadableStream) { return sharp(await read(stream)).metadata(); } } as unknown as ImagesBinding;
+}
+
+test('owner-only watermark check detects a missing overlay without writing assets', async (t) => {
+  const f = fixture(t);
+  const path = '/api/admin/preview-rollout/watermark';
+  assert.equal((await f.call(path)).status, 401);
+  const response = await f.call(path, { headers: admin }, { ...f.env, IMAGES: testBinding() });
+  assert.equal(response.status, 200);
+  assert.ok(await hasWatermark(await response.arrayBuffer()));
+  const plain = await sharp({ create: { width: 480, height: 160, channels: 3, background: '#808080' } }).webp().toBuffer();
+  assert.equal(await hasWatermark(Uint8Array.from(plain).buffer), false);
+  assert.equal(f.objects.size, 0);
+});
+
 test('processor failure and a bad byte budget write nothing; duplicate uploads return 409', async (t) => {
   const f = fixture(t);
-  const send = async () => {
+  const photo = await sharp({ create: { width: 800, height: 600, channels: 3, background: 'brown' } }).jpeg().toBuffer();
+  const send = async (images = testBinding()) => {
     const form = new FormData();
-    form.set('image', new Blob([fakeWebp]));
+    form.set('image', new Blob([Uint8Array.from(photo)]));
     form.set('dishName', 'Dal');
-    return f.call('/api/images/upload', { method: 'POST', headers: admin, body: form });
+    return f.call('/api/images/upload', { method: 'POST', headers: admin, body: form }, { ...f.env, IMAGES: images });
   };
-  globalThis.fetch = async () => Response.json({ error: 'Fixture decode failed' }, { status: 422 });
-  assert.equal((await send()).status, 422);
+  assert.equal((await send({} as ImagesBinding)).status, 503);
+  assert.equal((await send(testBinding(true))).status, 422);
   assert.equal(f.objects.size, 0);
   assert.equal((await listAssets(f.db)).length, 0);
-  const data = (bytes: Buffer) => ({ base64: bytes.toString('base64'), width: 480, height: 300, quality: 80 });
-  const tooLarge = Buffer.alloc(201 * 1024);
-  fakeWebp.copy(tooLarge);
-  globalThis.fetch = async () => Response.json({ master: data(tooLarge), preview: data(fakeWebp), cleanExif: true });
-  assert.equal((await send()).status, 502);
-  assert.equal(f.objects.size, 0);
-  globalThis.fetch = async () => Response.json({ master: data(fakeWebp), preview: data(fakeWebp), cleanExif: true });
   assert.equal((await send()).status, 200);
   assert.equal((await send()).status, 409);
   assert.equal(f.objects.size, 2);
@@ -337,12 +368,8 @@ test('GitHub and Google sessions submit photos at the size limit for review and 
     form.set('submitDirect', 'true');
     form.set('rightsAttested', 'true');
     form.set('licenseType', 'CC0-1.0');
-    globalThis.fetch = async (_url, init) => {
-      const processed = await processDashboardImage(new Uint8Array(init!.body as ArrayBuffer));
-      const pack = ({ bytes, ...meta }: typeof processed.master) => ({ ...meta, base64: bytes.toString('base64') });
-      return Response.json({ master: pack(processed.master), preview: pack(processed.preview), cleanExif: true });
-    };
-    const res = await f.call('/api/images/upload', { method: 'POST', headers, body: form }, { ...f.env, CONTRIBUTOR_SESSION_SECRET: secret });
+    globalThis.fetch = async () => { throw new Error('No external processor allowed'); };
+    const res = await f.call('/api/images/upload', { method: 'POST', headers, body: form }, { ...f.env, IMAGES: testBinding(), CONTRIBUTOR_SESSION_SECRET: secret });
     assert.equal(res.status, 200);
     const { asset } = await res.json() as { asset: DashboardAsset };
     assert.equal(asset.approvalStatus, 'pending_review');
@@ -371,4 +398,20 @@ test('one byte over 2.2 MB causes no client fetch, processor call, quota charge 
   assert.equal(calls, 0);
   assert.equal(f.objects.size, 0);
   assert.equal(await f.db.prepare('SELECT count(*) AS n FROM dashboard_upload_limits').first('n'), 0);
+});
+
+test('legacy preview backfill leaves the stored master untouched and skips completed work', async (t) => {
+  const asset = sample('existing');
+  const f = fixture(t, [asset]);
+  const source = await sharp({ create: { width: 480, height: 160, channels: 3, background: '#808080' } }).jpeg().toBuffer();
+  f.objects.set(asset.storageKey, source);
+  const path = '/api/images/collection/existing/preview';
+  const settings = { ...f.env, IMAGES: testBinding() };
+  const post = { method: 'POST', headers: admin };
+  assert.equal((await f.call(path, post, settings)).status, 200);
+  assert.ok(await hasWatermark(await (await f.call(asset.publicUrl)).arrayBuffer()));
+  assert.equal(f.objects.get(asset.storageKey), source);
+  const second = await f.call(path, post, { ...settings, IMAGES: {} as ImagesBinding });
+  assert.deepEqual(await second.json(), { id: 'existing', status: 'already-ready' });
+  assert.equal(f.objects.size, 2);
 });

@@ -16,7 +16,6 @@ function https(name) {
 const config = JSON.parse(await readFile('wrangler.jsonc', 'utf8'));
 config.workers_dev = false;
 config.preview_urls = false;
-config.vars.IMAGE_PROCESSOR_URL = https('FOOD_PROCESSOR_URL').href;
 config.vars.IMAGE_PUBLIC_ORIGIN = https('FOOD_LIBRARY_ORIGIN').origin;
 if (stage >= 4) {
   const preview = https('FOOD_PREVIEW_ORIGIN').origin;

@@ -66,10 +66,10 @@ and need no API key or catalog request once the URL is known.
 
 ### Prebuilt previews rollout
 
-1. Host the Node image processor behind HTTPS and run
-   `npx tsx scripts/dashboard-image-processor.ts`. Set the same random
-   `IMAGE_PROCESSOR_TOKEN` secret on the Node service and Worker. Set
-   `IMAGE_PROCESSOR_URL` on the Worker to the service's HTTPS `/process` endpoint.
+1. Use the existing Cloudflare Images binding named `IMAGES` for the master
+   and watermarked preview. No processor server or processor secret is used.
+   Follow the [production rollout](docs/food-image-rollout.md) for the existing
+   Worker, D1 and R2. Verify the actual watermark before reopening writes.
 2. Apply migrations 0005–0008 to D1 ahead of the Worker cutover. Pause legacy
    dashboard writes during migration and cutover. The old JSON value is kept
    for compatibility reads before the new table exists.

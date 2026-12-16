@@ -519,7 +519,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
           <div className="bg-slate-900 border border-slate-800 w-full max-w-xl rounded-2xl shadow-2xl p-6 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-800 mb-4">
               <h2 className="text-lg font-bold text-white flex items-center gap-2">
-                <Upload className="w-5 h-5 text-amber-500" /> Sharp Food Image Ingestion
+                <Upload className="w-5 h-5 text-amber-500" /> Upload Food Photo
               </h2>
               <button
                 onClick={() => setShowUploadModal(false)}
@@ -662,7 +662,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                 >
                   {isUploading ? (
                     <>
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" /> Processing with Sharp...
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" /> Processing photo...
                     </>
                   ) : (
                     'Store Original & Save'

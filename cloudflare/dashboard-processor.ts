@@ -1,50 +1,78 @@
+import { previewWatermark, previewWatermarkWidth } from '../src/lib/images/preview-watermark';
 import { ImageInputError, readLimited } from './dashboard-image-input';
 
-export interface ImageProcessorEnv {
-  IMAGE_PROCESSOR_URL?: string;
-  IMAGE_PROCESSOR_TOKEN?: string;
+type Encoded = { bytes: Uint8Array<ArrayBuffer>; width: number; height: number; quality: number };
+
+// Check the actual output before setting cleanExif. Do not trust an encoder
+// default or look for marker strings inside compressed image pixels.
+function verifyWebP(buffer: ArrayBuffer) {
+  const view = new DataView(buffer);
+  const tag = (offset: number) => new TextDecoder().decode(new Uint8Array(buffer, offset, 4));
+  const invalid = () => new ImageInputError('Image processing returned an unsafe or invalid WebP.', 502);
+  if (buffer.byteLength < 20 || tag(0) !== 'RIFF' || tag(8) !== 'WEBP' ||
+      view.getUint32(4, true) + 8 !== buffer.byteLength) throw invalid();
+  let pixels = false;
+  for (let offset = 12; offset < buffer.byteLength;) {
+    if (offset + 8 > buffer.byteLength) throw invalid();
+    const name = tag(offset);
+    const size = view.getUint32(offset + 4, true);
+    if (['EXIF', 'XMP ', 'ICCP', 'ANIM', 'ANMF'].includes(name)) throw invalid();
+    if (name === 'VP8 ' || name === 'VP8L') pixels = true;
+    offset += 8 + size + (size % 2);
+    if (offset > buffer.byteLength) throw invalid();
+  }
+  if (!pixels) throw invalid();
 }
 
-interface Encoded { bytes: Uint8Array<ArrayBuffer>; width: number; height: number; quality: number }
-
-function decodeOutput(input: unknown, cap: number, edge: number, maxHeight = edge): Encoded {
-  const row = input as { base64?: string; width: number; height: number; quality: number } | undefined;
-  if (!row?.base64 || !Number.isInteger(row.width) || !Number.isInteger(row.height) ||
-      row.width < 1 || row.width > edge || row.height < 1 || row.height > maxHeight ||
-      !Number.isInteger(row.quality) || row.quality < 1 || row.quality > 100) {
-    throw new ImageInputError('Processor returned invalid image metadata.', 502);
+async function encode(images: ImagesBinding, source: Blob, preview: boolean, stampWidth: number): Promise<Encoded> {
+  const width = preview ? 480 : 1200;
+  const cap = (preview ? 65 : 200) * 1024;
+  // Only request another transform if the previous bytes exceeded the hard cap.
+  for (const quality of [82, 64, 44]) {
+    let frame = images.input(source.stream()).transform({ width, height: 1200, fit: 'scale-down' });
+    if (preview) {
+      const stamp = images.input(new Blob([previewWatermark()]).stream()).transform({ width: stampWidth });
+      frame = frame.draw(stamp, { top: 0, left: 0 });
+    }
+    const result = await frame.output({ format: 'image/webp', quality, anim: false });
+    let buffer: ArrayBuffer;
+    try {
+      buffer = await readLimited(result.image(), cap);
+    } catch (error) {
+      if (error instanceof ImageInputError && error.status === 413) continue;
+      throw error;
+    }
+    verifyWebP(buffer);
+    const meta = await images.info(new Blob([buffer]).stream());
+    if (!('width' in meta) || meta.width < 1 || meta.width > width || meta.height < 1 || meta.height > 1200) {
+      throw new ImageInputError('Unexpected processed image dimensions.', 502);
+    }
+    return { bytes: new Uint8Array(buffer), width: meta.width, height: meta.height, quality };
   }
-  const bytes = Uint8Array.from(atob(row.base64), (c) => c.charCodeAt(0));
-  const marker = new TextDecoder().decode(bytes.subarray(0, 12));
-  if (!marker.startsWith('RIFF') || !marker.endsWith('WEBP') || bytes.length > cap) {
-    throw new ImageInputError('Processor output failed the WebP size checks.', 502);
-  }
-  return { bytes, width: row.width, height: row.height, quality: row.quality };
+  throw new ImageInputError('Photo exceeds the ' + cap / 1024 + ' KiB output limit. Try a smaller photo.', 422);
 }
 
-export async function requestImageProcessing(env: ImageProcessorEnv, bytes: ArrayBuffer, previewOnly = false) {
-  if (!env.IMAGE_PROCESSOR_URL || !env.IMAGE_PROCESSOR_TOKEN) throw new ImageInputError('Image processing is unavailable.', 503);
+export async function requestImageProcessing(env: { IMAGES: ImagesBinding }, bytes: ArrayBuffer, previewOnly = false) {
+  const images = env.IMAGES;
+  if (!images?.info || !images.input) throw new ImageInputError('Cloudflare Images is unavailable.', 503);
   try {
-    const endpoint = new URL(env.IMAGE_PROCESSOR_URL);
-    if (endpoint.protocol !== 'https:') throw new Error('Processor must use HTTPS');
-    if (previewOnly) endpoint.searchParams.set('preview', '1');
-    const response = await fetch(endpoint, {
-      method: 'POST', body: bytes, redirect: 'error', signal: AbortSignal.timeout(30_000),
-      headers: { Authorization: 'Bearer ' + env.IMAGE_PROCESSOR_TOKEN, 'Content-Type': 'application/octet-stream' },
-    });
-    const data = JSON.parse(new TextDecoder().decode(await readLimited(response.body, 400 * 1024)));
-    if (!response.ok) throw new ImageInputError(
-      response.status === 422 && typeof data.error === 'string' ? data.error : 'Image processing failed.',
-      response.status === 422 ? 422 : 502,
-    );
-    if (data.cleanExif !== true) throw new Error('Processor did not verify metadata stripping');
-    return {
-      master: previewOnly ? undefined : decodeOutput(data.master, 200 * 1024, 1200),
-      preview: decodeOutput(data.preview, 65 * 1024, 480, 1200),
-      cleanExif: true,
-    };
+    const source = new Blob([bytes]);
+    const info = await images.info(source.stream());
+    if (!('width' in info) || !info.width || !info.height || info.width * info.height > 50_000_000) {
+      throw new ImageInputError('Choose a raster photo up to 50 megapixels.', 422);
+    }
+    const scale = Math.min(1, 480 / info.width, 1200 / info.height);
+    const stampWidth = previewWatermarkWidth(info.width * scale, info.height * scale);
+    const [master, preview] = await Promise.all([
+      previewOnly ? undefined : encode(images, source, false, 0),
+      encode(images, source, true, stampWidth),
+    ]);
+    return { master, preview, cleanExif: true };
   } catch (error) {
     if (error instanceof ImageInputError) throw error;
-    throw new ImageInputError('Image processing failed. Please try again.', 502);
+    if ((error as { code?: number })?.code === 9412) {
+      throw new ImageInputError('Unable to decode this photo. Try JPEG, PNG or WebP.', 422);
+    }
+    throw new ImageInputError('Cloudflare Images could not process the photo. Please try again.', 502);
   }
 }
