@@ -1842,9 +1842,9 @@ export default function App() {
                   <div className="flex items-center justify-between text-xs font-medium text-slate-300">
                     <span className="flex items-center gap-1.5 text-slate-200">
                       <User className="w-4 h-4 text-sky-400" />
-                      Contributor and redistribution rights
+                      Image usage and rights
                     </span>
-                    <span className="text-[11px] text-slate-400">Reviewed before public release</span>
+                    <span className="text-[11px] text-slate-400">Reviewed by Acropin before delivery</span>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
@@ -1916,7 +1916,10 @@ export default function App() {
                       <input
                         type="checkbox"
                         checked={allowPublicUse}
-                        onChange={(e) => setAllowPublicUse(e.target.checked)}
+                        onChange={(e) => {
+                          setAllowPublicUse(e.target.checked);
+                          setRightsAttested(false);
+                        }}
                         className="mt-0.5 rounded border-slate-700 bg-slate-900 text-amber-500"
                       />
                       <span>
