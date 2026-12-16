@@ -70,7 +70,7 @@ and need no API key or catalog request once the URL is known.
    `npx tsx scripts/dashboard-image-processor.ts`. Set the same random
    `IMAGE_PROCESSOR_TOKEN` secret on the Node service and Worker. Set
    `IMAGE_PROCESSOR_URL` on the Worker to the service's HTTPS `/process` endpoint.
-2. Apply migrations 0005–0007 to D1 ahead of the Worker cutover. Pause legacy
+2. Apply migrations 0005–0008 to D1 ahead of the Worker cutover. Pause legacy
    dashboard writes during migration and cutover. The old JSON value is kept
    for compatibility reads before the new table exists.
 3. Run `npx tsx scripts/backfill-dashboard-previews.ts` with
@@ -107,3 +107,15 @@ browser copies may remain readable for up to the browser TTL.
 
 For ordered production steps, verification probes, rollback commands, and
 revocation timing, see the [food image rollout runbook](docs/food-image-rollout.md).
+
+### Contributor uploads and restaurant lookup
+
+Select or drop photos up to 2.2 MB (2,200,000 bytes) each. The form excludes oversized files locally.
+For URL submissions the server checks the download length and stops oversized streams.
+The internal processor and legacy backfill keep separate limits. Apply migrations through
+0008 before switching the Worker. See [production rollout](docs/food-image-rollout.md).
+
+Approved API keys can search approved public images with GET `/api/v1/library?q=dal&license=cc0`
+or POST `/api/v1/library/match` with a JSON object containing a `dishNames` array of 1–100 names.
+The batch retains input order and returns null for unmatched assets. Both use the key's
+existing rate limits. The preview is a watermarked WebP up to 480 pixels wide.

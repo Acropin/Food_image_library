@@ -42,6 +42,7 @@ import {
 } from 'lucide-react';
 import type { ImageAsset, MlInspectionResult } from './lib/images/types';
 import type { InventoryTableRow } from './lib/server/dataset-target-store';
+import { photoError, submitPhoto } from './lib/client/photo-upload';
 import { apiFetch, setAdminToken } from './lib/client/api';
 import { InventoryExcelTable } from './components/InventoryExcelTable';
 import { ReviewQueueView } from './components/ReviewQueueView';
@@ -67,7 +68,7 @@ interface DatasetResponse {
 }
 
 type ContributionLicense = '' | 'CC0' | 'CC-BY-4.0';
-const MAX_UPLOAD_BYTES = 3.5 * 1024 * 1024;
+
 type AccessState = 'checking' | 'required' | 'unconfigured' | 'authenticated' | 'blocked' | 'unavailable';
 type UserRoleView = 'landing' | 'viewer' | 'contributor' | 'restaurant_owner';
 
@@ -136,6 +137,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<'inventory' | 'processor' | 'queue' | 'assets' | 'contributors' | 'leaderboard' | 'restaurant_plan'>('inventory');
   const [billingCycle, setBillingCycle] = useState<'monthly' | 'yearly'>('yearly');
   const [inputMode, setInputMode] = useState<'upload' | 'bulk' | 'url'>('upload');
+  const [selectionError, setSelectionError] = useState<string | null>(null);
+  const [bulkWarning, setBulkWarning] = useState<string | null>(null);
   const [bulkFiles, setBulkFiles] = useState<File[]>([]);
   const [bulkProgress, setBulkProgress] = useState<string | null>(null);
 
@@ -409,12 +412,12 @@ export default function App() {
   };
 
   const selectImageFile = (selected: File) => {
-    if (selected.size > MAX_UPLOAD_BYTES) {
-      setErrorMessage('Choose an image smaller than 3.5 MB. The hosted Vercel upload endpoint has a 4.5 MB request limit.');
-      return;
-    }
-    if (!selected.type.startsWith('image/')) {
-      setErrorMessage('Choose a supported image file.');
+    const error = photoError(selected);
+    setErrorMessage(null);
+    setSelectionError(error ?? null);
+    if (error) {
+      setFile(null);
+      setFilePreview(null);
       return;
     }
     setErrorMessage(null);
@@ -439,6 +442,7 @@ export default function App() {
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
       selectImageFile(e.target.files[0]);
+      e.target.value = "";
     }
   };
 
@@ -464,7 +468,7 @@ export default function App() {
       setErrorMessage('Please enter an image URL.');
       return;
     }
-    if (!dishTitle) {
+    if (inputMode !== 'bulk' && !dishTitle) {
       setErrorMessage('Select a dish from the menu list or enter a dish name.');
       return;
     }
@@ -482,7 +486,42 @@ export default function App() {
     setLastResult(null);
 
     try {
-      let res: Response;
+      if (inputMode === 'bulk') {
+        if (!bulkFiles.length) throw new Error('Select photos first.');
+        setBulkProgress(null);
+        const failed: File[] = [];
+        const errors: string[] = [];
+        let saved = 0;
+        for (const [index, item] of bulkFiles.entries()) {
+          setBulkProgress('Uploading ' + (index + 1) + ' of ' + bulkFiles.length);
+          try {
+            const invalid = photoError(item);
+            if (invalid) throw new Error(invalid);
+            const fd = new FormData();
+            fd.append('image', item);
+            fd.append('dishTitle', item.name.replace(/\.[^.]+$/u, '').replace(/[-_]+/g, ' ').trim() || 'Food Dish');
+            fd.append('licenseType', licenseType);
+            fd.append('rightsAttested', 'true');
+            fd.append('requiredAttribution', requiredAttribution);
+            fd.append('allowPublicUse', String(roleView !== 'restaurant_owner' || allowPublicUse));
+            await submitPhoto('/api/images/upload', { method: 'POST', body: fd });
+            saved++;
+          } catch (error) {
+            failed.push(item);
+            errors.push(item.name + ' — ' + (error instanceof Error ? error.message : 'Upload failed'));
+          }
+        }
+        setBulkFiles(failed);
+        setBulkProgress(saved + ' submitted for review, ' + failed.length + ' remaining.');
+        if (errors.length) setErrorMessage(errors.slice(0, 3).join(' · '));
+        if (saved) {
+          void fetchCatalog();
+          void fetchDataset();
+          if (isAdmin) void fetchReviewQueue();
+        }
+        return;
+      }
+      let data;
       if (inputMode === 'upload' && file) {
         const formData = new FormData();
         formData.append('image', file);
@@ -495,12 +534,12 @@ export default function App() {
         formData.append('rightsAttested', String(rightsAttested));
         formData.append('allowPublicUse', String(roleView === 'restaurant_owner' ? allowPublicUse : true));
 
-        res = await apiFetch('/api/images/upload', {
+        data = await submitPhoto('/api/images/upload', {
           method: 'POST',
           body: formData,
         });
       } else {
-        res = await apiFetch('/api/images/process-url', {
+        data = await submitPhoto('/api/images/process-url', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -515,11 +554,6 @@ export default function App() {
             allowPublicUse: roleView === 'restaurant_owner' ? allowPublicUse : true,
           }),
         });
-      }
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to process image');
       }
 
       setLastResult(data);
@@ -1461,7 +1495,7 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                 {inputMode === 'bulk' ? (
                   <div className="border-2 border-dashed border-slate-800 bg-slate-950 rounded-xl p-6 text-center space-y-4">
                     <p className="text-sm font-medium text-slate-200">
-                      Select multiple dish photos to upload together
+                      Select multiple dish photos · Max 2.2 MB each
                     </p>
                     <label className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer">
                       <Upload className="w-4 h-4" />
@@ -1471,9 +1505,19 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                         accept="image/*"
                         multiple
                         className="hidden"
-                        onChange={(e) => setBulkFiles(Array.from(e.target.files || []))}
+                        disabled={isProcessing}
+                        onChange={(e) => {
+                          const files = Array.from(e.target.files || []);
+                          const invalid = files.filter(file => photoError(file));
+                          setBulkFiles(files.filter(file => !photoError(file)));
+                          setBulkWarning(invalid.length ? invalid.length + ' excluded. ' + invalid[0].name + ' — ' + photoError(invalid[0]) : null);
+                          setErrorMessage(null);
+                          setBulkProgress(null);
+                          e.target.value = '';
+                        }}
                       />
                     </label>
+                    {bulkWarning && <p role="alert" className="text-xs text-amber-300">{bulkWarning}</p>}
                     {bulkFiles.length > 0 && (
                       <div className="space-y-3 text-left max-w-md mx-auto">
                         <p className="text-xs text-slate-300 font-medium">{bulkFiles.length} image(s) selected:</p>
@@ -1484,43 +1528,7 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                             </li>
                           ))}
                         </ul>
-                        <button
-                          type="button"
-                          disabled={isProcessing}
-                          onClick={async () => {
-                            setIsProcessing(true);
-                            setErrorMessage(null);
-                            let done = 0;
-                            try {
-                              for (const item of bulkFiles) {
-                                const fd = new FormData();
-                                fd.append('image', item);
-                                const inferredName = item.name.replace(/\.[^.]+$/u, '').replace(/[-_]+/g, ' ').trim() || 'Food Dish';
-                                fd.append('dishTitle', inferredName);
-                                fd.append('licenseType', licenseType || 'CC0-1.0');
-                                fd.append('allowPublicUse', String(roleView === 'restaurant_owner' ? allowPublicUse : true));
-                                const res = await apiFetch('/api/images/upload', { method: 'POST', body: fd });
-                                if (!res.ok) {
-                                  const err = await res.json().catch(() => ({})) as { error?: string };
-                                  throw new Error(err.error || `Failed on ${item.name}`);
-                                }
-                                done += 1;
-                                setBulkProgress(`Uploaded ${done} / ${bulkFiles.length} images (sent to team review queue).`);
-                              }
-                              setBulkFiles([]);
-                              void fetchCatalog();
-                              void fetchReviewQueue();
-                            } catch (err) {
-                              setErrorMessage(err instanceof Error ? err.message : 'Bulk upload failed.');
-                            } finally {
-                              setIsProcessing(false);
-                            }
-                          }}
-                          className="w-full min-h-11 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold"
-                        >
-                          {isProcessing ? (bulkProgress || 'Uploading…') : `Upload All ${bulkFiles.length} Photos`}
-                        </button>
-                        {bulkProgress && <p className="text-xs text-emerald-300">{bulkProgress}</p>}
+                        <p className="text-xs text-slate-400">Confirm the license and rights below, then submit all photos.</p>
                       </div>
                     )}
                   </div>
@@ -1540,6 +1548,7 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                         : 'border-slate-800 bg-slate-950 hover:border-slate-700'
                     }`}
                   >
+                    {selectionError && <p role="alert" className="mb-3 text-sm text-amber-300">{selectionError}</p>}
                     {filePreview ? (
                       <div className="flex flex-col items-center gap-3">
                         <img
@@ -1552,7 +1561,7 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                           {file ? (file.size / 1024).toFixed(1) : 0} KB)
                         </div>
                         <label className="cursor-pointer text-xs text-sky-400 hover:text-sky-300 underline font-medium">
-                          Choose different file
+                          Choose different file · Max 2.2 MB
                           <input type="file" accept="image/*" onChange={handleFileSelect} className="hidden" />
                         </label>
                       </div>
@@ -1570,7 +1579,7 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                             </label>
                           </p>
                           <p className="text-xs text-slate-500 mt-1">
-                            Supports browser image formats up to 3.5 MB per file. Choose a license and confirm redistribution rights below.
+                            Max 2.2 MB per photo. Choose a license and confirm redistribution rights below.
                           </p>
                         </div>
                       </div>
@@ -1578,7 +1587,7 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                   </div>
                 ) : (
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1">Image URL *</label>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">Image URL * · Max 2.2 MB per photo</label>
                     <div className="relative">
                       <LinkIcon className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
                       <input
@@ -1751,11 +1760,11 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                   </label>
 
                   {!isAdmin && <p className="border-t border-slate-800/80 pt-3 text-[11px] leading-relaxed text-amber-200/80">
-                    Each dish name can have one active submission. A pending or published dish is locked against repeat uploads; an administrator can reopen it if a submission is rejected. Limit: {contributorDailyLimit} unique dishes per UTC day.
+                    Duplicate photos cannot be submitted. Upload limit per UTC day is {contributorDailyLimit} photos.
                   </p>}
 
                   {/* Submission target choice */}
-                  {isAdmin && <div className="flex items-center justify-between pt-2 border-t border-slate-800/80">
+                  {isAdmin && inputMode !== 'bulk' && <div className="flex items-center justify-between pt-2 border-t border-slate-800/80">
                     <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
                       <input
                         type="checkbox"
@@ -1778,6 +1787,7 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                   </div>
                 )}
 
+                {inputMode === 'bulk' && bulkProgress && <p role="status" className="text-xs text-slate-300">{bulkProgress}</p>}
                 {/* Submit Button */}
                 <div className="flex items-center justify-end gap-3 pt-2">
                   <button
@@ -1789,7 +1799,7 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                         setShowSignInModal(true);
                       }
                     }}
-                    disabled={isProcessing}
+                    disabled={isProcessing || (inputMode === 'upload' && !file) || (inputMode === 'bulk' && !bulkFiles.length)}
                     className="px-6 py-2.5 bg-gradient-to-r from-emerald-600 to-sky-600 hover:from-emerald-500 hover:to-sky-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-sky-950/50 flex items-center gap-2 transition-all cursor-pointer disabled:opacity-50"
                   >
                     {isProcessing ? (
@@ -1800,7 +1810,7 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                     ) : (
                       <>
                         <Sparkles className="w-4 h-4" />
-                        <span>{submitDirect ? 'Process & Direct Commit' : 'Process & Submit to Review Queue'}</span>
+                        <span>{inputMode === 'bulk' ? 'Submit Photos for Review' : submitDirect ? 'Process & Direct Commit' : 'Process & Submit to Review Queue'}</span>
                       </>
                     )}
                   </button>

@@ -1,3 +1,4 @@
+import { PHOTO_LIMIT_BYTES, PHOTO_LIMIT_MESSAGE } from '../src/lib/images/photo-limit';
 import { isIP } from 'node:net';
 
 export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
@@ -58,9 +59,9 @@ export async function downloadDashboardImage(input: string, fetchImage: typeof f
         await reader?.cancel();
         throw new ImageInputError('The URL did not return an image.', 400);
       }
-      if (Number(response.headers.get('Content-Length')) > MAX_UPLOAD_BYTES) {
+      if (Number(response.headers.get('Content-Length')) > PHOTO_LIMIT_BYTES) {
         await reader.cancel();
-        throw new ImageInputError('Remote image exceeds 20 MiB.', 413);
+        throw new ImageInputError(PHOTO_LIMIT_MESSAGE, 413);
       }
       const chunks: Uint8Array[] = [];
       let size = 0;
@@ -68,9 +69,9 @@ export async function downloadDashboardImage(input: string, fetchImage: typeof f
         const { done, value } = await reader.read();
         if (done) break;
         size += value.byteLength;
-        if (size > MAX_UPLOAD_BYTES) {
+        if (size > PHOTO_LIMIT_BYTES) {
           await reader.cancel();
-          throw new ImageInputError('Remote image exceeds 20 MiB.', 413);
+          throw new ImageInputError(PHOTO_LIMIT_MESSAGE, 413);
         }
         chunks.push(value);
       }

@@ -1,3 +1,5 @@
+import { PHOTO_LIMIT_BYTES, PHOTO_LIMIT_MESSAGE } from '../src/lib/images/photo-limit';
+import { reserveUpload } from './dashboard-catalog';
 /// <reference types="@cloudflare/workers-types" />
 
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -334,7 +336,7 @@ function isAllowedContributorRequest(request: Request, pathname: string): boolea
   return false;
 }
 
-async function resolveAccess(request: Request, env: DashboardEnv): Promise<ImageRequestAccess | Response> {
+async function resolveAccess(request: Request, env: DashboardEnv): Promise<{ role: 'admin' } | { role: 'contributor'; profile: ContributorProfile } | Response> {
   const expected = adminToken(env);
   const supplied = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
   if (expected && safeEqual(supplied, expected)) {
@@ -882,8 +884,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const form = await request.formData();
     const file = form.get('image');
     if (!(file instanceof File)) return json({ error: 'No image file provided.' }, 400);
+    if (file.size > PHOTO_LIMIT_BYTES) return json({ error: PHOTO_LIMIT_MESSAGE }, 413);
     const bytes = await file.arrayBuffer();
-    if (bytes.byteLength > MAX_UPLOAD_BYTES) return json({ error: 'Image exceeds 20 MB limit.' }, 400);
     const info = await env.IMAGES.info(new ReadableStream({
       start(c) { c.enqueue(new Uint8Array(bytes)); c.close(); },
     })).catch(() => null);
@@ -903,15 +905,19 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   if (method === 'POST' && (pathname === '/api/images/upload' || pathname === '/api/images/process-url')) {
     try {
       const remote = pathname.endsWith('/process-url');
-      const bounded = await readLimited(request.body, remote ? 64 * 1024 : MAX_UPLOAD_BYTES + 64 * 1024);
-      const payload = new Response(bounded, { headers: { 'Content-Type': request.headers.get('Content-Type') || '' } });
+      const limit = remote ? 64 * 1024 : PHOTO_LIMIT_BYTES + 64 * 1024;
+      const length = Number(request.headers.get('Content-Length'));
+      if (length > limit) return json({ error: PHOTO_LIMIT_MESSAGE }, 413);
+      // Cloudflare supplies the framing length. Avoid buffering a second copy of large multipart bodies.
+      const payload = length > 0 ? request : new Response(await readLimited(request.body, limit), { headers: { 'Content-Type': request.headers.get('Content-Type') || '' } });
       const body = remote ? await payload.json() as Record<string, unknown> : Object.fromEntries(await payload.formData());
       const dishTitle = String(body.dishTitle || body.dishName || '').trim();
       if (!dishTitle) return json({ error: 'Dish name is required.' }, 400);
       const rawUrl = String(body.imageUrl || '').trim();
       const file = body.image;
-      if (!remote && (!(file instanceof File) || !file.size || file.size > MAX_UPLOAD_BYTES)) {
-        return json({ error: 'Choose a non-empty image no larger than 20 MiB.' }, 400);
+      if (!remote && file instanceof File && file.size > PHOTO_LIMIT_BYTES) return json({ error: PHOTO_LIMIT_MESSAGE }, 413);
+      if (!remote && (!(file instanceof File) || !file.size)) {
+        return json({ error: 'Choose a non-empty image.' }, 400);
       }
       const raw = remote ? await downloadDashboardImage(rawUrl) : await (file as File).arrayBuffer();
       const { master, preview, cleanExif } = await requestImageProcessing(env, raw);
@@ -923,7 +929,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       const match = matchCanonicalDish(dishTitle);
       const now = new Date().toISOString();
       const naming = toUniversalFoodName(dishTitle);
-      const contributor = access.role === 'contributor' ? await getContributorById(env, access.profile.id) : undefined;
+      const contributor = access.role === 'contributor' ? access.profile : undefined;
       const visibility = contributor?.id.startsWith('google_')
         ? String(body.allowPublicUse) === 'true' ? 'public' : 'private'
         : String(body.allowPublicUse) === 'false' ? 'private' : 'public';
@@ -949,9 +955,22 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
           contributorGitHub: contributor?.login, rightsAttested: true, mlVerified: false, timestamp: now },
         createdAt: now, updatedAt: now,
       };
-      await env.FOOD_ASSETS.put(storageKey, master.bytes, { httpMetadata: { contentType: 'image/webp' } });
+      if (await env.DB.prepare('SELECT id FROM dashboard_assets WHERE hash_claim = ?').bind(sha256Hash).first()) {
+        return json({ error: 'This image has already been uploaded.' }, 409);
+      }
+      const subject = access.role === 'contributor' ? 'contributor:' + access.profile.id : 'dashboard-owner';
+      if (!await reserveUpload(env.DB, subject, contributorDailyLimit(env))) {
+        return json({ error: 'Daily image upload limit reached.' }, 429);
+      }
       try {
-        await env.FOOD_ASSETS.put(preview480Key, preview.bytes, { httpMetadata: { contentType: 'image/webp' } });
+        const options = { httpMetadata: { contentType: 'image/webp' } };
+        const writes = await Promise.allSettled([
+          env.FOOD_ASSETS.put(storageKey, master.bytes, options),
+          env.FOOD_ASSETS.put(preview480Key, preview.bytes, options),
+        ]);
+        if (writes.some(write => write.status === 'rejected')) {
+          throw new ImageInputError('Photo storage failed. Please try again.', 503);
+        }
         if (!await saveAsset(env.DB, record)) {
           throw new ImageInputError('This image has already been uploaded.', 409);
         }

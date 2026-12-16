@@ -1,5 +1,7 @@
 /// <reference types="@cloudflare/workers-types" />
 
+import { reserveUpload } from './dashboard-catalog';
+import { lookupDashboardImages } from './dashboard-public-api';
 import { menuImageQuality, negotiatePhotoFormat } from '../src/lib/images/delivery-policy';
 import { previewWatermark, previewWatermarkWidth } from '../src/lib/images/preview-watermark';
 import { expireDashboardAssets, handleDashboardApi, type DashboardEnv } from './dashboard';
@@ -677,6 +679,9 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
     const contentHash = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
     const objectKey = `food-assets/${slug}/source/${contentHash}.webp`;
     const source: ImageVariant = { objectKey, width, height, byteSize: buffer.byteLength, format: 'webp' };
+    if (!await reserveUpload(env.DB, 'v1-owner-key', Number(env.CONTRIBUTOR_DAILY_LIMIT))) {
+      return json({ error: 'Daily image upload limit reached.' }, 429);
+    }
     await env.FOOD_ASSETS.put(objectKey, buffer, {
       httpMetadata: { contentType: 'image/webp', cacheControl: 'public, max-age=31536000, immutable' },
       customMetadata: { slug, sourceHash: contentHash },
@@ -728,6 +733,9 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
     const digest = await crypto.subtle.digest('SHA-256', buffer);
     const contentHash = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
     const objectKey = `food-assets/${slug}/${size}/${contentHash}.webp`;
+    if (!await reserveUpload(env.DB, 'v1-owner-key', Number(env.CONTRIBUTOR_DAILY_LIMIT))) {
+      return json({ error: 'Daily image upload limit reached.' }, 429);
+    }
     await env.FOOD_ASSETS.put(objectKey, buffer, {
       httpMetadata: { contentType: 'image/webp', cacheControl: 'public, max-age=31536000, immutable' },
       customMetadata: { slug, size },
@@ -854,6 +862,18 @@ export default {
 
       if (url.pathname.startsWith('/api/v1/images/')) return await handleSignedImage(request, env, url, context);
       if (url.pathname.startsWith('/api/v1/admin/')) return await handleAdmin(request, env, url);
+
+      if (url.pathname === '/api/v1/library' || url.pathname === '/api/v1/library/match') {
+        const client = await authenticate(request, env);
+        if (!client) return json({ error: 'API access requires an approved key.' }, 401);
+        const limit = await enforceCustomerLimit(client, env);
+        if (limit) return limit;
+        const response = await lookupDashboardImages(request, env.DB);
+        const headers = new Headers(response.headers);
+        for (const [name, value] of Object.entries(corsHeaders())) headers.set(name, value);
+        headers.set('Cache-Control', 'private, no-store');
+        return new Response(response.body, { status: response.status, headers });
+      }
 
       if (url.pathname === '/api/v1/catalog' || url.pathname.startsWith('/api/v1/catalog/')) {
         const rateMatch = /^\/api\/v1\/catalog\/([a-z0-9]+(?:-[a-z0-9]+)*)\/rate$/u.exec(url.pathname);

@@ -1,3 +1,6 @@
+import { photoError, submitPhoto } from '../src/lib/client/photo-upload';
+import worker from './worker';
+import { reserveUpload } from './dashboard-catalog';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -22,7 +25,7 @@ const sample = (id: string, partial: Partial<DashboardAsset> = {}) => ({
 function fixture(t: TestContext, seed: DashboardAsset[] = []) {
   const sqlite = new DatabaseSync(':memory:');
   t.after(() => sqlite.close());
-  for (const filename of ['0003_app_kv.sql', '0005_dashboard_asset_rows.sql', '0006_dashboard_preview_purges.sql']) {
+  for (const filename of ['0003_app_kv.sql', '0005_dashboard_asset_rows.sql', '0006_dashboard_preview_purges.sql', '0008_dashboard_upload_limits.sql']) {
     if (filename.startsWith('0005')) sqlite.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').run('app-data/catalog.json', JSON.stringify(seed), '');
     sqlite.exec(readFileSync(new URL('./migrations/' + filename, import.meta.url), 'utf8'));
   }
@@ -281,4 +284,91 @@ test('menu imports keep one row per dish, preserve manual choices and reject una
   await changeAssetStatus(f.db, 'dal', 'rejected');
   assert.equal((await post(path + '/assignments/dish', { assetId: 'dal' }, 'PATCH')).status, 409);
   assert.equal((await commit({ dish: 'dal' })).status, 409);
+});
+
+test('library search and batch require a key and return only public approved previews', async (t) => {
+  const photo = sample('dal', { universalName: 'dal', canonicalDishId: 'dal-id', licenseType: 'CC0', preview480Key: 'preview' });
+  const f = fixture(t, [photo, { ...photo, id: 'private', visibility: 'private' },
+    { ...photo, id: 'rejected', approvalStatus: 'rejected' }, { ...photo, id: 'pending', approvalStatus: 'pending_review' },
+    { ...photo, id: 'credit', requiredAttribution: 'credit' }]);
+  const call = (suffix: string, options: RequestInit = {}) => worker.fetch(
+    new Request(origin + '/api/v1/library' + suffix, { headers: admin, ...options }),
+    f.env as Parameters<typeof worker.fetch>[1], {} as ExecutionContext);
+  assert.equal((await call('', { headers: {} })).status, 401);
+  assert.equal((await call('?format=jpeg')).status, 400);
+  const res = await call('?license=cc0&dishId=dal-id&q=dal');
+  assert.equal(res.headers.get('Cache-Control'), 'private, no-store');
+  const data = await res.json() as { assets: { id: string; imageUrl: string }[] };
+  assert.deepEqual(data.assets.map(a => a.id), ['dal']);
+  assert.equal(data.assets[0].imageUrl, origin + versionPath(photo));
+  const match = () => call('/match?license=cc0', { method: 'POST', body: JSON.stringify({ dishNames: ['Dal', 'Missing', 'Dal'] }) });
+  const ids = async () => ((await (await match()).json()) as { matches: { asset: { id: string } | null }[] }).matches.map(m => m.asset?.id);
+  assert.deepEqual(await ids(), ['dal', undefined, 'dal']);
+  await changeAssetStatus(f.db, 'dal', 'rejected');
+  assert.deepEqual(await ids(), [undefined, undefined, undefined]);
+});
+
+test('upload reservations are atomic, scoped to each uploader and reset daily', async (t) => {
+  const { db } = fixture(t);
+  const reserve = () => reserveUpload(db, 'a', 1);
+  assert.deepEqual(await Promise.all([reserve(), reserve()]), [true, false]);
+  assert.equal(await reserveUpload(db, 'b', 1), true);
+  await db.prepare("UPDATE dashboard_upload_limits SET day = '2000-01-01'").run();
+  assert.equal(await reserve(), true);
+  assert.equal(await reserve(), false);
+});
+
+test('GitHub and Google sessions submit photos at the size limit for review and keep their own visibility', async (t) => {
+  const f = fixture(t);
+  const secret = 'test-session-signature-for-contributors';
+  const ids = ['github_1', 'google_2'];
+  await f.db.prepare('INSERT INTO app_kv VALUES (?, ?, ?)')
+    .bind('app-data/contributors.json', JSON.stringify(ids.map(id => ({ id, login: id, accessStatus: 'active' }))), '').run();
+  // A valid PNG with trailing padding exercises the exact 2.2 MB boundary without a large fixture in Git.
+  for (const [index, id] of ids.entries()) {
+    const png = await sharp({ create: { width: 800, height: 600, channels: 3, background: index ? 'red' : 'green' } }).png().toBuffer();
+    const file = new File([Uint8Array.from(png), new Uint8Array(2_200_000 - png.length)], 'dal.png', { type: 'image/png' });
+    assert.equal(photoError(file), undefined);
+    const payload = Buffer.from(JSON.stringify({ id, exp: Date.now() / 1000 + 60 })).toString('base64url');
+    const headers = { Cookie: 'acropin_github_session=' + payload + '.' + createHmac('sha256', secret).update(payload).digest('base64url') };
+    const form = new FormData();
+    form.set('image', file);
+    form.set('dishName', 'Dal');
+    form.set('submitDirect', 'true');
+    form.set('rightsAttested', 'true');
+    form.set('licenseType', 'CC0-1.0');
+    globalThis.fetch = async (_url, init) => {
+      const processed = await processDashboardImage(new Uint8Array(init!.body as ArrayBuffer));
+      const pack = ({ bytes, ...meta }: typeof processed.master) => ({ ...meta, base64: bytes.toString('base64') });
+      return Response.json({ master: pack(processed.master), preview: pack(processed.preview), cleanExif: true });
+    };
+    const res = await f.call('/api/images/upload', { method: 'POST', headers, body: form }, { ...f.env, CONTRIBUTOR_SESSION_SECRET: secret });
+    assert.equal(res.status, 200);
+    const { asset } = await res.json() as { asset: DashboardAsset };
+    assert.equal(asset.approvalStatus, 'pending_review');
+    assert.equal(asset.visibility, index ? 'private' : 'public');
+    assert.equal(asset.contributorId, id);
+    assert.equal((await f.call(asset.publicUrl)).status, 403);
+    assert.ok(f.objects.has(asset.storageKey));
+    assert.ok(f.objects.has(asset.preview480Key!));
+  }
+  assert.ok(photoError({ size: 2_200_001, type: 'image/jpeg' } as File));
+});
+
+test('one byte over 2.2 MB causes no client fetch, processor call, quota charge or storage write', async (t) => {
+  const f = fixture(t);
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; throw new Error('Unexpected request'); };
+  const form = new FormData();
+  form.set('dishName', 'Dal');
+  form.set('image', new File([new Uint8Array(2_200_001)], 'large.jpg', { type: 'image/jpeg' }));
+  await assert.rejects(submitPhoto('/api/images/upload', { method: 'POST', body: form }), /2\.2 MB/);
+  for (const path of ['/api/images/upload', '/api/ml/inspect']) {
+    const response = await f.call(path, { method: 'POST', headers: admin, body: form });
+    assert.equal(response.status, 413);
+    assert.match(await response.text(), /2\.2 MB/);
+  }
+  assert.equal(calls, 0);
+  assert.equal(f.objects.size, 0);
+  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM dashboard_upload_limits').first('n'), 0);
 });
