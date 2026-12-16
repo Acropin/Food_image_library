@@ -4,7 +4,7 @@ import { versionPath, type ImageCacheEnv } from './dashboard-image-cache';
 import { publicAssetSql, readRows } from './dashboard-catalog';
 
 export interface DashboardLibraryAccess {
-  ownerId: string;
+  ownerId?: string;
   createImageUrl: (asset: ImageAsset) => Promise<string>;
 }
 
@@ -17,11 +17,11 @@ export async function lookupDashboardImages(
   const url = new URL(request.url);
   const cc0 = url.searchParams.get('license') === 'cc0';
   const licenseFilter = cc0 ? " AND lower(json_extract(data, '$.licenseType')) IN ('cc0', 'cc0-1.0') AND coalesce(json_extract(data, '$.requiredAttribution'), '') = ''" : '';
-  const ownerAssets = access
+  const ownerAssets = access?.ownerId
     ? " OR (json_extract(data, '$.approvalStatus') = 'approved' AND json_extract(data, '$.visibility') = 'private' AND json_extract(data, '$.contributorId') = ?)"
     : '';
   const publicAssets = `deleting = 0 AND ((${publicAssetSql})${ownerAssets})${licenseFilter}`;
-  const ownershipBindings = access ? [access.ownerId] : [];
+  const ownershipBindings = access?.ownerId ? [access.ownerId] : [];
   const width = Number(url.searchParams.get('w') ?? '480');
   const format = url.searchParams.get('format') ?? 'webp';
   if (width !== 480 || format !== 'webp') {
