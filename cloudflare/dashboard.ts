@@ -1081,13 +1081,28 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       if (!remote && (!(file instanceof File) || !file.size)) {
         return json({ error: 'Choose a non-empty image.' }, 400);
       }
+      const isCustomerPrivateUpload = access.role === 'contributor' &&
+        access.profile.id.startsWith('google_') && String(body.allowPublicUse) !== 'true';
       const requestedLicense = String(body.licenseType || '').trim();
       const license = requestedLicense === 'CC0-1.0' ? 'CC0' : requestedLicense;
-      if (license !== 'CC0' && license !== 'CC-BY-4.0') {
-        return json({ error: 'Choose a supported contribution license: CC0 or CC-BY-4.0.' }, 400);
+      const sharedLicenses = ['CC0', 'CC-BY-4.0'];
+      const customerLicenses = [...sharedLicenses, 'CUSTOMER_PRIVATE'];
+      if (!(isCustomerPrivateUpload ? customerLicenses : sharedLicenses).includes(license) ||
+          (license === 'CUSTOMER_PRIVATE' && !isCustomerPrivateUpload)) {
+        return json({
+          error: isCustomerPrivateUpload
+            ? 'Choose Customer-owned Private, CC0 or CC-BY-4.0.'
+            : 'Choose CC0 or CC-BY-4.0 for images submitted to the shared library.',
+        }, 400);
       }
       const rightsAttested = String(body.rightsAttested || '').toLowerCase() === 'true';
-      if (!rightsAttested) return json({ error: 'Confirm that you created this image or have permission to redistribute it.' }, 400);
+      if (!rightsAttested) {
+        return json({
+          error: isCustomerPrivateUpload
+            ? 'Confirm that you own this image or have permission for Acropin to process and display it privately.'
+            : 'Confirm that you created this image or have permission to redistribute it under the selected license.',
+        }, 400);
+      }
       const requiredAttribution = String(body.requiredAttribution || '').trim();
       if (license === 'CC-BY-4.0' && !requiredAttribution) {
         return json({ error: 'Attribution is required for CC-BY-4.0 contributions.' }, 400);
