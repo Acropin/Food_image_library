@@ -19,6 +19,7 @@ CREATE TABLE acropin_subscription_refunds (
   amount_paise INTEGER NOT NULL CHECK (amount_paise >= 0),
   currency TEXT NOT NULL DEFAULT 'INR',
   status TEXT NOT NULL CHECK (status IN ('created', 'pending', 'processed', 'failed')),
+  is_auto_refund INTEGER NOT NULL DEFAULT 0 CHECK (is_auto_refund IN (0, 1)),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
