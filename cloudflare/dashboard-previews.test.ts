@@ -1263,7 +1263,7 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   assert.equal(billingBody.usage.monthlyApiLimit, 1_234);
   assert.equal(billingBody.pricing.apiRequestsPerCycle, 1_234);
   assert.equal(billingBody.pricing.customImageUploadsPerCycle, 7);
-  assert.equal(billingBody.pricing.quotaSource, 'subscription');
+  assert.equal(billingBody.pricing.quotaSource, 'admin-configured');
   assert.equal(billingBody.apiKey.prefix, keyBody.keyPrefix);
   assert.equal(billingBody.domains[0].hostname, 'menu.example.com');
   assert.ok(billingBody.domains[0].verified_at);
