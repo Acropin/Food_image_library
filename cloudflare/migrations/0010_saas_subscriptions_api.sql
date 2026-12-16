@@ -2,6 +2,7 @@
 ALTER TABLE api_keys ADD COLUMN owner_id TEXT;
 ALTER TABLE api_keys ADD COLUMN subscription_id TEXT;
 ALTER TABLE api_keys ADD COLUMN monthly_requests_limit INTEGER NOT NULL DEFAULT 5000;
+ALTER TABLE api_keys ADD COLUMN key_prefix TEXT;
 
 CREATE INDEX api_keys_owner_active ON api_keys(owner_id, revoked_at);
 CREATE INDEX api_keys_subscription ON api_keys(subscription_id);
@@ -56,14 +57,15 @@ CREATE TABLE acropin_razorpay_webhook_events (
   processed_at TEXT
 );
 
-CREATE TABLE api_usage_monthly (
-  api_key_id TEXT NOT NULL,
+CREATE TABLE customer_usage (
+  owner_id TEXT NOT NULL,
+  subscription_id TEXT NOT NULL,
   period_start INTEGER NOT NULL,
   period_end INTEGER NOT NULL,
-  request_count INTEGER NOT NULL DEFAULT 0,
-  image_count INTEGER NOT NULL DEFAULT 0,
+  api_request_count INTEGER NOT NULL DEFAULT 0,
+  custom_image_upload_count INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL,
-  PRIMARY KEY(api_key_id, period_start)
+  PRIMARY KEY(owner_id, period_start)
 );
 
 CREATE TABLE customer_domains (
