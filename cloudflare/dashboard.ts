@@ -135,7 +135,10 @@ function sessionSecret(env: DashboardEnv): string {
   return (env.CONTRIBUTOR_SESSION_SECRET || env.GITHUB_SESSION_SECRET || '').trim();
 }
 
-type StoredContributorProfile = ContributorProfile & { email?: string };
+type StoredContributorProfile = ContributorProfile & {
+  email?: string;
+  accountType?: 'customer' | 'contributor';
+};
 
 function isLibraryOwner(profile: StoredContributorProfile | undefined): boolean {
   if (!profile) return false;
@@ -395,6 +398,7 @@ async function upsertContributor(
     email?: string;
     avatarUrl: string;
     profileUrl: string;
+    accountType: 'customer' | 'contributor';
   }
 ): Promise<StoredContributorProfile> {
   const now = new Date().toISOString();
@@ -406,6 +410,7 @@ async function upsertContributor(
     email: input.email,
     avatarUrl: input.avatarUrl,
     profileUrl: input.profileUrl,
+    accountType: input.accountType,
     accessStatus: 'active',
     contributionCount: 0,
     createdAt: now,
@@ -424,7 +429,8 @@ async function upsertContributor(
         email: input.email || existing.email,
         avatarUrl: input.avatarUrl,
         profileUrl: input.profileUrl,
-        // Preserve accessStatus and contributionCount across OAuth logins.
+        accountType: existing.accountType ?? input.accountType,
+        // Preserve accessStatus, contributionCount and an established account type across OAuth logins.
         updatedAt: now,
         lastLoginAt: now,
       };
@@ -713,6 +719,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         name: typeof user.name === 'string' ? user.name : undefined,
         avatarUrl: user.avatar_url,
         profileUrl: user.html_url,
+        accountType: 'contributor',
       });
       return redirectHtml('/?github=signed-in', [clearCookie, cookieString(SESSION_COOKIE, makeSessionToken(profile.id, cfg.secret), SESSION_TTL_SECONDS, '/')]);
     } catch {
@@ -808,6 +815,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         email,
         avatarUrl: typeof user.picture === 'string' ? user.picture : '',
         profileUrl: '',
+        accountType: 'customer',
       });
       return redirectHtml('/?google=signed-in', [clearCookie, cookieString(SESSION_COOKIE, makeSessionToken(profile.id, cfg.secret), SESSION_TTL_SECONDS, '/')]);
     } catch {
