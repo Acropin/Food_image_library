@@ -1780,20 +1780,43 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const ownerId = ownerIdForAccess(access);
     const subscription = await latestOwnerSubscription(env.DB, ownerId);
     if (!subscription) return json({ error: 'No subscription was found.' }, 404);
-    if (!subscriptionIsActive(subscription)) return json({ error: 'Only an active subscription can be cancelled.' }, 409);
+
+    const active = subscriptionIsActive(subscription);
+    const canCancelImmediately = ['created', 'pending', 'halted', 'paused'].includes(subscription.status);
+    if (!active && !canCancelImmediately) {
+      return json({
+        error: subscription.status === 'authenticated'
+          ? 'The first payment has been authorized. Wait for Razorpay to confirm activation before changing this subscription.'
+          : 'This subscription is already in a terminal state.',
+        status: subscription.status,
+      }, 409);
+    }
+
+    // Active subscriptions stop renewing at the end of the paid cycle. A failed,
+    // halted, paused or never-authorized subscription is cancelled immediately
+    // so the customer can safely create a fresh authorization.
+    const cancelAtCycleEnd = active;
     const cancelled = await razorpayRequest<RazorpaySubscription>(
       env,
       `/subscriptions/${encodeURIComponent(subscription.razorpay_subscription_id)}/cancel`,
-      { method: 'POST', body: JSON.stringify({ cancel_at_cycle_end: true }) },
+      { method: 'POST', body: JSON.stringify({ cancel_at_cycle_end: cancelAtCycleEnd }) },
     );
-    await env.DB.prepare(`UPDATE acropin_subscriptions SET cancel_at_cycle_end = 1,
+    const status = cancelled.status || (cancelAtCycleEnd ? subscription.status : 'cancelled');
+    await env.DB.prepare(`UPDATE acropin_subscriptions SET status = ?, cancel_at_cycle_end = ?,
       current_start = ?, current_end = ?, charge_at = ?, updated_at = ?
       WHERE razorpay_subscription_id = ? AND owner_id = ?`)
-      .bind(cancelled.current_start ?? subscription.current_start,
+      .bind(status, cancelAtCycleEnd ? 1 : 0,
+        cancelled.current_start ?? subscription.current_start,
         cancelled.current_end ?? subscription.current_end,
         cancelled.charge_at ?? subscription.charge_at,
         new Date().toISOString(), subscription.razorpay_subscription_id, ownerId).run();
-    return json({ success: true, cancelAtCycleEnd: true, currentEnd: cancelled.current_end ?? subscription.current_end });
+    return json({
+      success: true,
+      cancelAtCycleEnd,
+      cancelledImmediately: !cancelAtCycleEnd,
+      status,
+      currentEnd: cancelled.current_end ?? subscription.current_end,
+    });
   }
 
   if (pathname === '/api/restaurant/api-key' && method === 'POST') {
