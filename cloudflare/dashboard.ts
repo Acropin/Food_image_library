@@ -1856,10 +1856,11 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     }
 
     try {
-      const existing = await env.DB.prepare(`SELECT id, key_prefix FROM api_keys
+      const existing = await env.DB.prepare(`SELECT id, key_prefix, subscription_id FROM api_keys
         WHERE owner_id = ? AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1`)
-        .bind(ownerId).first<{ id: string; key_prefix: string | null }>();
-      if (existing && body.rotate !== true) {
+        .bind(ownerId).first<{ id: string; key_prefix: string | null; subscription_id: string | null }>();
+      const existingMatchesSubscription = existing?.subscription_id === subscription.razorpay_subscription_id;
+      if (existingMatchesSubscription && body.rotate !== true) {
         return json({
           apiKey: null,
           keyPrefix: existing.key_prefix,
