@@ -952,6 +952,16 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   assert.equal(lookupBody.assets[0].id, 'dal-image');
   assert.match(lookupBody.assets[0].imageUrl, /\/api\/v1\/assets\/dal-image\/480\.webp\?/u);
 
+  const liveModeRequest = await worker.fetch(new Request(origin + '/api/v1/library?q=dal', {
+    headers: {
+      Authorization: 'Bearer ' + keyBody.apiKey,
+      'X-Acropin-Domain': 'menu.example.com',
+      Origin: 'https://menu.example.com',
+    },
+  }), { ...f.env, RAZORPAY_KEY_ID: 'rzp_live_fixture' } as Parameters<typeof worker.fetch>[1], {} as ExecutionContext);
+  assert.equal(liveModeRequest.status, 402,
+    'a Test Mode subscription key must never authorize API requests when the Worker uses Live Mode credentials');
+
   const billing = await f.call('/api/restaurant/billing', { headers: admin });
   assert.equal(billing.status, 200);
   const billingBody = await billing.json() as {
