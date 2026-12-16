@@ -837,11 +837,15 @@ test('subscribed restaurant uploads can stay privately customer-owned without gr
         cycleStart, cycleEnd, cycleEnd, now, now).run();
   }
 
-  const makeForm = (background: string, allowPublicUse = false) => async () => {
+  const makeForm = (
+    background: string,
+    allowPublicUse = false,
+    dishName = 'Restaurant Signature Curry',
+  ) => async () => {
     const photo = await sharp({ create: { width: 800, height: 600, channels: 3, background } }).jpeg().toBuffer();
     const form = new FormData();
     form.set('image', new Blob([Uint8Array.from(photo)]));
-    form.set('dishName', 'Restaurant Signature Curry');
+    form.set('dishName', dishName);
     form.set('licenseType', 'CUSTOMER_PRIVATE');
     form.set('rightsAttested', 'true');
     form.set('allowPublicUse', String(allowPublicUse));
@@ -873,6 +877,18 @@ test('subscribed restaurant uploads can stay privately customer-owned without gr
   assert.equal(await f.db.prepare('SELECT custom_image_upload_count FROM customer_usage WHERE owner_id = ?')
     .bind(customer.id).first('custom_image_upload_count'), 1,
     'a duplicate dish rejection refunds its reserved monthly image-upload slot');
+
+  await f.db.prepare('UPDATE acropin_subscriptions SET monthly_image_upload_limit = 1 WHERE owner_id = ?')
+    .bind(customer.id).run();
+  const overUploadQuota = await f.call('/api/images/upload', {
+    method: 'POST', headers: session,
+    body: await makeForm('#8d6a4c', false, 'Restaurant Second Signature Dish')(),
+  }, settings);
+  assert.equal(overUploadQuota.status, 429);
+  assert.equal((await overUploadQuota.json() as { code: string }).code, 'IMAGE_UPLOAD_QUOTA_REACHED');
+  assert.equal(await f.db.prepare('SELECT custom_image_upload_count FROM customer_usage WHERE owner_id = ?')
+    .bind(customer.id).first('custom_image_upload_count'), 1,
+    'the upload allowance blocks the next unique dish without over-counting usage');
 
   const secondCustomerUpload = await f.call('/api/images/upload', {
     method: 'POST', headers: sessionHeader(secondCustomer.id), body: await makeForm('#d2a66d')(),
