@@ -782,6 +782,68 @@ test('rights attestation and an explicit supported license are mandatory before 
   assert.equal(f.objects.size, 0);
 });
 
+test('subscribed restaurant uploads can stay privately customer-owned without granting public redistribution', async (t) => {
+  const f = fixture(t);
+  const customer = {
+    id: 'google_customer_123',
+    login: 'restaurant-demo',
+    name: 'Restaurant Demo',
+    email: 'owner@restaurant.example',
+    avatarUrl: '',
+    profileUrl: '',
+    accessStatus: 'active',
+    contributionCount: 0,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    lastLoginAt: new Date().toISOString(),
+  };
+  await f.db.prepare('INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES (?, ?, ?)')
+    .bind('app-data/contributors.json', JSON.stringify([ownerProfile, githubOwnerProfile, customer]), new Date().toISOString()).run();
+  const now = new Date().toISOString();
+  await f.db.prepare(`INSERT INTO acropin_subscriptions (
+    id, owner_id, razorpay_subscription_id, razorpay_plan_id, razorpay_mode, status,
+    amount_paise, upfront_amount_paise, currency, monthly_requests_limit,
+    monthly_image_upload_limit, created_at, updated_at
+  ) VALUES (?, ?, ?, ?, 'test', 'active', 9900, 10000, 'INR', 5000, 10, ?, ?)`)
+    .bind('customer-subscription', customer.id, 'sub_customer123', 'plan_test123', now, now).run();
+
+  const photo = await sharp({ create: { width: 800, height: 600, channels: 3, background: '#b58a62' } }).jpeg().toBuffer();
+  const makeForm = (allowPublicUse: boolean) => {
+    const form = new FormData();
+    form.set('image', new Blob([Uint8Array.from(photo)]));
+    form.set('dishName', 'Restaurant Signature Curry');
+    form.set('licenseType', 'CUSTOMER_PRIVATE');
+    form.set('rightsAttested', 'true');
+    form.set('allowPublicUse', String(allowPublicUse));
+    return form;
+  };
+  const settings = {
+    ...f.env,
+    CONTRIBUTOR_SESSION_SECRET: OWNER_SESSION_SECRET,
+    IMAGES: testBinding(),
+  };
+  const session = sessionHeader(customer.id);
+  const privateUpload = await f.call('/api/images/upload', {
+    method: 'POST', headers: session, body: makeForm(false),
+  }, settings);
+  assert.equal(privateUpload.status, 200);
+  const privateBody = await privateUpload.json() as { asset: DashboardAsset };
+  assert.equal(privateBody.asset.licenseType, 'CUSTOMER_PRIVATE');
+  assert.equal(privateBody.asset.visibility, 'private');
+  assert.equal(privateBody.asset.approvalStatus, 'pending_review');
+  assert.equal(privateBody.asset.contributorId, customer.id);
+  assert.equal(await f.db.prepare('SELECT custom_image_upload_count FROM customer_usage WHERE owner_id = ?')
+    .bind(customer.id).first('custom_image_upload_count'), 1);
+
+  const publicUploadWithPrivateLicense = await f.call('/api/images/upload', {
+    method: 'POST', headers: session, body: makeForm(true),
+  }, settings);
+  assert.equal(publicUploadWithPrivateLicense.status, 400,
+    'a customer cannot place a private-only licence into the public shared library');
+  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM dashboard_assets WHERE json_extract(data, '$.contributorId') = ?')
+    .bind(customer.id).first('n'), 1);
+});
+
 test('different photos cannot concurrently claim an already-submitted dish', async (t) => {
   const f = fixture(t);
   const makeForm = async (background: string) => {
