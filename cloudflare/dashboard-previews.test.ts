@@ -973,6 +973,38 @@ test('D1 JSON mutations preserve concurrent updates and refuse malformed state',
 
 test('Razorpay subscription lifecycle provisions a key only after a signed activation webhook', async (t) => {
   const f = fixture(t, [sample('dal-image', { universalName: 'dal', preview480Key: 'food-assets/dal-image/v1/preview-480.webp' })]);
+
+  const quotaDefaults = await f.call('/api/admin/subscription-limits', { headers: admin });
+  assert.equal(quotaDefaults.status, 200);
+  assert.deepEqual(await quotaDefaults.json(), {
+    monthlyRequestsLimit: 5_000,
+    monthlyImageUploadLimit: 10,
+    source: 'provisional-default',
+    updatedAt: null,
+  });
+
+  const invalidQuotas = await f.call('/api/admin/subscription-limits', {
+    method: 'PUT',
+    headers: { ...admin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ monthlyRequestsLimit: 0, monthlyImageUploadLimit: -1 }),
+  });
+  assert.equal(invalidQuotas.status, 400);
+
+  const savedQuotas = await f.call('/api/admin/subscription-limits', {
+    method: 'PUT',
+    headers: { ...admin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ monthlyRequestsLimit: 1_234, monthlyImageUploadLimit: 7 }),
+  });
+  assert.equal(savedQuotas.status, 200);
+  assert.deepEqual(await savedQuotas.json(), {
+    monthlyRequestsLimit: 1_234,
+    monthlyImageUploadLimit: 7,
+    source: 'admin-configured',
+    updatedAt: (await f.db.prepare('SELECT updated_at FROM app_kv WHERE key = ?')
+      .bind('billing/acropin-food-library/quotas/v1').first<{ updated_at: string }>()).updated_at,
+    appliesTo: 'new subscriptions only; existing subscriptions keep their stored limits',
+  });
+
   f.objects.set('food-assets/dal-image/v1/480.webp', Uint8Array.from(fakeWebp));
   const originalFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = originalFetch; });
@@ -1089,7 +1121,7 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   const keyBody = await issued.json() as { apiKey: string; keyPrefix: string; monthlyRequestsLimit: number };
   assert.match(keyBody.apiKey, /^acropin_test_/u,
     'Test Mode API keys must be visibly distinct from production keys');
-  assert.equal(keyBody.monthlyRequestsLimit, 5_000);
+  assert.equal(keyBody.monthlyRequestsLimit, 1_234);
   assert.ok(keyBody.keyPrefix.endsWith('...'));
 
   const wrongMethod = await f.call('/api/webhooks/razorpay', { method: 'GET' });
@@ -1221,13 +1253,17 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   const billingBody = await billing.json() as {
     subscriptionActive: boolean;
     usage: { apiRequestsUsed: number; monthlyApiLimit: number };
+    pricing: { apiRequestsPerCycle: number; customImageUploadsPerCycle: number; quotaSource: string };
     apiKey: { prefix: string };
     domains: { hostname: string; verified_at: string | null }[];
   };
   assert.equal(billingBody.subscriptionActive, true);
   assert.equal(billingBody.usage.apiRequestsUsed, 2,
     'both the catalog lookup and successful image delivery count toward monthly usage');
-  assert.equal(billingBody.usage.monthlyApiLimit, 5_000);
+  assert.equal(billingBody.usage.monthlyApiLimit, 1_234);
+  assert.equal(billingBody.pricing.apiRequestsPerCycle, 1_234);
+  assert.equal(billingBody.pricing.customImageUploadsPerCycle, 7);
+  assert.equal(billingBody.pricing.quotaSource, 'subscription');
   assert.equal(billingBody.apiKey.prefix, keyBody.keyPrefix);
   assert.equal(billingBody.domains[0].hostname, 'menu.example.com');
   assert.ok(billingBody.domains[0].verified_at);
