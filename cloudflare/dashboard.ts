@@ -1,5 +1,6 @@
 import { PHOTO_LIMIT_BYTES, PHOTO_LIMIT_MESSAGE } from '../src/lib/images/photo-limit';
-import { reserveUpload } from './dashboard-catalog';
+import { reserveUpload, releaseUploadReservation } from './dashboard-catalog';
+import { claimDish, commitDishClaim, releaseDishClaim } from './dashboard-dish-claims';
 /// <reference types="@cloudflare/workers-types" />
 
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -853,10 +854,20 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     if (body.decision !== 'approve' && body.decision !== 'reject') {
       return json({ error: 'Decision must be "approve" or "reject".' }, 400);
     }
-    const change = await changeAssetStatus(env.DB, id, body.decision === 'approve' ? 'approved' : 'rejected', body.rejectionReason, undefined,
-      (previous) => queuePreviewPurge(env, url.origin, previous));
-    if (!change) return json({ error: 'Asset not found or its prebuilt preview is missing.' }, 409);
+    const rejectionReason = String(body.rejectionReason || '').trim();
+    if (body.decision === 'reject' && !rejectionReason) {
+      return json({ error: 'A rejection reason is required.' }, 400);
+    }
+    if (rejectionReason.length > 500) return json({ error: 'Rejection reason must be 500 characters or fewer.' }, 400);
+    const change = await changeAssetStatus(env.DB, id, body.decision === 'approve' ? 'approved' : 'rejected',
+      body.decision === 'reject' ? rejectionReason : undefined, undefined,
+      (previous) => queuePreviewPurge(env, url.origin, previous), 'pending_review');
+    if (!change) return json({ error: 'This submission has already been reviewed or is no longer available. Refresh the review queue.' }, 409);
     const asset = change.current;
+    if (body.decision === 'reject') {
+      try { await releaseDishClaim(env.DB, asset.universalName, asset.id); }
+      catch (error) { console.error('Rejected dish claim will be recovered on its next submission:', error); }
+    }
     await purgePreview(env, await queuePreviewPurge(env, url.origin, change.previous));
     await publishDashboardPreview(env, asset);
     const all = await listAssets(env.DB);
@@ -883,10 +894,17 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     if (body.visibility !== undefined && body.visibility !== 'public' && body.visibility !== 'private') {
       return json({ error: 'Invalid visibility provided.' }, 400);
     }
-    const change = await changeAssetStatus(env.DB, id, body.status, body.reason, body.visibility,
+    const reason = String(body.reason || '').trim();
+    if (body.status === 'rejected' && !reason) return json({ error: 'A rejection reason is required.' }, 400);
+    if (reason.length > 500) return json({ error: 'Reason must be 500 characters or fewer.' }, 400);
+    const change = await changeAssetStatus(env.DB, id, body.status, reason || undefined, body.visibility,
       (previous) => queuePreviewPurge(env, url.origin, previous));
     if (!change) return json({ error: 'Asset not found or its prebuilt preview is missing.' }, 409);
     const asset = change.current;
+    if (body.status === 'rejected') {
+      try { await releaseDishClaim(env.DB, asset.universalName, asset.id); }
+      catch (error) { console.error('Rejected dish claim will be recovered on its next submission:', error); }
+    }
     await purgePreview(env, await queuePreviewPurge(env, url.origin, change.previous));
     await publishDashboardPreview(env, asset);
     return json({ asset });
@@ -932,6 +950,18 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       if (!remote && (!(file instanceof File) || !file.size)) {
         return json({ error: 'Choose a non-empty image.' }, 400);
       }
+      const requestedLicense = String(body.licenseType || '').trim();
+      const license = requestedLicense === 'CC0-1.0' ? 'CC0' : requestedLicense;
+      if (license !== 'CC0' && license !== 'CC-BY-4.0') {
+        return json({ error: 'Choose a supported contribution license: CC0 or CC-BY-4.0.' }, 400);
+      }
+      const rightsAttested = String(body.rightsAttested || '').toLowerCase() === 'true';
+      if (!rightsAttested) return json({ error: 'Confirm that you created this image or have permission to redistribute it.' }, 400);
+      const requiredAttribution = String(body.requiredAttribution || '').trim();
+      if (license === 'CC-BY-4.0' && !requiredAttribution) {
+        return json({ error: 'Attribution is required for CC-BY-4.0 contributions.' }, 400);
+      }
+      if (requiredAttribution.length > 1000) return json({ error: 'Attribution must be 1,000 characters or fewer.' }, 400);
       const raw = remote ? await downloadDashboardImage(rawUrl) : await (file as File).arrayBuffer();
       const { master, preview, cleanExif } = await requestImageProcessing(env, raw);
       if (!master) throw new ImageInputError('Image processor did not return a master.', 502);
@@ -948,16 +978,16 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         : String(body.allowPublicUse) === 'false' ? 'private' : 'public';
       const approvalStatus = access.role === 'admin' && String(body.submitDirect ?? body.autoApprove) === 'true'
         ? 'approved' : 'pending_review';
-      const license = String(body.licenseType || 'CC0-1.0') as LicenseType;
       const record: ImageAsset & { visibility: 'public' | 'private' } = {
         id: assetId, canonicalDishId: match.canonicalDish?.id, storageKey, preview480Key,
         publicUrl: `/api/images/${storageKey}`,
         width: master.width, height: master.height, format: 'webp', byteSize: master.bytes.length,
         originalByteSize: raw.byteLength, preview480ByteSize: preview.bytes.length,
         sha256Hash, encodingResult: 'optimized-webp', sourceProvider: remote ? 'cloudflare-url' : 'cloudflare-upload',
-        licenseType: license, licenseEvidence: remote ? rawUrl : String(body.licenseEvidence || ''),
-        requiredAttribution: String(body.requiredAttribution || '').trim() || undefined,
-        rightsAttested: true, rightsAttestedAt: now, processingVersion: 'v3-on-demand', processingQuality: master.quality,
+        sourceUrl: remote ? rawUrl : undefined,
+        licenseType: license as LicenseType, licenseEvidence: String(body.licenseEvidence || ''),
+        requiredAttribution: requiredAttribution || undefined,
+        rightsAttested, rightsAttestedAt: now, processingVersion: 'v3-on-demand', processingQuality: master.quality,
         focalPoint: { x: 0.5, y: 0.5 }, approvalStatus, visibility,
         tags: [String(body.category || match.canonicalDish?.category || 'Uncategorized'),
           String(body.dietary || match.canonicalDish?.dietary || 'veg')],
@@ -965,14 +995,28 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         contributorId: contributor?.id, contributorGitHub: contributor?.login || String(body.contributorGitHub || 'owner'),
         acropinMetadata: { publisher: 'acropin', universalName: naming.universalName, cleanExif,
           schemaVersion: '1.0', variantsAvailable: ['480'], license,
-          contributorGitHub: contributor?.login, rightsAttested: true, mlVerified: false, timestamp: now },
+          contributorGitHub: contributor?.login, rightsAttested, mlVerified: false, timestamp: now },
         createdAt: now, updatedAt: now,
       };
       if (await env.DB.prepare('SELECT id FROM dashboard_assets WHERE hash_claim = ?').bind(sha256Hash).first()) {
         return json({ error: 'This image has already been uploaded.' }, 409);
       }
+      if (!naming.universalName || !/^[a-z0-9_-]{1,100}$/u.test(naming.universalName)) {
+        return json({ error: 'Dish name must produce a valid library identity.' }, 400);
+      }
       const subject = access.role === 'contributor' ? 'contributor:' + access.profile.id : 'dashboard-owner';
-      if (!await reserveUpload(env.DB, subject, contributorDailyLimit(env))) {
+      if (!await claimDish(env.DB, naming.universalName, assetId)) {
+        return json({ error: 'A contribution for this dish is already pending, approved, revoked, or being submitted.' }, 409);
+      }
+      let reservationDay: string | null;
+      try {
+        reservationDay = await reserveUpload(env.DB, subject, contributorDailyLimit(env));
+      } catch (error) {
+        await releaseDishClaim(env.DB, naming.universalName, assetId).catch(() => false);
+        throw error;
+      }
+      if (!reservationDay) {
+        await releaseDishClaim(env.DB, naming.universalName, assetId);
         return json({ error: 'Daily image upload limit reached.' }, 429);
       }
       try {
@@ -988,9 +1032,32 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
           throw new ImageInputError('This image has already been uploaded.', 409);
         }
       } catch (error) {
-        await Promise.allSettled([env.FOOD_ASSETS.delete(storageKey), env.FOOD_ASSETS.delete(preview480Key)]);
+        let persisted: ImageAsset | undefined;
+        let lookupFailed = false;
+        try { persisted = await assetById(env.DB, assetId); } catch { lookupFailed = true; }
+        if (persisted) {
+          await commitDishClaim(env.DB, naming.universalName, assetId).catch((cleanupError) => {
+            console.error('Could not finalize dish claim after a committed upload:', cleanupError);
+          });
+        } else if (!lookupFailed) {
+          const cleanup = await Promise.allSettled([
+            env.FOOD_ASSETS.delete(storageKey),
+            env.FOOD_ASSETS.delete(preview480Key),
+            releaseUploadReservation(env.DB, subject, reservationDay),
+            releaseDishClaim(env.DB, naming.universalName, assetId),
+          ]);
+          for (const result of cleanup) if (result.status === 'rejected') {
+            console.error('Upload compensation failed:', result.reason);
+          }
+        } else {
+          console.error('Upload persistence is uncertain; storage and quota reservation were retained for safety.');
+        }
         throw error;
       }
+      await commitDishClaim(env.DB, naming.universalName, assetId).catch((error) => {
+        // The persisted dashboard_assets row also protects this slug if the lease cannot be finalized.
+        console.error('Could not finalize dish claim:', error);
+      });
       await publishDashboardPreview(env, record);
       return json({ success: true, asset: record });
     } catch (error) {

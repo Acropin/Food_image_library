@@ -2,6 +2,7 @@ import { hasWatermark } from '../scripts/check-watermark';
 import { photoError, submitPhoto } from '../src/lib/client/photo-upload';
 import worker from './worker';
 import { reserveUpload } from './dashboard-catalog';
+import { claimDish, commitDishClaim, releaseDishClaim } from './dashboard-dish-claims';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -26,7 +27,7 @@ const sample = (id: string, partial: Partial<DashboardAsset> = {}) => ({
 function fixture(t: TestContext, seed: DashboardAsset[] = []) {
   const sqlite = new DatabaseSync(':memory:');
   t.after(() => sqlite.close());
-  for (const filename of ['0003_app_kv.sql', '0005_dashboard_asset_rows.sql', '0006_dashboard_preview_purges.sql', '0008_dashboard_upload_limits.sql']) {
+  for (const filename of ['0003_app_kv.sql', '0005_dashboard_asset_rows.sql', '0006_dashboard_preview_purges.sql', '0008_dashboard_upload_limits.sql', '0009_dashboard_dish_claims.sql']) {
     if (filename.startsWith('0005')) sqlite.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').run('app-data/catalog.json', JSON.stringify(seed), '');
     sqlite.exec(readFileSync(new URL('./migrations/' + filename, import.meta.url), 'utf8'));
   }
@@ -143,6 +144,8 @@ test('processor failure and a bad byte budget write nothing; duplicate uploads r
     const form = new FormData();
     form.set('image', new Blob([Uint8Array.from(photo)]));
     form.set('dishName', 'Dal');
+    form.set('licenseType', 'CC0');
+    form.set('rightsAttested', 'true');
     return f.call('/api/images/upload', { method: 'POST', headers: admin, body: form }, { ...f.env, IMAGES: images });
   };
   assert.equal((await send({} as ImagesBinding)).status, 503);
@@ -164,6 +167,15 @@ test('legacy migration retains duplicate IDs and keys, and concurrent review dec
   await Promise.all([changeAssetStatus(f.db, a.id, 'approved'), changeAssetStatus(f.db, b.id, 'rejected')]);
   assert.equal((await assetById(f.db, a.id))?.approvalStatus, 'approved');
   assert.equal((await assetById(f.db, b.id))?.approvalStatus, 'rejected');
+
+  const contested = sample('contested', { approvalStatus: 'pending_review' });
+  await saveAsset(f.db, contested);
+  const decisions = await Promise.all([
+    changeAssetStatus(f.db, contested.id, 'approved', undefined, undefined, undefined, 'pending_review'),
+    changeAssetStatus(f.db, contested.id, 'rejected', 'Duplicate or unsuitable image', undefined, undefined, 'pending_review'),
+  ]);
+  assert.equal(decisions.filter(Boolean).length, 1, 'only one reviewer may transition a pending submission');
+  assert.ok(['approved', 'rejected'].includes((await assetById(f.db, contested.id))?.approvalStatus || ''));
 });
 
 test('legacy URLs retain watermarking until backfill; prebuilt public previews use the right cache headers', async (t) => {
@@ -342,11 +354,13 @@ test('library search and batch require a key and return only public approved pre
 test('upload reservations are atomic, scoped to each uploader and reset daily', async (t) => {
   const { db } = fixture(t);
   const reserve = () => reserveUpload(db, 'a', 1);
-  assert.deepEqual(await Promise.all([reserve(), reserve()]), [true, false]);
-  assert.equal(await reserveUpload(db, 'b', 1), true);
+  const concurrent = await Promise.all([reserve(), reserve()]);
+  assert.equal(concurrent.filter(Boolean).length, 1);
+  assert.equal(concurrent.filter(value => value === null).length, 1);
+  assert.equal(typeof await reserveUpload(db, 'b', 1), 'string');
   await db.prepare("UPDATE dashboard_upload_limits SET day = '2000-01-01'").run();
-  assert.equal(await reserve(), true);
-  assert.equal(await reserve(), false);
+  assert.equal(typeof await reserve(), 'string');
+  assert.equal(await reserve(), null);
 });
 
 test('GitHub and Google sessions submit photos at the size limit for review and keep their own visibility', async (t) => {
@@ -364,7 +378,7 @@ test('GitHub and Google sessions submit photos at the size limit for review and 
     const headers = { Cookie: 'acropin_github_session=' + payload + '.' + createHmac('sha256', secret).update(payload).digest('base64url') };
     const form = new FormData();
     form.set('image', file);
-    form.set('dishName', 'Dal');
+    form.set('dishName', index ? 'Chole' : 'Dal');
     form.set('submitDirect', 'true');
     form.set('rightsAttested', 'true');
     form.set('licenseType', 'CC0-1.0');
@@ -414,4 +428,93 @@ test('legacy preview backfill leaves the stored master untouched and skips compl
   const second = await f.call(path, post, { ...settings, IMAGES: {} as ImagesBinding });
   assert.deepEqual(await second.json(), { id: 'existing', status: 'already-ready' });
   assert.equal(f.objects.size, 2);
+});
+
+test('dish claims serialize competing submissions and recover expired or rejected claims', async (t) => {
+  const { db } = fixture(t);
+  assert.equal(await claimDish(db, 'dal-makhani', 'asset-a', 1_000, 60_000), true);
+  assert.equal(await claimDish(db, 'dal-makhani', 'asset-b', 2_000, 60_000), false);
+  assert.equal(await releaseDishClaim(db, 'dal-makhani', 'asset-b'), false);
+  assert.equal(await claimDish(db, 'dal-makhani', 'asset-c', 70_000, 60_000), true, 'an abandoned lease can be reclaimed');
+  assert.equal(await releaseDishClaim(db, 'dal-makhani', 'asset-a'), false);
+  assert.equal(await commitDishClaim(db, 'dal-makhani', 'asset-c'), true);
+  await saveAsset(db, sample('asset-c', { universalName: 'dal-makhani', approvalStatus: 'pending_review' }));
+  assert.equal(await claimDish(db, 'dal-makhani', 'asset-d', 1_000_000, 60_000), false, 'a committed claim cannot be replaced while its asset is active');
+  await changeAssetStatus(db, 'asset-c', 'rejected', 'Not suitable', undefined, undefined, 'pending_review');
+  assert.equal(await claimDish(db, 'dal-makhani', 'asset-e', 1_000_001, 60_000), true, 'a rejected record can release a stale claim after a cleanup failure');
+  assert.equal(await releaseDishClaim(db, 'dal-makhani', 'asset-e'), true);
+});
+
+test('failed R2 persistence refunds the upload quota and releases the dish claim', async (t) => {
+  const f = fixture(t);
+  const photo = await sharp({ create: { width: 800, height: 600, channels: 3, background: 'orange' } }).jpeg().toBuffer();
+  const form = new FormData();
+  form.set('image', new Blob([Uint8Array.from(photo)]));
+  form.set('dishName', 'Masala Dosa');
+  form.set('licenseType', 'CC0');
+  form.set('rightsAttested', 'true');
+  const failingBucket = {
+    async put(key: string, bytes: Uint8Array) {
+      if (key.endsWith('preview-480.webp')) throw new Error('simulated R2 outage');
+      f.objects.set(key, bytes);
+    },
+    async delete(keys: string | string[]) { for (const key of [keys].flat()) f.objects.delete(key); },
+  } as unknown as R2Bucket;
+  const response = await f.call('/api/images/upload', { method: 'POST', headers: admin, body: form },
+    { ...f.env, FOOD_ASSETS: failingBucket, IMAGES: testBinding() });
+  assert.equal(response.status, 503);
+  assert.equal(await f.db.prepare('SELECT coalesce(sum(count), 0) AS n FROM dashboard_upload_limits').first('n'), 0);
+  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM dashboard_dish_claims').first('n'), 0);
+  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM dashboard_assets').first('n'), 0);
+  assert.equal(f.objects.size, 0);
+});
+
+test('rights attestation and an explicit supported license are mandatory before image processing', async (t) => {
+  const f = fixture(t);
+  const photo = await sharp({ create: { width: 800, height: 600, channels: 3, background: 'purple' } }).jpeg().toBuffer();
+  const form = new FormData();
+  form.set('image', new Blob([Uint8Array.from(photo)]));
+  form.set('dishName', 'Kachori');
+  form.set('licenseType', 'CC0');
+  form.set('rightsAttested', 'false');
+  const response = await f.call('/api/images/upload', { method: 'POST', headers: admin, body: form });
+  assert.equal(response.status, 400);
+  assert.match((await response.json() as { error: string }).error, /permission to redistribute/i);
+  const unsupported = new FormData();
+  unsupported.set('image', new Blob([Uint8Array.from(photo)]));
+  unsupported.set('dishName', 'Kachori');
+  unsupported.set('licenseType', 'Unknown-License');
+  unsupported.set('rightsAttested', 'true');
+  assert.equal((await f.call('/api/images/upload', { method: 'POST', headers: admin, body: unsupported })).status, 400);
+  const missingAttribution = new FormData();
+  missingAttribution.set('image', new Blob([Uint8Array.from(photo)]));
+  missingAttribution.set('dishName', 'Kachori');
+  missingAttribution.set('licenseType', 'CC-BY-4.0');
+  missingAttribution.set('rightsAttested', 'true');
+  assert.equal((await f.call('/api/images/upload', { method: 'POST', headers: admin, body: missingAttribution })).status, 400);
+  assert.equal(f.transforms(), 0);
+  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM dashboard_upload_limits').first('n'), 0);
+  assert.equal(f.objects.size, 0);
+});
+
+test('different photos cannot concurrently claim an already-submitted dish', async (t) => {
+  const f = fixture(t);
+  const makeForm = async (background: string) => {
+    const photo = await sharp({ create: { width: 800, height: 600, channels: 3, background } }).jpeg().toBuffer();
+    const form = new FormData();
+    form.set('image', new Blob([Uint8Array.from(photo)]));
+    form.set('dishName', 'Idli Sambar');
+    form.set('licenseType', 'CC0');
+    form.set('rightsAttested', 'true');
+    return form;
+  };
+  const [oneForm, twoForm] = await Promise.all([makeForm('red'), makeForm('blue')]);
+  const [first, second] = await Promise.all([
+    f.call('/api/images/upload', { method: 'POST', headers: admin, body: oneForm }, { ...f.env, IMAGES: testBinding() }),
+    f.call('/api/images/upload', { method: 'POST', headers: admin, body: twoForm }, { ...f.env, IMAGES: testBinding() }),
+  ]);
+  assert.equal([first.status, second.status].filter(status => status === 200).length, 1);
+  assert.equal([first.status, second.status].filter(status => status === 409).length, 1);
+  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM dashboard_assets').first('n'), 1);
+  assert.equal(await f.db.prepare('SELECT coalesce(sum(count), 0) AS n FROM dashboard_upload_limits').first('n'), 1);
 });

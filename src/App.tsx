@@ -570,20 +570,16 @@ export default function App() {
 
   // Handle Review Decision
   const handleReviewDecision = async (id: string, decision: 'approve' | 'reject', reason?: string) => {
-    try {
-      const res = await apiFetch(`/api/images/review-queue/${id}/decision`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ decision, rejectionReason: reason }),
-      });
-      if (res.ok) {
-        fetchDataset();
-        fetchReviewQueue();
-        fetchCatalog();
-      }
-    } catch (err) {
-      console.error('Failed to record review decision:', err);
+    const res = await apiFetch(`/api/images/review-queue/${id}/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision, rejectionReason: reason }),
+    });
+    const payload = await res.json().catch(() => null) as { error?: string } | null;
+    if (!res.ok) {
+      throw new Error(payload?.error || `Review action failed (HTTP ${res.status}). Refresh the queue and try again.`);
     }
+    await Promise.all([fetchDataset(), fetchReviewQueue(), fetchCatalog()]);
   };
 
   // Delete Target Dish

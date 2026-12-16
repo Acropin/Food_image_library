@@ -66,21 +66,23 @@ export async function assetById(db: D1Database, id: string) {
 }
 
 export async function changeAssetStatus(db: D1Database, id: string, status: AssetApprovalStatus, reason?: string,
-  visibility?: 'public' | 'private', beforeChange?: (asset: DashboardAsset) => Promise<unknown>) {
+  visibility?: 'public' | 'private', beforeChange?: (asset: DashboardAsset) => Promise<unknown>,
+  expectedStatus?: AssetApprovalStatus) {
   for (let attempt = 0; attempt < 5; attempt++) {
     const previous = await assetById(db, id);
-    if (!previous) return undefined;
+    if (!previous || (expectedStatus && previous.approvalStatus !== expectedStatus)) return undefined;
     await beforeChange?.(previous);
     const oldTime = Date.parse(previous.updatedAt);
     const updatedAt = new Date(Math.max(Date.now(), Number.isFinite(oldTime) ? oldTime + 1 : 0)).toISOString();
     const current = decode(await db.prepare(`UPDATE dashboard_assets
       SET data = json_patch(data, ?), ever_published = max(ever_published, ?)
-      WHERE id = ? AND updated_at IS ? AND deleting = 0
+      WHERE id = ? AND updated_at IS ? AND deleting = 0 AND (? IS NULL OR status = ?)
       AND (? <> 'approved' OR coalesce(json_extract(data, '$.preview480Key'), '') <> ''
         OR NOT EXISTS (SELECT 1 FROM app_kv WHERE key = 'app-data/preview-rollout' AND value_json = 'true'))
       RETURNING data`).bind(JSON.stringify({
       approvalStatus: status, rejectionReason: reason ?? null, visibility, updatedAt,
-    }), Number(status === 'approved'), id, previous.updatedAt ?? null, status).first<{ data: string }>());
+    }), Number(status === 'approved'), id, previous.updatedAt ?? null, expectedStatus ?? null,
+      expectedStatus ?? null, status).first<{ data: string }>());
     if (current) return { previous, current };
     if (status === 'approved' && !previous.preview480Key) {
       const mode = await db.prepare("SELECT value_json FROM app_kv WHERE key = 'app-data/preview-rollout'").first<string>('value_json');
@@ -117,6 +119,8 @@ export async function claimAssetDeletion(db: D1Database, id: string, retention?:
 
 export async function finishAssetDeletion(db: D1Database, bucket: R2Bucket, asset: DashboardAsset) {
   await bucket.delete([asset.storageKey, ...(asset.preview480Key ? [asset.preview480Key] : [])]);
+  // The live-asset check in claimDish still protects the slug if deletion later fails.
+  await db.prepare('DELETE FROM dashboard_dish_claims WHERE asset_id = ?').bind(asset.id).run();
   await db.prepare('DELETE FROM dashboard_assets WHERE id = ? AND deleting = 1').bind(asset.id).run();
 }
 
