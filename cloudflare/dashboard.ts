@@ -178,6 +178,9 @@ type AcropinSubscriptionRow = {
   current_start: number | null;
   current_end: number | null;
   charge_at: number | null;
+  start_at: number | null;
+  end_at: number | null;
+  created_at: string;
   paid_count: number;
   total_count: number;
   cancel_at_cycle_end: number;
