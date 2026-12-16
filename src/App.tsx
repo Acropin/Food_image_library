@@ -1613,7 +1613,13 @@ export default function App() {
                   {issuedApiKey && <p className="text-[11px] text-amber-300">Copy and store this key now. It will not be displayed again after you leave this session.</p>}
                   <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 space-y-2">
                     <p className="text-xs font-semibold text-white">Backend integration example</p>
-                    <pre className="overflow-x-auto whitespace-pre-wrap text-[11px] leading-relaxed text-sky-200">{'const response = await fetch("https://food-img.acropin.com/api/v1/library?q=pizza", {\\n  headers: {\\n    Authorization: "Bearer " + process.env.ACROPIN_API_KEY,\\n    "X-Acropin-Domain": "menu.example.com"\\n  }\\n});\\nconst data = await response.json();'}</pre>
+                    <pre className="overflow-x-auto whitespace-pre-wrap text-[11px] leading-relaxed text-sky-200">{`const response = await fetch("https://food-img.acropin.com/api/v1/library?q=pizza", {
+  headers: {
+    Authorization: "Bearer " + process.env.ACROPIN_API_KEY,
+    "X-Acropin-Domain": "menu.example.com"
+  }
+});
+const data = await response.json();`}</pre>
                     <p className="text-[11px] text-slate-500">Register and verify menu.example.com below. Your backend forwards the signed image URL to your menu frontend.</p>
                   </div>
                 </section>
@@ -1671,39 +1677,41 @@ export default function App() {
                   </div>
                 </section>
 
-                <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 sm:p-6 space-y-3">
-                  <div>
-                    <h3 className="text-base font-semibold text-white">Payment history</h3>
-                    <p className="mt-1 text-xs text-slate-400">Recent Razorpay subscription charges recorded by Acropin.</p>
-                  </div>
-                  {(billingInfo.payments || []).length === 0 ? (
-                    <p className="rounded-lg bg-slate-950 p-4 text-xs text-slate-500">No subscription payment has been recorded yet.</p>
-                  ) : (
-                    <div className="overflow-x-auto rounded-xl border border-slate-800">
-                      <table className="w-full min-w-[520px] text-left text-xs">
-                        <thead className="bg-slate-950 text-slate-400">
-                          <tr>
-                            <th className="px-3 py-2.5 font-medium">Date</th>
-                            <th className="px-3 py-2.5 font-medium">Payment</th>
-                            <th className="px-3 py-2.5 font-medium">Amount</th>
-                            <th className="px-3 py-2.5 font-medium">Status</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {billingInfo.payments.map((payment) => (
-                            <tr key={payment.razorpay_payment_id} className="border-t border-slate-800 text-slate-300">
-                              <td className="px-3 py-2.5">{new Date((payment.paid_at || Math.floor(Date.parse(payment.created_at) / 1000)) * 1000).toLocaleDateString()}</td>
-                              <td className="px-3 py-2.5 font-mono">{payment.razorpay_payment_id}</td>
-                              <td className="px-3 py-2.5 tabular-nums">₹{(payment.amount_paise / 100).toFixed(2)}</td>
-                              <td className="px-3 py-2.5">{payment.status}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </section>
               </>
+            )}
+            {billingInfo && (
+                              <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 sm:p-6 space-y-3">
+                                <div>
+                                  <h3 className="text-base font-semibold text-white">Payment history</h3>
+                                  <p className="mt-1 text-xs text-slate-400">Recent Razorpay subscription charges recorded by Acropin.</p>
+                                </div>
+                                {(billingInfo.payments || []).length === 0 ? (
+                                  <p className="rounded-lg bg-slate-950 p-4 text-xs text-slate-500">No subscription payment has been recorded yet.</p>
+                                ) : (
+                                  <div className="overflow-x-auto rounded-xl border border-slate-800">
+                                    <table className="w-full min-w-[520px] text-left text-xs">
+                                      <thead className="bg-slate-950 text-slate-400">
+                                        <tr>
+                                          <th className="px-3 py-2.5 font-medium">Date</th>
+                                          <th className="px-3 py-2.5 font-medium">Payment</th>
+                                          <th className="px-3 py-2.5 font-medium">Amount</th>
+                                          <th className="px-3 py-2.5 font-medium">Status</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody>
+                                        {billingInfo.payments.map((payment) => (
+                                          <tr key={payment.razorpay_payment_id} className="border-t border-slate-800 text-slate-300">
+                                            <td className="px-3 py-2.5">{new Date((payment.paid_at || Math.floor(Date.parse(payment.created_at) / 1000)) * 1000).toLocaleDateString()}</td>
+                                            <td className="px-3 py-2.5 font-mono">{payment.razorpay_payment_id}</td>
+                                            <td className="px-3 py-2.5 tabular-nums">₹{(payment.amount_paise / 100).toFixed(2)}</td>
+                                            <td className="px-3 py-2.5">{payment.status}</td>
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                )}
+                              </section>
             )}
           </div>
         )}
