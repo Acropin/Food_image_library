@@ -2319,17 +2319,19 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
           : event.event === 'refund.failed'
             ? 'failed'
             : String(refund?.status || (event.event === 'refund.created' ? 'created' : 'pending'));
+        const isAutoRefund = paymentEntity?.captured === false;
         if (!['created', 'pending', 'processed', 'failed'].includes(eventRefundStatus)) {
           throw new Error('Razorpay returned an unsupported refund state.');
         }
 
         await env.DB.prepare(`INSERT INTO acropin_subscription_refunds
           (razorpay_refund_id, razorpay_payment_id, razorpay_subscription_id, owner_id,
-           amount_paise, currency, status, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           amount_paise, currency, status, is_auto_refund, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(razorpay_refund_id) DO UPDATE SET
             amount_paise = excluded.amount_paise,
             currency = excluded.currency,
+            is_auto_refund = MAX(acropin_subscription_refunds.is_auto_refund, excluded.is_auto_refund),
             status = CASE
               WHEN acropin_subscription_refunds.status = 'processed' AND excluded.status <> 'processed'
                 THEN acropin_subscription_refunds.status
@@ -2337,7 +2339,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
             END,
             updated_at = excluded.updated_at`)
           .bind(refundId, paymentId, subscriptionId, local.owner_id, amountPaise,
-            refund?.currency || paymentEntity?.currency || 'INR', eventRefundStatus,
+            refund?.currency || paymentEntity?.currency || 'INR', eventRefundStatus, isAutoRefund ? 1 : 0,
             refund?.created_at ? new Date(refund.created_at * 1000).toISOString() : now, now)
           .run();
 
@@ -2359,27 +2361,27 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
           SET amount_refunded_paise = MIN(amount_paise, MAX(amount_refunded_paise,
                 COALESCE((SELECT SUM(r.amount_paise) FROM acropin_subscription_refunds r
                   WHERE r.razorpay_payment_id = ? AND r.razorpay_subscription_id = ?
-                    AND r.status = 'processed'), 0))),
+                    AND r.status = 'processed' AND r.is_auto_refund = 0), 0))),
               refund_status = CASE
                 WHEN MIN(amount_paise, MAX(amount_refunded_paise,
                   COALESCE((SELECT SUM(r.amount_paise) FROM acropin_subscription_refunds r
                     WHERE r.razorpay_payment_id = ? AND r.razorpay_subscription_id = ?
-                      AND r.status = 'processed'), 0))) >= amount_paise THEN 'full'
+                      AND r.status = 'processed' AND r.is_auto_refund = 0), 0))) >= amount_paise THEN 'full'
                 WHEN MIN(amount_paise, MAX(amount_refunded_paise,
                   COALESCE((SELECT SUM(r.amount_paise) FROM acropin_subscription_refunds r
                     WHERE r.razorpay_payment_id = ? AND r.razorpay_subscription_id = ?
-                      AND r.status = 'processed'), 0))) > 0 THEN 'partial'
+                      AND r.status = 'processed' AND r.is_auto_refund = 0), 0))) > 0 THEN 'partial'
                 ELSE NULL
               END,
               status = CASE
                 WHEN MIN(amount_paise, MAX(amount_refunded_paise,
                   COALESCE((SELECT SUM(r.amount_paise) FROM acropin_subscription_refunds r
                     WHERE r.razorpay_payment_id = ? AND r.razorpay_subscription_id = ?
-                      AND r.status = 'processed'), 0))) >= amount_paise THEN 'refunded'
+                      AND r.status = 'processed' AND r.is_auto_refund = 0), 0))) >= amount_paise THEN 'refunded'
                 WHEN MIN(amount_paise, MAX(amount_refunded_paise,
                   COALESCE((SELECT SUM(r.amount_paise) FROM acropin_subscription_refunds r
                     WHERE r.razorpay_payment_id = ? AND r.razorpay_subscription_id = ?
-                      AND r.status = 'processed'), 0))) > 0 THEN 'partially_refunded'
+                      AND r.status = 'processed' AND r.is_auto_refund = 0), 0))) > 0 THEN 'partially_refunded'
                 ELSE status
               END
           WHERE razorpay_payment_id = ? AND razorpay_subscription_id = ?`)
@@ -2408,6 +2410,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
           received: true,
           processed: true,
           paymentId,
+          autoRefund: isAutoRefund,
           refundedAmountPaise: updatedPayment.amount_refunded_paise,
           refundStatus: updatedPayment.refund_status,
         });
