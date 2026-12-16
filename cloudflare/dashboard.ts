@@ -33,9 +33,8 @@ import { assetById, changeAssetStatus, claimAssetDeletion, countContributionsByP
 
 import { normalizeMenuInput } from '../src/lib/import/menu-input';
 import { menuPhotos } from './dashboard-assets';
-import { canReadImage, edgeCache, LEGACY_CACHE, isAnonymousImageRequest, isPublicImage, mirrorUrl, previewHeaders,
-  previewResponse, previewVersion, publishPreview, purgePreview, queuePreviewPurge, retryPreviewPurges, versionPath,
-  type ImageCacheEnv } from './dashboard-image-cache';
+import { canReadImage, isAnonymousImageRequest, isPublicImage, previewHeaders, previewResponse,
+  previewVersion, purgePreviewCache, versionPath, type ImageCacheEnv } from './dashboard-image-cache';
 
 import { approvedMissingMetadata, isPrebuiltOnly, previewExists, recordPreviewCheck, setDeliveryMode } from './dashboard-rollout';
 
@@ -352,14 +351,10 @@ async function resolveAccess(request: Request, env: DashboardEnv): Promise<{ rol
 }
 
 async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL,
-  access?: ImageRequestAccess, ctx?: ExecutionContext): Promise<Response> {
+  access?: ImageRequestAccess): Promise<Response> {
   const fail = (error: string, status: number) => json({ error }, status, { 'Cache-Control': 'private, no-store' });
   const versioned = /^\/api\/images\/preview\/([a-f0-9]{20})\/([a-zA-Z0-9_-]+)\.webp$/u.exec(url.pathname);
   const anonymous = isAnonymousImageRequest(request);
-  const cache = versioned && anonymous ? edgeCache() : undefined;
-  const requestKey = new Request(new URL(url.pathname, url.origin));
-  const cached = await cache?.match(requestKey).catch(() => undefined);
-  if (cached) return previewResponse(request, cached, true);
   let key = '';
   if (!versioned) {
     try { key = decodeURIComponent(url.pathname.slice('/api/images/'.length)); } catch {
@@ -384,29 +379,11 @@ async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL
   }
 
   if (asset.preview480Key) {
-    const external = anonymous && !versioned ? mirrorUrl(env, asset) : undefined;
-    if (external) {
-      return new Response(null, { status: 302, headers: { Location: external, 'Cache-Control': LEGACY_CACHE, Vary: 'Cookie, Authorization' } });
-    }
     const object = await env.FOOD_ASSETS.get(asset.preview480Key);
     if (!object) return fail('Image preview not found.', 404);
     const headers = previewHeaders(asset, Boolean(versioned), anonymous);
     if (anonymous && !versioned) headers.set('Link', `<${versionPath(asset)}>; rel="canonical"`);
-    const response = new Response(object.body, { headers });
-    if (cache && ctx && request.method === 'GET') {
-      const edge = response.clone();
-      edge.headers.set('Cache-Control', 'public, max-age=86400');
-      ctx.waitUntil((async () => {
-        const current = await assetById(env.DB, asset.id);
-        if (!current || !isPublicImage(current) || previewVersion(current) !== previewVersion(asset)) return;
-        await cache.put(requestKey, edge);
-        const latest = await assetById(env.DB, asset.id);
-        if (!latest || !isPublicImage(latest) || previewVersion(latest) !== previewVersion(asset)) {
-          await purgePreview(env, await queuePreviewPurge(env, url.origin, asset));
-        }
-      })().catch(() => console.error('Preview cache update failed', asset.id)));
-    }
-    return previewResponse(request, response, false);
+    return previewResponse(request, new Response(request.method === 'HEAD' ? null : object.body, { headers }));
   }
 
   // Only unmigrated legacy assets retain the temporary live watermark path.
@@ -419,18 +396,12 @@ async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL
     });
     const transformed = await env.IMAGES.input(object.body).transform({ width: 480, fit: 'scale-down' })
       .draw(watermark, { top: 0, left: 0 }).output({ format: 'image/webp', quality: menuImageQuality(480) });
-    return previewResponse(request, new Response(await new Response(transformed.image()).arrayBuffer(), {
+    return previewResponse(request, new Response(request.method === 'HEAD' ? null : await new Response(transformed.image()).arrayBuffer(), {
       headers: previewHeaders(asset, false, anonymous),
-    }), false);
+    }));
   } catch {
     return fail('The watermarked image could not be generated.', 502);
   }
-}
-
-async function publishDashboardPreview(env: DashboardEnv, asset: Awaited<ReturnType<typeof assetById>>) {
-  if (asset) await publishPreview(env, asset, () => assetById(env.DB, asset.id)).catch(() => {
-    console.error('Public preview publication deferred', asset.id);
-  });
 }
 
 export async function handleDashboardApi(request: Request, env: DashboardEnv, url: URL, ctx?: ExecutionContext): Promise<Response> {
@@ -644,7 +615,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const profile = await getSessionContributor(request, env);
     if (isLibraryOwner(profile)) access = { role: 'admin' };
     else if (profile?.accessStatus === 'active') access = { role: 'contributor', profile };
-    return await handleImageDelivery(request, env, url, access, ctx);
+    return await handleImageDelivery(request, env, url, access);
   }
 
   if (pathname === '/api/contributors/leaderboard' && method === 'GET') {
@@ -667,7 +638,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       const publicAssets = assets.map((asset) => ({
         dishName: asset.dishName,
         universalName: asset.universalName,
-        publicUrl: mirrorUrl(env, asset as unknown as Parameters<typeof mirrorUrl>[1]) ?? asset.publicUrl,
+        publicUrl: asset.preview480Key ? versionPath(asset as unknown as DashboardAsset) : asset.publicUrl,
         approvalStatus: asset.approvalStatus,
         visibility: asset.visibility,
         licenseType: asset.licenseType,
@@ -695,7 +666,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const visible = status === 'approved' ? uniqueAssetsByDish(filtered) : filtered;
     const responseAssets = visible.map((asset) => ({
       ...asset,
-      publicUrl: mirrorUrl(env, asset) ?? asset.publicUrl,
+      publicUrl: asset.preview480Key ? versionPath(asset) : asset.publicUrl,
     }));
     return json({ assets: responseAssets, count: responseAssets.length }, 200, { 'Cache-Control': 'private, no-store' });
   }
@@ -792,9 +763,6 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       mode: await isPrebuiltOnly(env.DB) ? 'prebuilt' : 'legacy',
       approvedMissingMetadata: await approvedMissingMetadata(env.DB),
       processorConfigured: typeof env.IMAGES?.input === 'function' && typeof env.IMAGES?.info === 'function',
-      mirrorConfigured: Boolean(env.PUBLIC_PREVIEWS && env.PUBLIC_PREVIEW_ORIGIN),
-      purgeConfigured: Boolean(env.IMAGE_CACHE_ZONE_ID && env.IMAGE_CACHE_PURGE_TOKEN),
-      queuedPurges: await env.DB.prepare('SELECT count(*) AS total FROM dashboard_preview_purges').first<number>('total'),
     }, 200, { 'Cache-Control': 'private, no-store' });
   }
 
@@ -808,7 +776,6 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     if (method === 'HEAD') return new Response(null, { status: ready ? 204 : 404,
       headers: { 'Cache-Control': 'private, no-store' } });
     if (ready) {
-      await publishDashboardPreview(env, asset);
       return json({ id: asset.id, status: 'already-ready' });
     }
     const object = await env.FOOD_ASSETS.get(asset.storageKey);
@@ -821,7 +788,6 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       if (!await setAssetPreview(env.DB, asset.id, asset.storageKey, destination, preview.bytes.length)) {
         return json({ error: 'Source image changed.' }, 409);
       }
-      await publishDashboardPreview(env, await assetById(env.DB, asset.id));
       return json({ id: asset.id, status: 'ready' });
     } catch (error) {
       if (error instanceof ImageInputError) return json({ error: error.message }, error.status);
@@ -833,11 +799,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   if (deleteCatalogMatch && method === 'DELETE') {
     if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
     const id = decodeURIComponent(deleteCatalogMatch[1]);
-    const beforeDelete = await assetById(env.DB, id);
-    if (beforeDelete) await queuePreviewPurge(env, url.origin, beforeDelete);
     const removed = await claimAssetDeletion(env.DB, id);
     if (!removed) return json({ error: 'Image not found in catalog.' }, 404);
-    await purgePreview(env, await queuePreviewPurge(env, url.origin, removed));
+    await purgePreviewCache(ctx, removed);
     await finishAssetDeletion(env.DB, env.FOOD_ASSETS, removed);
     return json({ success: true });
   }
@@ -862,26 +826,15 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       return json({ error: 'A rejection reason is required.' }, 400);
     }
     if (rejectionReason.length > 500) return json({ error: 'Rejection reason must be 500 characters or fewer.' }, 400);
-    let purgeTask: Awaited<ReturnType<typeof queuePreviewPurge>> = undefined;
     const change = await changeAssetStatus(env.DB, id, body.decision === 'approve' ? 'approved' : 'rejected',
-      body.decision === 'reject' ? rejectionReason : undefined, undefined,
-      async (previous) => {
-        purgeTask = await queuePreviewPurge(env, url.origin, previous);
-        return purgeTask;
-      }, 'pending_review');
+      body.decision === 'reject' ? rejectionReason : undefined, undefined, undefined, 'pending_review');
     if (!change) return json({ error: 'This submission has already been reviewed or is no longer available. Refresh the review queue.' }, 409);
     const asset = change.current;
+    await purgePreviewCache(ctx, change.previous);
     if (body.decision === 'reject') {
       try { await releaseDishClaim(env.DB, asset.universalName, asset.id); }
       catch (error) { console.error('Rejected dish claim will be recovered on its next submission:', error); }
     }
-    const postReviewWork = async () => {
-      try { await purgePreview(env, purgeTask); }
-      catch (error) { console.error('Review cache cleanup deferred:', error); }
-      if (body.decision === 'approve') await publishDashboardPreview(env, asset);
-    };
-    if (ctx) ctx.waitUntil(postReviewWork());
-    else await postReviewWork();
     return json({
       success: true,
       asset,
@@ -903,25 +856,14 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const reason = String(body.reason || '').trim();
     if (body.status === 'rejected' && !reason) return json({ error: 'A rejection reason is required.' }, 400);
     if (reason.length > 500) return json({ error: 'Reason must be 500 characters or fewer.' }, 400);
-    let purgeTask: Awaited<ReturnType<typeof queuePreviewPurge>> = undefined;
-    const change = await changeAssetStatus(env.DB, id, body.status, reason || undefined, body.visibility,
-      async (previous) => {
-        purgeTask = await queuePreviewPurge(env, url.origin, previous);
-        return purgeTask;
-      });
+    const change = await changeAssetStatus(env.DB, id, body.status, reason || undefined, body.visibility);
     if (!change) return json({ error: 'Asset not found or its prebuilt preview is missing.' }, 409);
     const asset = change.current;
+    await purgePreviewCache(ctx, change.previous);
     if (body.status === 'rejected') {
       try { await releaseDishClaim(env.DB, asset.universalName, asset.id); }
       catch (error) { console.error('Rejected dish claim will be recovered on its next submission:', error); }
     }
-    const postStatusWork = async () => {
-      try { await purgePreview(env, purgeTask); }
-      catch (error) { console.error('Image cache cleanup deferred:', error); }
-      await publishDashboardPreview(env, asset);
-    };
-    if (ctx) ctx.waitUntil(postStatusWork());
-    else await postStatusWork();
     return json({ asset });
   }
 
@@ -1073,8 +1015,6 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         // The persisted dashboard_assets row also protects this slug if the lease cannot be finalized.
         console.error('Could not finalize dish claim:', error);
       });
-      if (ctx) ctx.waitUntil(publishDashboardPreview(env, record));
-      else await publishDashboardPreview(env, record);
       return json({ success: true, asset: record });
     } catch (error) {
       if (error instanceof ImageInputError) return json({ error: error.message }, error.status);
@@ -1108,7 +1048,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       const sourceAsset = approved ?? pending;
       const asset = sourceAsset ? {
         ...sourceAsset,
-        publicUrl: mirrorUrl(env, sourceAsset) ?? sourceAsset.publicUrl,
+        publicUrl: sourceAsset.preview480Key ? versionPath(sourceAsset) : sourceAsset.publicUrl,
       } : undefined;
       const status = approved ? 'approved' : pending ? 'pending_review' : 'missing';
       return {
@@ -1633,27 +1573,6 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
 }
 
 export async function expireDashboardAssets(env: DashboardEnv) {
-  await retryPreviewPurges(env);
-
-  // Gradually mirror old approved images after CDN setup. This work happens
-  // on the scheduled trigger, never on image reads. Five records per run
-  // keeps free-tier CPU and R2 operations bounded.
-  if (env.PUBLIC_PREVIEWS && env.PUBLIC_PREVIEW_ORIGIN && env.IMAGE_CACHE_ZONE_ID && env.IMAGE_CACHE_PURGE_TOKEN) {
-    const { results } = await env.DB.prepare(`SELECT data FROM dashboard_assets
-      WHERE deleting = 0 AND status = 'approved'
-        AND coalesce(visibility, 'public') = 'public'
-        AND coalesce(json_extract(data, '$.preview480Key'), '') <> ''
-        AND coalesce(json_extract(data, '$.publicPreviewVersion'), '') = ''
-      ORDER BY updated_at DESC, id LIMIT 5`).all<{ data: string }>();
-    for (const row of results) {
-      try {
-        await publishDashboardPreview(env, JSON.parse(row.data) as DashboardAsset);
-      } catch (error) {
-        console.error('Public preview backfill deferred:', error);
-      }
-    }
-  }
-
   const days = (value: string | undefined, fallback: number) => Math.max(1, Math.min(365, Number(value) || fallback));
   const assets = await expiredAssets(env.DB, days(env.REJECTED_RETENTION_DAYS, 30), days(env.PENDING_RETENTION_DAYS, 90));
   for (const candidate of assets) {

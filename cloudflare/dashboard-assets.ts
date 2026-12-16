@@ -85,32 +85,26 @@ export async function countContributionsByProfile(
   profiles: Array<{ id: string; login: string; githubId?: string }>
 ): Promise<Map<string, number>> {
   if (!profiles.length) return new Map();
-  try {
-    const { results } = await db.prepare(`WITH profiles AS (
-      SELECT json_extract(value, '$.id') AS id,
-        json_extract(value, '$.login') AS login,
-        json_extract(value, '$.githubId') AS github_id
-      FROM json_each(?)
+  // Keep the count in D1 without requiring generated columns or a new migration.
+  // The table is scanned once by SQLite; only the small aggregate is returned
+  // to the Worker instead of deserializing every asset into application memory.
+  const { results } = await db.prepare(`WITH profiles AS (
+    SELECT json_extract(value, '$.id') AS id,
+      json_extract(value, '$.login') AS login,
+      json_extract(value, '$.githubId') AS github_id
+    FROM json_each(?)
+  )
+  SELECT profiles.id AS contributor_id, COUNT(dashboard_assets.id) AS contribution_count
+  FROM profiles LEFT JOIN dashboard_assets
+    ON dashboard_assets.deleting = 0
+    AND (
+      json_extract(dashboard_assets.data, '$.contributorId') = profiles.id
+      OR (profiles.github_id IS NOT NULL AND profiles.github_id <> ''
+        AND json_extract(dashboard_assets.data, '$.contributorId') IS NULL
+        AND json_extract(dashboard_assets.data, '$.contributorGitHub') = profiles.login)
     )
-    SELECT profiles.id AS contributor_id, COUNT(dashboard_assets.id) AS contribution_count
-    FROM profiles LEFT JOIN dashboard_assets
-      ON dashboard_assets.deleting = 0
-      AND (
-        dashboard_assets.contributor_id = profiles.id
-        OR (profiles.github_id IS NOT NULL AND profiles.github_id <> ''
-          AND dashboard_assets.contributor_id IS NULL
-          AND dashboard_assets.contributor_github = profiles.login)
-      )
-    GROUP BY profiles.id`).bind(JSON.stringify(profiles)).all<{ contributor_id: string; contribution_count: number }>();
-    return new Map(results.map((row) => [row.contributor_id, Number(row.contribution_count)]));
-  } catch (error) {
-    if (!missingTable(error) && !String(error).includes('no such column')) throw error;
-    const assets = await listAssets(db);
-    return new Map(profiles.map((profile) => [profile.id, assets.filter((asset) =>
-      asset.contributorId === profile.id ||
-      (Boolean(profile.githubId) && !asset.contributorId && asset.contributorGitHub === profile.login)
-    ).length]));
-  }
+  GROUP BY profiles.id`).bind(JSON.stringify(profiles)).all<{ contributor_id: string; contribution_count: number }>();
+  return new Map(results.map((row) => [row.contributor_id, Number(row.contribution_count)]));
 }
 
 export async function findAsset(db: D1Database, key: string, pathname: string): Promise<DashboardAsset | undefined> {

@@ -13,7 +13,7 @@ import sharp from 'sharp';
 import { processDashboardImage } from '../src/lib/images/dashboard-preview';
 import { handleDashboardApi, type DashboardEnv } from './dashboard';
 import { assetById, changeAssetStatus, countContributionsByProfile, listAssets, saveAsset, type DashboardAsset } from './dashboard-assets';
-import { mirrorUrl, previewVersion, publishPreview, versionPath } from './dashboard-image-cache';
+import { versionPath } from './dashboard-image-cache';
 
 const origin = 'https://food-img.example';
 const OWNER_EMAIL = 'manish.rathaur.dev@gmail.com';
@@ -57,7 +57,7 @@ const sample = (id: string, partial: Partial<DashboardAsset> = {}) => ({
 function fixture(t: TestContext, seed: DashboardAsset[] = []) {
   const sqlite = new DatabaseSync(':memory:');
   t.after(() => sqlite.close());
-  for (const filename of ['0003_app_kv.sql', '0005_dashboard_asset_rows.sql', '0006_dashboard_preview_purges.sql', '0008_dashboard_upload_limits.sql', '0009_dashboard_dish_claims.sql', '0010_contributor_lookup_indexes.sql']) {
+  for (const filename of ['0003_app_kv.sql', '0005_dashboard_asset_rows.sql', '0006_dashboard_preview_purges.sql', '0008_dashboard_upload_limits.sql', '0009_dashboard_dish_claims.sql']) {
     if (filename.startsWith('0005')) sqlite.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').run('app-data/catalog.json', JSON.stringify(seed), '');
     sqlite.exec(readFileSync(new URL('./migrations/' + filename, import.meta.url), 'utf8'));
   }
@@ -97,28 +97,50 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
       return { image: () => new Blob(['legacy-watermarked']).stream() };
     } }; } }; } }; } } as unknown as ImagesBinding,
   } satisfies DashboardEnv;
-  const entries = new Map<string, Response>();
-  const cacheDescription = Object.getOwnPropertyDescriptor(globalThis, 'caches');
-  Object.defineProperty(globalThis, 'caches', { configurable: true, value: { default: {
-    async match(key: Request) { return entries.get(key.url)?.clone(); },
-    async put(key: Request, value: Response) { entries.set(key.url, value); },
-    async delete(key: Request) { return entries.delete(key.url); },
-  } } });
-  t.after(() => {
-    if (cacheDescription) Object.defineProperty(globalThis, 'caches', cacheDescription);
-    else Reflect.deleteProperty(globalThis, 'caches');
-  });
-  const originalFetch = globalThis.fetch;
-  t.after(() => { globalThis.fetch = originalFetch; });
+  const entries = new Map<string, { response: Response; expiresAt: number; tags: string[] }>();
+  const invalidatedTags: string[] = [];
   const pending: Promise<unknown>[] = [];
-  const context = { waitUntil(p: Promise<unknown>) { pending.push(p); } } as ExecutionContext;
+  const context = {
+    waitUntil(p: Promise<unknown>) { pending.push(p); },
+    cache: {
+      async purge(input: { tags: string[] }) {
+        invalidatedTags.push(...input.tags);
+        for (const [key, entry] of entries) {
+          if (entry.tags.some((tag) => input.tags.includes(tag))) entries.delete(key);
+        }
+        return { success: true, errors: [] };
+      },
+    },
+  } as unknown as ExecutionContext;
   const call = async (path: string, options?: RequestInit, settings: DashboardEnv = env) => {
     const url = new URL(path, origin);
-    const res = await handleDashboardApi(new Request(url, options), settings, url, context);
+    const request = new Request(url, options);
+    const cacheable = ['GET', 'HEAD'].includes(request.method) &&
+      !request.headers.has('Cookie') && !request.headers.has('Authorization');
+    const key = url.pathname + url.search;
+    const cached = cacheable ? entries.get(key) : undefined;
+    if (cached && cached.expiresAt > Date.now()) {
+      const headers = new Headers(cached.response.headers);
+      const etags = request.headers.get('If-None-Match')?.split(',').map((tag) => tag.trim().replace(/^W\//, ''));
+      const notModified = etags?.some((tag) => tag === '*' || tag === headers.get('ETag'));
+      return new Response(notModified || request.method === 'HEAD' ? null : cached.response.clone().body, {
+        status: notModified ? 304 : cached.response.status,
+        headers,
+      });
+    }
+    const res = await handleDashboardApi(request, settings, url, context);
+    const maxAge = /(?:^|,)\s*max-age=(\d+)/u.exec(res.headers.get('Cache-Control') || '')?.[1];
+    if (cacheable && res.status === 200 && maxAge && Number(maxAge) > 0) {
+      entries.set(key, {
+        response: res.clone(),
+        expiresAt: Date.now() + Number(maxAge) * 1000,
+        tags: (res.headers.get('Cache-Tag') || '').split(',').filter(Boolean),
+      });
+    }
     await Promise.all(pending.splice(0));
     return res;
   };
-  return { db, env, entries, objects, call, transforms: () => transforms };
+  return { db, env, entries, invalidatedTags, objects, call, transforms: () => transforms };
 }
 
 test('only the designated GitHub username and verified Google email receive owner privileges', async (t) => {
@@ -270,47 +292,30 @@ test('approved image library shows one latest image per canonical dish slug', as
   assert.deepEqual(body.assets.map((asset) => asset.id), ['rajma-new', 'dal-fry']);
 });
 
-test('approved public previews are mirrored once and expose a direct immutable CDN URL', async (t) => {
-  const asset = sample('cdn-dal', {
+test('approved previews use the existing private R2 object and a versioned Worker URL', async (t) => {
+  const asset = sample('dal', {
     universalName: 'dal-fry',
-    preview480Key: 'food-assets/cdn-dal/preview-480.webp',
+    preview480Key: 'food-assets/dal/preview-480.webp',
   });
   const f = fixture(t, [asset]);
   f.objects.set(asset.preview480Key!, fakeWebp);
-  const publicObjects = new Map<string, Uint8Array>();
-  let objectCacheControl = '';
-  const publicBucket = {
-    async put(key: string, body: ReadableStream<Uint8Array>, options: { httpMetadata?: { cacheControl?: string } }) {
-      publicObjects.set(key, new Uint8Array(await new Response(body).arrayBuffer()));
-      objectCacheControl = options.httpMetadata?.cacheControl || '';
-    },
-    async delete(keys: string | string[]) {
-      for (const key of [keys].flat()) publicObjects.delete(key);
-    },
-  } as unknown as R2Bucket;
-  const env = {
-    ...f.env,
-    PUBLIC_PREVIEWS: publicBucket,
-    PUBLIC_PREVIEW_ORIGIN: 'https://images.example',
-    IMAGE_CACHE_ZONE_ID: 'test-zone',
-    IMAGE_CACHE_PURGE_TOKEN: 'test-purge-token',
-  };
 
-  await publishPreview(env, asset, () => assetById(f.db, asset.id));
-  const stored = await assetById(f.db, asset.id);
-  assert.equal(stored?.publicPreviewVersion, previewVersion(asset));
-  assert.equal(publicObjects.size, 1);
-  assert.equal(objectCacheControl, 'public, max-age=31536000, immutable');
-  assert.equal(
-    mirrorUrl(env, stored!),
-    `https://images.example/previews/${previewVersion(asset)}/cdn-dal.webp`,
-  );
+  const catalog = await f.call('/api/images/catalog?status=approved', { headers: admin });
+  assert.equal(catalog.status, 200);
+  const body = await catalog.json() as { assets: DashboardAsset[] };
+  assert.equal(body.assets.length, 1);
+  assert.equal(body.assets[0].publicUrl, versionPath(asset));
 
-  const revoked = { ...stored!, approvalStatus: 'revoked' as const };
-  assert.equal(mirrorUrl(env, revoked), undefined, 'revoked assets must never receive a public CDN URL');
+  const preview = await f.call(body.assets[0].publicUrl);
+  assert.equal(await preview.text(), fakeWebp.toString());
+  assert.equal(preview.headers.get('Cache-Control'), 'public, max-age=300, stale-while-revalidate=60');
+  assert.equal(preview.headers.get('Cloudflare-CDN-Cache-Control'), 'public, max-age=31536000');
+  assert.equal(preview.headers.get('Cache-Tag'), 'food-image-dal');
+  assert.equal(f.objects.size, 1, 'preview remains in the existing FOOD_ASSETS bucket');
+  assert.equal('PUBLIC_PREVIEWS' in f.env, false, 'no second R2 binding is required');
 });
 
-test('contributor counts use indexed D1 identity columns', async (t) => {
+test('contributor counts use existing JSON identity fields without a schema migration', async (t) => {
   const f = fixture(t, [
     sample('github-asset', { contributorId: 'github_1', contributorGitHub: 'Rawdyrathaur' }),
     sample('legacy-github-asset', { contributorGitHub: 'Rawdyrathaur' }),
@@ -359,10 +364,13 @@ test('legacy URLs retain watermarking until backfill; prebuilt public previews u
   assert.equal(await unversioned.text(), 'prebuilt-preview');
   assert.match(unversioned.headers.get('Cache-Control') || '', /stale-while-revalidate=60/);
   const current = versionPath(built);
-  assert.equal((await f.call(current)).headers.get('CDN-Cache-Control'), 'public, max-age=86400');
+  const first = await f.call(current);
+  assert.equal(first.headers.get('Cache-Control'), 'public, max-age=300, stale-while-revalidate=60');
+  assert.equal(first.headers.get('Cloudflare-CDN-Cache-Control'), 'public, max-age=31536000');
+  assert.equal(first.headers.get('Cache-Tag'), 'food-image-built');
   const cached = await f.call(current);
-  assert.equal(cached.headers.get('X-Cache'), 'HIT');
-  assert.equal(cached.headers.get('Cache-Control'), 'public, max-age=31536000, immutable');
+  assert.equal(cached.headers.get('Cache-Control'), 'public, max-age=300, stale-while-revalidate=60');
+  assert.ok(f.entries.has(current), 'the versioned Worker response is stored in the edge cache');
   assert.equal((await f.call(current, { headers: { 'If-None-Match': cached.headers.get('ETag')! } })).status, 304);
   assert.equal(await (await f.call(current, { method: 'HEAD' })).text(), '');
   assert.equal((await f.call(built.publicUrl, { headers: admin })).headers.get('Cache-Control'), 'private, no-store');
@@ -370,25 +378,19 @@ test('legacy URLs retain watermarking until backfill; prebuilt public previews u
   assert.equal(f.transforms(), 1);
 });
 
-test('revocation sends a global URL purge and stops delivery from the compatibility and cached paths', async (t) => {
+test('revocation globally purges the Worker cache tag and blocks both public image paths', async (t) => {
   const asset = sample('revoked', { preview480Key: 'food-assets/revoked/v1/preview-480.webp' });
   const f = fixture(t, [asset]);
   f.objects.set(asset.preview480Key!, fakeWebp);
-  const settings = { ...f.env, IMAGE_CACHE_ZONE_ID: 'zone', IMAGE_CACHE_PURGE_TOKEN: 'fixture' };
   const current = versionPath(asset);
   assert.equal((await f.call(current)).status, 200);
   assert.equal(f.entries.size, 1);
-  let purge: { files: string[] } | undefined;
-  globalThis.fetch = async (input, options) => {
-    assert.equal(String(input), 'https://api.cloudflare.com/client/v4/zones/zone/purge_cache');
-    purge = JSON.parse(String(options?.body));
-    return Response.json({ success: true });
-  };
+
   const revoked = await f.call('/api/images/catalog/revoked/status', {
     method: 'PATCH', headers: admin, body: '{"status":"revoked"}',
-  }, settings);
+  });
   assert.equal(revoked.status, 200);
-  assert.deepEqual(purge?.files, [origin + current, origin + asset.publicUrl]);
+  assert.deepEqual(f.invalidatedTags, ['food-image-revoked']);
   assert.equal(f.entries.size, 0);
   assert.equal((await f.call(current)).status, 403);
   assert.equal((await f.call(asset.publicUrl)).status, 403);
