@@ -665,8 +665,12 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       const search = (url.searchParams.get('search') || '').trim().slice(0, 120).toLowerCase();
       const assets = await menuPhotos(env.DB, search);
       const publicAssets = assets.map((asset) => ({
-        ...asset,
+        dishName: asset.dishName,
+        universalName: asset.universalName,
         publicUrl: mirrorUrl(env, asset as unknown as Parameters<typeof mirrorUrl>[1]) ?? asset.publicUrl,
+        approvalStatus: asset.approvalStatus,
+        visibility: asset.visibility,
+        licenseType: asset.licenseType,
       }));
       return json({ assets: publicAssets, count: publicAssets.length }, 200, { 'Cache-Control': 'private, no-store' });
     }
