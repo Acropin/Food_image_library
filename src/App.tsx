@@ -575,7 +575,7 @@ export default function App() {
             universalName: universalSlug,
             contributorGitHub,
             submitDirect,
-            licenseType,
+            licenseType: effectiveContributionLicense,
             requiredAttribution,
             rightsAttested,
             allowPublicUse: roleView === 'restaurant_owner' ? allowPublicUse : true,
