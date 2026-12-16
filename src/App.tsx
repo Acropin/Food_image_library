@@ -849,13 +849,26 @@ export default function App() {
     }
   };
 
-  const handleCancelSubscription = async () => {
-    if (!confirm('Cancel automatic renewal? Your access will remain active until the current paid billing period ends.')) return;
+  const handleCancelSubscription = async (restart = false) => {
+    const prompt = restart
+      ? 'Cancel this failed or unused subscription now? No new payment is taken. You can then start a fresh authorization.'
+      : 'Cancel automatic renewal? Your access will remain active until the current paid billing period ends.';
+    if (!confirm(prompt)) return;
     try {
       const response = await apiFetch('/api/restaurant/subscription/cancel', { method: 'POST' });
-      const result = await response.json().catch(() => ({})) as { error?: string; success?: boolean };
-      if (!response.ok) throw new Error(result.error || 'Could not schedule subscription cancellation.');
-      setCheckoutNotice({ type: 'success', text: 'Automatic renewal has been scheduled to stop at the end of this billing period.' });
+      const result = await response.json().catch(() => ({})) as {
+        error?: string;
+        success?: boolean;
+        cancelAtCycleEnd?: boolean;
+        cancelledImmediately?: boolean;
+      };
+      if (!response.ok) throw new Error(result.error || 'Could not cancel the subscription.');
+      setCheckoutNotice({
+        type: 'success',
+        text: result.cancelledImmediately
+          ? 'The previous subscription was cancelled. You can now start a fresh subscription authorization.'
+          : 'Automatic renewal has been scheduled to stop at the end of this billing period. Your access remains active until then.',
+      });
       await fetchBilling();
     } catch (error) {
       setCheckoutNotice({ type: 'error', text: error instanceof Error ? error.message : 'Subscription cancellation failed.' });
@@ -1369,14 +1382,41 @@ export default function App() {
                     Complete Razorpay authorization. API access and API-key creation become available only after Acropin receives and verifies the subscription activation event.
                   </p>
                   {billingInfo?.subscription?.status === 'paused' ? (
-                    <button
-                      type="button"
-                      disabled={!billingInfo?.razorpayConfigured}
-                      onClick={() => void handleResumeSubscription()}
-                      className="mt-4 inline-flex min-h-11 items-center justify-center rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-bold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      Resume subscription
-                    </button>
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={!billingInfo?.razorpayConfigured}
+                        onClick={() => void handleResumeSubscription()}
+                        className="inline-flex min-h-11 items-center justify-center rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-bold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        Resume subscription
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelSubscription(true)}
+                        className="inline-flex min-h-11 items-center justify-center rounded-xl border border-slate-700 px-4 py-2.5 text-xs font-semibold text-slate-300 hover:bg-slate-800"
+                      >
+                        Cancel paused subscription
+                      </button>
+                    </div>
+                  ) : ['pending', 'halted', 'created'].includes(billingInfo?.subscription?.status || '') ? (
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelSubscription(true)}
+                        className="inline-flex min-h-11 items-center justify-center rounded-xl border border-rose-800 px-4 py-2.5 text-xs font-semibold text-rose-300 hover:bg-rose-950/40"
+                      >
+                        Cancel this setup and retry
+                      </button>
+                      <button
+                        type="button"
+                        disabled={checkoutBusy !== null || !billingInfo?.razorpayConfigured}
+                        onClick={() => void handleSelectPlan()}
+                        className="inline-flex min-h-11 items-center justify-center rounded-xl bg-amber-500 px-5 py-2.5 text-sm font-bold text-slate-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {checkoutBusy ? 'Opening secure checkout…' : 'Subscribe · ₹199 first month'}
+                      </button>
+                    </div>
                   ) : (
                     <button
                       type="button"
