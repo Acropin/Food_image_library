@@ -132,10 +132,26 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
     RAZORPAY_KEY_SECRET: 'fixture-razorpay-secret',
     RAZORPAY_WEBHOOK_SECRET: 'fixture-webhook-secret',
     API_RATE_LIMITER: apiRateLimiter,
-    IMAGES: { input() { return { transform() { return { draw() { return { async output() {
-      transforms++;
-      return { image: () => new Blob(['legacy-watermarked']).stream() };
-    } }; } }; } }; } } as unknown as ImagesBinding,
+    IMAGES: { input() {
+      return {
+        transform() {
+          const transformed = {
+            draw() { return transformed; },
+            async output() {
+              transforms++;
+              const image = () => new Blob(['transformed-test-image']).stream();
+              return {
+                image,
+                response(headers?: HeadersInit) {
+                  return new Response(image(), { status: 200, headers });
+                },
+              };
+            },
+          };
+          return transformed;
+        },
+      };
+    } } as unknown as ImagesBinding,
   } as DashboardEnv & {
     IMAGE_URL_SECRET: string;
     ACCESS_CONTACT_URL: string;
