@@ -1853,18 +1853,33 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       VALUES (?, ?, ?, 'processing', ?, NULL)`)
       .bind(eventKey, event.event, subscriptionId, receivedAt).run();
     if (claim.meta.changes !== 1) {
-      const previous = await env.DB.prepare('SELECT status FROM acropin_razorpay_webhook_events WHERE event_key = ?')
-        .bind(eventKey).first<{ status: string }>();
+      const previous = await env.DB.prepare('SELECT status, received_at FROM acropin_razorpay_webhook_events WHERE event_key = ?')
+        .bind(eventKey).first<{ status: string; received_at: string }>();
       if (previous?.status === 'processed') return json({ received: true, duplicate: true });
-      if (previous?.status === 'processing') return json({ received: true, processing: true });
-      await env.DB.prepare(`UPDATE acropin_razorpay_webhook_events SET status = 'processing', received_at = ?, processed_at = NULL WHERE event_key = ? AND status = 'failed'`)
-        .bind(receivedAt, eventKey).run();
+      const previousAge = previous ? Date.now() - Date.parse(previous.received_at) : Number.POSITIVE_INFINITY;
+      if (previous?.status === 'processing' && Number.isFinite(previousAge) && previousAge < 120_000) {
+        return json({ received: true, processing: true });
+      }
+      if (previous?.status === 'failed' || previous?.status === 'processing') {
+        await env.DB.prepare(`UPDATE acropin_razorpay_webhook_events SET status = 'processing', received_at = ?, processed_at = NULL WHERE event_key = ? AND status IN ('failed', 'processing')`)
+          .bind(receivedAt, eventKey).run();
+      }
     }
 
     try {
-      const local = await env.DB.prepare('SELECT owner_id FROM acropin_subscriptions WHERE razorpay_subscription_id = ? LIMIT 1')
-        .bind(subscriptionId).first<{ owner_id: string }>();
+      const local = await env.DB.prepare('SELECT owner_id, razorpay_plan_id FROM acropin_subscriptions WHERE razorpay_subscription_id = ? LIMIT 1')
+        .bind(subscriptionId).first<{ owner_id: string; razorpay_plan_id: string }>();
       if (!local) throw new Error('Webhook subscription does not exist in Acropin billing records.');
+      // Webhooks can be delayed or arrive out of order. Re-read the provider's
+      // current state so an older "pending" event cannot downgrade an active plan.
+      const authoritative = await razorpayRequest<RazorpaySubscription>(
+        env,
+        `/subscriptions/${encodeURIComponent(subscriptionId)}`,
+      );
+      if (authoritative.id !== subscriptionId || authoritative.plan_id !== local.razorpay_plan_id ||
+          (authoritative.notes?.ownerId && authoritative.notes.ownerId !== local.owner_id)) {
+        throw new Error('Razorpay subscription does not match the locally recorded owner and plan.');
+      }
       const eventStatus: Record<string, string> = {
         'subscription.authenticated': 'authenticated',
         'subscription.activated': 'active',
@@ -1876,7 +1891,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         'subscription.cancelled': 'cancelled',
         'subscription.completed': 'completed',
       };
-      const status = eventStatus[event.event] || String(entity?.status || 'created');
+      const status = String(authoritative.status || eventStatus[event.event] || entity?.status || 'created');
       if (!['created', 'authenticated', 'active', 'pending', 'halted', 'paused', 'cancelled', 'completed', 'expired'].includes(status)) {
         throw new Error('Razorpay returned an unsupported subscription state.');
       }
@@ -1887,10 +1902,10 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         total_count = ?, cancel_at_cycle_end = ?, last_payment_id = ?, updated_at = ?
         WHERE razorpay_subscription_id = ? AND owner_id = ?`)
         .bind(
-          status, entity?.current_start ?? null, entity?.current_end ?? null,
-          entity?.charge_at ?? null, entity?.start_at ?? null, entity?.end_at ?? null,
-          entity?.paid_count ?? 0, entity?.total_count ?? ACROPIN_MONTHLY_TOTAL_COUNT,
-          entity?.has_scheduled_changes && entity?.status === 'active' ? 1 : 0,
+          status, authoritative.current_start ?? null, authoritative.current_end ?? null,
+          authoritative.charge_at ?? null, authoritative.start_at ?? null, authoritative.end_at ?? null,
+          authoritative.paid_count ?? 0, authoritative.total_count ?? ACROPIN_MONTHLY_TOTAL_COUNT,
+          (authoritative as RazorpaySubscription & { has_scheduled_changes?: boolean }).has_scheduled_changes ? 1 : 0,
           payment?.id ?? null, now, subscriptionId, local.owner_id,
         ).run();
 
