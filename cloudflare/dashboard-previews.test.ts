@@ -57,8 +57,18 @@ const sample = (id: string, partial: Partial<DashboardAsset> = {}) => ({
 function fixture(t: TestContext, seed: DashboardAsset[] = []) {
   const sqlite = new DatabaseSync(':memory:');
   t.after(() => sqlite.close());
-  for (const filename of ['0003_app_kv.sql', '0005_dashboard_asset_rows.sql', '0006_dashboard_preview_purges.sql', '0008_dashboard_upload_limits.sql', '0009_dashboard_dish_claims.sql']) {
-    if (filename.startsWith('0005')) sqlite.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').run('app-data/catalog.json', JSON.stringify(seed), '');
+  for (const filename of ['0001_initial.sql', '0002_api_key_subscription.sql', '0003_app_kv.sql', '0004_image_ratings.sql']) {
+    sqlite.exec(readFileSync(new URL('./migrations/' + filename, import.meta.url), 'utf8'));
+  }
+  sqlite.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').run('app-data/catalog.json', JSON.stringify(seed), '');
+  for (const filename of [
+    '0005_dashboard_asset_rows.sql',
+    '0006_dashboard_preview_purges.sql',
+    '0007_api_key_tiers.sql',
+    '0008_dashboard_upload_limits.sql',
+    '0009_dashboard_dish_claims.sql',
+    '0010_saas_subscriptions_api.sql',
+  ]) {
     sqlite.exec(readFileSync(new URL('./migrations/' + filename, import.meta.url), 'utf8'));
   }
   sqlite.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').run(
@@ -90,13 +100,35 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
     async get(key: string) { return objects.has(key) ? { body: new Blob([Uint8Array.from(objects.get(key)!)]).stream() } : null; },
     async delete(keys: string | string[]) { for (const key of [keys].flat()) objects.delete(key); },
   } as unknown as R2Bucket;
+  const apiRateLimiter = {
+    idFromName(name: string) { return { name }; },
+    get() {
+      return {
+        async fetch() {
+          return new Response(JSON.stringify({
+            allowed: true, remainingMinute: 119, remainingDay: 4_999, retryAfter: 0,
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        },
+      };
+    },
+  } as unknown as DurableObjectNamespace;
   const env = {
     DB: db, FOOD_ASSETS: bucket, OWNER_API_KEY: 'fixture', GITHUB_SESSION_SECRET: OWNER_SESSION_SECRET,
+    IMAGE_URL_SECRET: 'fixture-image-url-secret-with-enough-entropy',
+    ACCESS_CONTACT_URL: 'mailto:support@example.com',
+    RAZORPAY_KEY_ID: 'rzp_test_fixture',
+    RAZORPAY_KEY_SECRET: 'fixture-razorpay-secret',
+    RAZORPAY_WEBHOOK_SECRET: 'fixture-webhook-secret',
+    API_RATE_LIMITER: apiRateLimiter,
     IMAGES: { input() { return { transform() { return { draw() { return { async output() {
       transforms++;
       return { image: () => new Blob(['legacy-watermarked']).stream() };
     } }; } }; } }; } } as unknown as ImagesBinding,
-  } satisfies DashboardEnv;
+  } as DashboardEnv & {
+    IMAGE_URL_SECRET: string;
+    ACCESS_CONTACT_URL: string;
+    API_RATE_LIMITER: DurableObjectNamespace;
+  };
   const entries = new Map<string, { response: Response; expiresAt: number; tags: string[] }>();
   const invalidatedTags: string[] = [];
   const pending: Promise<unknown>[] = [];
