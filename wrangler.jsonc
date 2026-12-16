@@ -36,6 +36,10 @@
     {
       "binding": "FOOD_ASSETS",
       "bucket_name": "acropin-food-images"
+    },
+    {
+      "binding": "PUBLIC_PREVIEWS",
+      "bucket_name": "acropin-food-public-previews"
     }
   ],
   "durable_objects": {
@@ -52,7 +56,12 @@
       "new_sqlite_classes": ["ApiKeyRateLimiter"]
     }
   ],
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "preview_urls": false,
   "vars": {
-    "ACCESS_CONTACT_URL": "mailto:manish.rathaur.dev@gmail.com?subject=Acropin%20Food%20Images%20API%20access"
+    "ACCESS_CONTACT_URL": "mailto:manish.rathaur.dev@gmail.com?subject=Acropin%20Food%20Images%20API%20access",
+    "PUBLIC_PREVIEW_ORIGIN": "https://images.acropin.com"
   }
 }
