@@ -6,6 +6,7 @@ ALTER TABLE api_keys ADD COLUMN key_prefix TEXT;
 
 CREATE INDEX api_keys_owner_active ON api_keys(owner_id, revoked_at);
 CREATE INDEX api_keys_subscription ON api_keys(subscription_id);
+CREATE UNIQUE INDEX api_keys_one_active_owner ON api_keys(owner_id) WHERE owner_id IS NOT NULL AND revoked_at IS NULL;
 
 CREATE TABLE acropin_subscriptions (
   id TEXT PRIMARY KEY,
