@@ -5,7 +5,7 @@ import { reserveUpload } from './dashboard-catalog';
 import { claimDish, commitDishClaim, releaseDishClaim } from './dashboard-dish-claims';
 import { mutateKvJson } from './dashboard-kv';
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
@@ -955,6 +955,37 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   assert.equal(billingBody.apiKey.prefix, keyBody.keyPrefix);
   assert.equal(billingBody.domains[0].hostname, 'menu.example.com');
   assert.ok(billingBody.domains[0].verified_at);
+
+  const firstKeyId = await f.db.prepare('SELECT id FROM api_keys WHERE key_hash = ?')
+    .bind(createHash('sha256').update(keyBody.apiKey).digest('hex'))
+    .first<{ id: string }>();
+  assert.ok(firstKeyId);
+
+  const rotate = () => f.call('/api/restaurant/api-key', {
+    method: 'POST',
+    headers: { ...admin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rotate: true, label: 'Rotated fixture key' }),
+  });
+  const [rotationOne, rotationTwo] = await Promise.all([rotate(), rotate()]);
+  assert.deepEqual([rotationOne.status, rotationTwo.status].sort((a, b) => a - b), [201, 409],
+    'parallel key rotations must serialize instead of revoking a key after returning it');
+  const rotationResponse = rotationOne.status === 201 ? rotationOne : rotationTwo;
+  const rotationBody = await rotationResponse.json() as { apiKey: string; keyPrefix: string };
+  const newKeyHash = createHash('sha256').update(rotationBody.apiKey).digest('hex');
+  const newKeyRow = await f.db.prepare('SELECT id, revoked_at FROM api_keys WHERE key_hash = ?')
+    .bind(newKeyHash).first<{ id: string; revoked_at: string | null }>();
+  assert.ok(newKeyRow);
+  assert.equal(newKeyRow.revoked_at, null);
+  const oldKeyRow = await f.db.prepare('SELECT revoked_at FROM api_keys WHERE id = ?')
+    .bind(firstKeyId.id).first<{ revoked_at: string | null }>();
+  assert.ok(oldKeyRow?.revoked_at);
+  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM api_keys WHERE owner_id = ? AND revoked_at IS NULL')
+    .bind('admin_owner').first('n'), 1);
+
+  const oldImageRequest = await worker.fetch(new Request(lookupBody.assets[0].imageUrl, {
+    headers: { Referer: 'https://menu.example.com/menu' },
+  }), f.env as Parameters<typeof worker.fetch>[1], {} as ExecutionContext);
+  assert.equal(oldImageRequest.status, 401, 'a previously issued image URL stops working when its API key is rotated');
 });
 
 test('Razorpay subscription webhook rejects invalid signatures and never activates an unverified event', async (t) => {
