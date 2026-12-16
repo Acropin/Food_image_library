@@ -31,7 +31,9 @@ npx wrangler secret put IMAGE_URL_SECRET
 - `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET`: Razorpay API credentials for the selected mode.
 - `RAZORPAY_WEBHOOK_SECRET`: the webhook secret configured in Razorpay Dashboard. It is separate from the API key secret.
 - `IMAGE_URL_SECRET`: long random secret used to sign short-lived image URLs. Keep the existing production value if already configured; do not rotate it casually because it invalidates outstanding links.
-- `RAZORPAY_SUBSCRIPTION_PLAN_ID` is optional. If configured, the Worker fetches and verifies that it is a monthly INR ₹99 plan. If omitted, Acropin creates and stores the plan in D1 `app_kv`.
+- `RAZORPAY_SUBSCRIPTION_PLAN_ID` is optional. If configured, the Worker fetches and verifies that it is a monthly INR ₹99 plan. If omitted, Acropin creates and stores a separate plan ID in D1 `app_kv` for Test Mode and Live Mode.
+
+Test and Live subscriptions, API-key authorization, plan IDs and usage meters are explicitly separated by the Razorpay key mode. A Test Mode subscription never authorizes Live Mode traffic. When an account first creates a Live Mode key, an existing Test Mode key is revoked automatically.
 
 Never commit secret values, paste them into source code, or expose the API key in browser JavaScript.
 
