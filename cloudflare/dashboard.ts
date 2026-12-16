@@ -2340,36 +2340,65 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
             refund?.created_at ? new Date(refund.created_at * 1000).toISOString() : now, now)
           .run();
 
-        const [refundTotals, paymentRecord] = await Promise.all([
-          env.DB.prepare(`SELECT COALESCE(SUM(amount_paise), 0) AS amount
-            FROM acropin_subscription_refunds
-            WHERE razorpay_payment_id = ? AND status = 'processed'`)
-            .bind(paymentId).first<{ amount: number }>(),
-          env.DB.prepare(`SELECT amount_paise, amount_refunded_paise, status
-            FROM acropin_subscription_payments
-            WHERE razorpay_payment_id = ? AND razorpay_subscription_id = ? LIMIT 1`)
-            .bind(paymentId, subscriptionId)
-            .first<{ amount_paise: number; amount_refunded_paise: number; status: string }>(),
-        ]);
+        if (amountPaise <= 0) throw new Error('Razorpay refund amount must be positive.');
+        const paymentRecord = await env.DB.prepare(`SELECT amount_paise, currency, amount_refunded_paise, status
+          FROM acropin_subscription_payments
+          WHERE razorpay_payment_id = ? AND razorpay_subscription_id = ? LIMIT 1`)
+          .bind(paymentId, subscriptionId)
+          .first<{ amount_paise: number; currency: string; amount_refunded_paise: number; status: string }>();
         if (!paymentRecord) throw new Error('Refund payment record disappeared during processing.');
+        const refundCurrency = refund?.currency || paymentEntity?.currency || paymentRecord.currency;
+        if (refundCurrency !== paymentRecord.currency || amountPaise > paymentRecord.amount_paise) {
+          throw new Error('Refund amount or currency does not match the recorded payment.');
+        }
 
-        const payloadRefunded = Number(paymentEntity?.amount_refunded);
-        const aggregatedRefunded = Math.max(0, Number(refundTotals?.amount) || 0);
-        const effectiveRefunded = Math.min(paymentRecord.amount_paise,
-          Math.max(aggregatedRefunded, Number.isFinite(payloadRefunded) ? payloadRefunded : 0,
-            paymentRecord.amount_refunded_paise || 0));
-        const normalizedRefundStatus = effectiveRefunded >= paymentRecord.amount_paise
-          ? 'full'
-          : effectiveRefunded > 0 ? 'partial' : null;
-        const paymentStatus = normalizedRefundStatus === 'full'
-          ? 'refunded'
-          : normalizedRefundStatus === 'partial' ? 'partially_refunded' : paymentRecord.status;
-
+        // Aggregate processed refund rows inside one D1 UPDATE. This avoids a
+        // read-then-write race when Razorpay delivers two refund events together.
         await env.DB.prepare(`UPDATE acropin_subscription_payments
-          SET amount_refunded_paise = ?, refund_status = ?, status = ?
+          SET amount_refunded_paise = MIN(amount_paise, MAX(amount_refunded_paise,
+                COALESCE((SELECT SUM(r.amount_paise) FROM acropin_subscription_refunds r
+                  WHERE r.razorpay_payment_id = ? AND r.razorpay_subscription_id = ?
+                    AND r.status = 'processed'), 0))),
+              refund_status = CASE
+                WHEN MIN(amount_paise, MAX(amount_refunded_paise,
+                  COALESCE((SELECT SUM(r.amount_paise) FROM acropin_subscription_refunds r
+                    WHERE r.razorpay_payment_id = ? AND r.razorpay_subscription_id = ?
+                      AND r.status = 'processed'), 0))) >= amount_paise THEN 'full'
+                WHEN MIN(amount_paise, MAX(amount_refunded_paise,
+                  COALESCE((SELECT SUM(r.amount_paise) FROM acropin_subscription_refunds r
+                    WHERE r.razorpay_payment_id = ? AND r.razorpay_subscription_id = ?
+                      AND r.status = 'processed'), 0))) > 0 THEN 'partial'
+                ELSE NULL
+              END,
+              status = CASE
+                WHEN MIN(amount_paise, MAX(amount_refunded_paise,
+                  COALESCE((SELECT SUM(r.amount_paise) FROM acropin_subscription_refunds r
+                    WHERE r.razorpay_payment_id = ? AND r.razorpay_subscription_id = ?
+                      AND r.status = 'processed'), 0))) >= amount_paise THEN 'refunded'
+                WHEN MIN(amount_paise, MAX(amount_refunded_paise,
+                  COALESCE((SELECT SUM(r.amount_paise) FROM acropin_subscription_refunds r
+                    WHERE r.razorpay_payment_id = ? AND r.razorpay_subscription_id = ?
+                      AND r.status = 'processed'), 0))) > 0 THEN 'partially_refunded'
+                ELSE status
+              END
           WHERE razorpay_payment_id = ? AND razorpay_subscription_id = ?`)
-          .bind(effectiveRefunded, normalizedRefundStatus, paymentStatus, paymentId, subscriptionId)
+          .bind(
+            paymentId, subscriptionId,
+            paymentId, subscriptionId,
+            paymentId, subscriptionId,
+            paymentId, subscriptionId,
+            paymentId, subscriptionId,
+            paymentId, subscriptionId,
+          )
           .run();
+
+        const updatedPayment = await env.DB.prepare(`SELECT amount_refunded_paise, refund_status
+          FROM acropin_subscription_payments
+          WHERE razorpay_payment_id = ? AND razorpay_subscription_id = ? LIMIT 1`)
+          .bind(paymentId, subscriptionId)
+          .first<{ amount_refunded_paise: number; refund_status: 'partial' | 'full' | null }>();
+        if (!updatedPayment) throw new Error('Updated refund payment could not be read.');
+
 
         await env.DB.prepare(`UPDATE acropin_razorpay_webhook_events
           SET status = 'processed', processed_at = ? WHERE event_key = ?`)
@@ -2378,8 +2407,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
           received: true,
           processed: true,
           paymentId,
-          refundedAmountPaise: effectiveRefunded,
-          refundStatus: normalizedRefundStatus,
+          refundedAmountPaise: updatedPayment.amount_refunded_paise,
+          refundStatus: updatedPayment.refund_status,
         });
       }
 
