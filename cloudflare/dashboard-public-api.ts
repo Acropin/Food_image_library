@@ -1,6 +1,6 @@
 import { toUniversalFoodName } from '../src/lib/images/universal-naming';
 import type { DashboardAsset as ImageAsset } from './dashboard-assets';
-import { mirrorUrl, versionPath, type ImageCacheEnv } from './dashboard-image-cache';
+import { versionPath, type ImageCacheEnv } from './dashboard-image-cache';
 import { publicAssetSql, readRows } from './dashboard-catalog';
 
 export async function lookupDashboardImages(request: Request, env: ImageCacheEnv) {
@@ -15,11 +15,10 @@ export async function lookupDashboardImages(request: Request, env: ImageCacheEnv
     return Response.json({ error: 'Choose w=480 and format=webp.' }, { status: 400 });
   }
   const present = (asset: ImageAsset) => {
-    const cdnUrl = mirrorUrl(env, asset);
     const assetUrl = new URL(asset.preview480Key ? versionPath(asset) : '/api/images/' + asset.storageKey, url.origin);
     return {
       id: asset.id, dishName: asset.dishName, slug: asset.universalName, canonicalDishId: asset.canonicalDishId ?? null,
-      imageUrl: cdnUrl ?? assetUrl.href, width, format, license: asset.licenseType, attribution: asset.requiredAttribution ?? null,
+      imageUrl: assetUrl.href, width, format, license: asset.licenseType, attribution: asset.requiredAttribution ?? null,
     };
   };
   if (request.method === 'POST' && url.pathname.endsWith('/match')) {
