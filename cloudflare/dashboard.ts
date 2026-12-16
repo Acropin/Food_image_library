@@ -1591,81 +1591,108 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       return json({ error: 'Razorpay API keys are not configured on the Worker.', code: 'RAZORPAY_NOT_CONFIGURED' }, 503);
     }
 
-    const existing = await latestOwnerSubscription(env.DB, ownerId);
-    if (existing && ['active', 'resumed', 'pending', 'halted', 'paused'].includes(existing.status)) {
-      return json({ error: 'An existing subscription must be resumed or cancelled before creating another one.', subscriptionStatus: existing.status }, 409);
+    const lockToken = await acquireSubscriptionCreationLock(env.DB, ownerId);
+    if (!lockToken) {
+      return json({
+        error: 'A subscription checkout is already being prepared for this account. Retry in a few seconds.',
+        code: 'SUBSCRIPTION_CREATION_IN_PROGRESS',
+      }, 409);
     }
-    if (existing?.status === 'created' || existing?.status === 'authenticated') {
-      const provider = await razorpayRequest<RazorpaySubscription>(env, `/subscriptions/${encodeURIComponent(existing.razorpay_subscription_id)}`);
-      if (provider.id === existing.razorpay_subscription_id && provider.plan_id === existing.razorpay_plan_id) {
-        if (provider.status === 'created') {
-          return json({
-            subscriptionId: provider.id,
-            keyId: env.RAZORPAY_KEY_ID,
-            firstMonthInr: (ACROPIN_MONTHLY_AMOUNT_PAISE + ACROPIN_FIRST_MONTH_UPFRONT_PAISE) / 100,
-            recurringInr: ACROPIN_MONTHLY_AMOUNT_PAISE / 100,
-            reused: true,
-          });
-        }
-        if (provider.status === 'authenticated' || provider.status === 'active' || provider.status === 'resumed') {
-          const now = new Date().toISOString();
-          await env.DB.prepare(`UPDATE acropin_subscriptions SET status = ?, current_start = ?,
-            current_end = ?, charge_at = ?, start_at = ?, end_at = ?, paid_count = ?,
-            total_count = ?, updated_at = ? WHERE razorpay_subscription_id = ? AND owner_id = ?`)
-            .bind(provider.status, provider.current_start ?? existing.current_start,
-              provider.current_end ?? existing.current_end, provider.charge_at ?? existing.charge_at,
-              provider.start_at ?? existing.start_at, provider.end_at ?? existing.end_at,
-              provider.paid_count ?? existing.paid_count, provider.total_count ?? existing.total_count,
-              now, existing.razorpay_subscription_id, ownerId).run();
-          return json({
-            error: provider.status === 'authenticated'
-              ? 'Razorpay has already authorized this subscription. Acropin is waiting for the activation event; do not create another subscription.'
-              : 'This subscription is already active. Refresh the billing page to continue.',
-            code: provider.status === 'authenticated' ? 'SUBSCRIPTION_AUTH_PENDING' : 'SUBSCRIPTION_ALREADY_ACTIVE',
-            status: provider.status,
-          }, 409);
-        }
-        await env.DB.prepare('UPDATE acropin_subscriptions SET status = ?, updated_at = ? WHERE razorpay_subscription_id = ? AND owner_id = ?')
-          .bind(provider.status || 'expired', new Date().toISOString(), existing.razorpay_subscription_id, ownerId).run();
+
+    try {
+      const existing = await latestOwnerSubscription(env.DB, ownerId);
+      if (existing && ['active', 'resumed', 'pending', 'halted', 'paused'].includes(existing.status)) {
+        return json({ error: 'An existing subscription must be resumed or cancelled before creating another one.', subscriptionStatus: existing.status }, 409);
       }
-    }
+      if (existing?.status === 'created' || existing?.status === 'authenticated') {
+        const provider = await razorpayRequest<RazorpaySubscription>(env, `/subscriptions/${encodeURIComponent(existing.razorpay_subscription_id)}`);
+        if (provider.id === existing.razorpay_subscription_id && provider.plan_id === existing.razorpay_plan_id) {
+          if (provider.status === 'created') {
+            return json({
+              subscriptionId: provider.id,
+              keyId: env.RAZORPAY_KEY_ID,
+              firstMonthInr: (ACROPIN_MONTHLY_AMOUNT_PAISE + ACROPIN_FIRST_MONTH_UPFRONT_PAISE) / 100,
+              recurringInr: ACROPIN_MONTHLY_AMOUNT_PAISE / 100,
+              reused: true,
+            });
+          }
+          if (provider.status === 'authenticated' || provider.status === 'active' || provider.status === 'resumed') {
+            const now = new Date().toISOString();
+            await env.DB.prepare(`UPDATE acropin_subscriptions SET status = ?, current_start = ?,
+              current_end = ?, charge_at = ?, start_at = ?, end_at = ?, paid_count = ?,
+              total_count = ?, updated_at = ? WHERE razorpay_subscription_id = ? AND owner_id = ?`)
+              .bind(provider.status, provider.current_start ?? existing.current_start,
+                provider.current_end ?? existing.current_end, provider.charge_at ?? existing.charge_at,
+                provider.start_at ?? existing.start_at, provider.end_at ?? existing.end_at,
+                provider.paid_count ?? existing.paid_count, provider.total_count ?? existing.total_count,
+                now, existing.razorpay_subscription_id, ownerId).run();
+            return json({
+              error: provider.status === 'authenticated'
+                ? 'Razorpay has already authorized this subscription. Acropin is waiting for the activation event; do not create another subscription.'
+                : 'This subscription is already active. Refresh the billing page to continue.',
+              code: provider.status === 'authenticated' ? 'SUBSCRIPTION_AUTH_PENDING' : 'SUBSCRIPTION_ALREADY_ACTIVE',
+              status: provider.status,
+            }, 409);
+          }
+          await env.DB.prepare('UPDATE acropin_subscriptions SET status = ?, updated_at = ? WHERE razorpay_subscription_id = ? AND owner_id = ?')
+            .bind(provider.status || 'expired', new Date().toISOString(), existing.razorpay_subscription_id, ownerId).run();
+        }
+      }
 
-    const planId = await getOrCreateAcropinMonthlyPlan(env.DB, env);
-    const profile = access.role === 'contributor' ? await getContributorById(env, access.profile.id) : undefined;
-    const provider = await createAcropinSubscription(
-      env,
-      planId,
-      ownerId,
-      profile?.email,
-    );
-    if (!provider.id || provider.plan_id !== planId) {
-      throw new Error('Razorpay returned an invalid Acropin subscription.');
-    }
-    const now = new Date().toISOString();
-    await env.DB.prepare(`INSERT INTO acropin_subscriptions (
-      id, owner_id, razorpay_subscription_id, razorpay_plan_id, status,
-      amount_paise, upfront_amount_paise, currency, current_start, current_end,
-      charge_at, start_at, end_at, paid_count, total_count, cancel_at_cycle_end,
-      monthly_requests_limit, monthly_image_upload_limit, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`)
-      .bind(
-        crypto.randomUUID(), ownerId, provider.id, planId,
-        provider.status || 'created',
-        ACROPIN_MONTHLY_AMOUNT_PAISE, ACROPIN_FIRST_MONTH_UPFRONT_PAISE,
-        provider.current_start ?? null, provider.current_end ?? null,
-        provider.charge_at ?? null, provider.start_at ?? null, provider.end_at ?? null,
-        provider.paid_count ?? 0, provider.total_count ?? ACROPIN_MONTHLY_TOTAL_COUNT,
-        ACROPIN_MONTHLY_REQUEST_LIMIT, ACROPIN_MONTHLY_IMAGE_UPLOAD_LIMIT, now, now,
-      ).run();
+      const planId = await getOrCreateAcropinMonthlyPlan(env.DB, env);
+      const profile = access.role === 'contributor' ? await getContributorById(env, access.profile.id) : undefined;
+      let provider: RazorpaySubscription | null = null;
+      try {
+        provider = await createAcropinSubscription(env, planId, ownerId, profile?.email);
+        if (!provider.id || provider.plan_id !== planId) {
+          throw new Error('Razorpay returned an invalid Acropin subscription.');
+        }
+        const now = new Date().toISOString();
+        await env.DB.prepare(`INSERT INTO acropin_subscriptions (
+          id, owner_id, razorpay_subscription_id, razorpay_plan_id, status,
+          amount_paise, upfront_amount_paise, currency, current_start, current_end,
+          charge_at, start_at, end_at, paid_count, total_count, cancel_at_cycle_end,
+          monthly_requests_limit, monthly_image_upload_limit, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`)
+          .bind(
+            crypto.randomUUID(), ownerId, provider.id, planId,
+            provider.status || 'created',
+            ACROPIN_MONTHLY_AMOUNT_PAISE, ACROPIN_FIRST_MONTH_UPFRONT_PAISE,
+            provider.current_start ?? null, provider.current_end ?? null,
+            provider.charge_at ?? null, provider.start_at ?? null, provider.end_at ?? null,
+            provider.paid_count ?? 0, provider.total_count ?? ACROPIN_MONTHLY_TOTAL_COUNT,
+            ACROPIN_MONTHLY_REQUEST_LIMIT, ACROPIN_MONTHLY_IMAGE_UPLOAD_LIMIT, now, now,
+          ).run();
+      } catch (error) {
+        // If Razorpay created a subscription but the local record failed, cancel
+        // the orphan immediately so a retry cannot accidentally bill twice.
+        if (provider?.id) {
+          try {
+            await razorpayRequest<RazorpaySubscription>(
+              env,
+              `/subscriptions/${encodeURIComponent(provider.id)}/cancel`,
+              { method: 'POST', body: JSON.stringify({ cancel_at_cycle_end: false }) },
+            );
+          } catch (cancelError) {
+            console.error('Could not cancel orphaned Razorpay subscription:', provider.id, cancelError);
+          }
+        }
+        throw error;
+      }
 
-    return json({
-      subscriptionId: provider.id,
-      keyId: env.RAZORPAY_KEY_ID,
-      firstMonthInr: (ACROPIN_MONTHLY_AMOUNT_PAISE + ACROPIN_FIRST_MONTH_UPFRONT_PAISE) / 100,
-      recurringInr: ACROPIN_MONTHLY_AMOUNT_PAISE / 100,
-      currency: 'INR',
-      status: provider.status || 'created',
-    }, 201);
+      return json({
+        subscriptionId: provider.id,
+        keyId: env.RAZORPAY_KEY_ID,
+        firstMonthInr: (ACROPIN_MONTHLY_AMOUNT_PAISE + ACROPIN_FIRST_MONTH_UPFRONT_PAISE) / 100,
+        recurringInr: ACROPIN_MONTHLY_AMOUNT_PAISE / 100,
+        currency: 'INR',
+        status: provider.status || 'created',
+      }, 201);
+    } finally {
+      await releaseSubscriptionCreationLock(env.DB, ownerId, lockToken).catch((error) => {
+        console.error('Could not release subscription creation lock:', error);
+      });
+    }
   }
 
   if (pathname === '/api/restaurant/subscription/verify' && method === 'POST') {
