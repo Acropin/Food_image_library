@@ -18,7 +18,7 @@ test('Acropin monthly plan pricing and allowances are internally consistent', ()
   assert.equal(ACROPIN_MONTHLY_AMOUNT_PAISE + ACROPIN_FIRST_MONTH_UPFRONT_PAISE, 19_900);
   assert.equal(ACROPIN_MONTHLY_REQUEST_LIMIT, 5_000);
   assert.equal(ACROPIN_MONTHLY_IMAGE_UPLOAD_LIMIT, 10);
-  assert.equal(ACROPIN_MONTHLY_TOTAL_COUNT, 120);
+  assert.equal(ACROPIN_MONTHLY_TOTAL_COUNT, 1_200);
 });
 
 test('subscription checkout signature verifies the documented payment|subscription payload', () => {
