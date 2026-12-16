@@ -115,7 +115,6 @@ interface AuthStatusResponse {
 
 export default function App() {
   const [accessState, setAccessState] = useState<AccessState>('checking');
-  const [accessError, setAccessError] = useState<string | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
   const [githubConfigured, setGithubConfigured] = useState(false);
   const [githubSignInUrl, setGithubSignInUrl] = useState('/api/auth/github');
@@ -232,6 +231,7 @@ export default function App() {
       setActiveTab((tab) => tab === 'inventory' ? 'assets' : tab);
     } else {
       setIsAdmin(false);
+      
       setAccessState('required');
       setActiveTab((tab) => tab === 'inventory' ? 'assets' : tab);
     }
@@ -562,7 +562,7 @@ export default function App() {
 
   // Handle Review Decision
   const handleReviewDecision = async (id: string, decision: 'approve' | 'reject', reason?: string) => {
-    const res = await apiFetch(`/api/images/review-queue/${encodeURIComponent(id)}/decision`, {
+    const res = await apiFetch(`/api/images/review-queue/${id}/decision`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ decision, rejectionReason: reason }),
@@ -583,11 +583,11 @@ export default function App() {
         ),
       ]);
     }
-    // Refresh summaries in the background; do not delay the review action.
+    // Refresh dataset summaries without delaying the review action.
     void fetchDataset();
   };
 
-  // Delete Target Dish  // Delete Target Dish
+  // Delete Target Dish
   const handleDeleteTarget = async (id: string) => {
     if (!confirm('Are you sure you want to remove this dish target from the inventory?')) return;
     try {
@@ -628,12 +628,13 @@ export default function App() {
     }
   };
 
-  const handleSignOut = async () => {  const handleSignOut = async () => {
+remove admin login handler  const handleSignOut = async () => {
     setSigningOut(true);
     setSignOutError(null);
     try {
       const response = await apiFetch('/api/auth/logout', { method: 'POST', cache: 'no-store' });
       if (!response.ok) throw new Error('Sign-out failed.');
+      
       setCurrentContributor(null);
       setIsAdmin(false);
       setAuthNotice(null);
@@ -821,7 +822,7 @@ export default function App() {
             <p className="text-sm text-slate-300">Checking dashboard access…</p>
           ) : (
             <div className="space-y-3 text-sm text-rose-200">
-              <p>{accessError || 'The dashboard API is unavailable.'}</p>
+              <p>The dashboard API is unavailable.</p>
               <button onClick={() => window.location.reload()} className="rounded-lg bg-slate-800 px-3 py-2 text-xs text-slate-100">Try again</button>
             </div>
           )}
@@ -947,10 +948,6 @@ export default function App() {
           </main>
         </div>
 
-
-      </div>
-    );
-  }
       </div>
     );
   }
@@ -1970,7 +1967,6 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                 {!githubConfigured && !googleSignInUrl && <p className="text-sm text-amber-200">Contributor sign-in is unavailable on this deployment.</p>}
                 <p className="text-xs text-slate-500">Library administration is available only to the authorized Google account.</p>
               </div>
-            )}              </div>
             )}
           </section>
         </div>
