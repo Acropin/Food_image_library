@@ -840,7 +840,7 @@ test('subscribed restaurant uploads can stay privately customer-owned without gr
   }, settings);
   assert.equal(publicUploadWithPrivateLicense.status, 400,
     'a customer cannot place a private-only licence into the public shared library');
-  assert.equal(await f.db.prepare(\`SELECT count(*) AS n FROM dashboard_assets WHERE json_extract(data, '$.contributorId') = ?\`)
+  assert.equal(await f.db.prepare(`SELECT count(*) AS n FROM dashboard_assets WHERE json_extract(data, '$.contributorId') = ?`)
     .bind(customer.id).first('n'), 1);
 });
 
