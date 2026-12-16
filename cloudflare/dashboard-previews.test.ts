@@ -362,7 +362,7 @@ test('legacy URLs retain watermarking until backfill; prebuilt public previews u
   assert.equal((await f.call(current)).headers.get('CDN-Cache-Control'), 'public, max-age=86400');
   const cached = await f.call(current);
   assert.equal(cached.headers.get('X-Cache'), 'HIT');
-  assert.equal(cached.headers.get('Cache-Control'), 'public, max-age=300');
+  assert.equal(cached.headers.get('Cache-Control'), 'public, max-age=31536000, immutable');
   assert.equal((await f.call(current, { headers: { 'If-None-Match': cached.headers.get('ETag')! } })).status, 304);
   assert.equal(await (await f.call(current, { method: 'HEAD' })).text(), '');
   assert.equal((await f.call(built.publicUrl, { headers: admin })).headers.get('Cache-Control'), 'private, no-store');
