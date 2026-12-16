@@ -202,7 +202,9 @@ async function latestOwnerSubscription(db: D1Database, ownerId: string): Promise
 
 function subscriptionUsageWindow(subscription: AcropinSubscriptionRow) {
   const now = Math.floor(Date.now() / 1000);
-  const start = subscription.current_start ?? now;
+  const createdAt = Math.floor(Date.parse(subscription.created_at) / 1000);
+  const fallbackStart = subscription.start_at ?? (Number.isFinite(createdAt) ? createdAt : now);
+  const start = subscription.current_start ?? fallbackStart;
   const end = subscription.current_end ?? start + 30 * 86_400;
   return { start, end };
 }
