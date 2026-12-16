@@ -3,6 +3,7 @@ import { photoError, submitPhoto } from '../src/lib/client/photo-upload';
 import worker from './worker';
 import { reserveUpload } from './dashboard-catalog';
 import { claimDish, commitDishClaim, releaseDishClaim } from './dashboard-dish-claims';
+import { mutateKvJson } from './dashboard-kv';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -517,4 +518,44 @@ test('different photos cannot concurrently claim an already-submitted dish', asy
   assert.equal([first.status, second.status].filter(status => status === 409).length, 1);
   assert.equal(await f.db.prepare('SELECT count(*) AS n FROM dashboard_assets').first('n'), 1);
   assert.equal(await f.db.prepare('SELECT coalesce(sum(count), 0) AS n FROM dashboard_upload_limits').first('n'), 1);
+});
+
+test('D1 JSON mutations preserve concurrent updates and refuse malformed state', async (t) => {
+  const { db } = fixture(t);
+  await Promise.all(Array.from({ length: 16 }, (_, index) => mutateKvJson<number, number>(db, 'test/counter', 0, (current) => ({
+    value: current + 1,
+    result: index,
+  }), 40)));
+  const counter = await db.prepare('SELECT value_json FROM app_kv WHERE key = ?').bind('test/counter').first<{ value_json: string }>();
+  assert.equal(JSON.parse(counter!.value_json), 16);
+
+  await Promise.all(Array.from({ length: 12 }, (_, index) => mutateKvJson<number[], undefined>(db, 'test/contributors', [], (current: number[]) => ({
+    value: [...current, index],
+    result: undefined,
+  }), 40)));
+  const contributors = await db.prepare('SELECT value_json FROM app_kv WHERE key = ?').bind('test/contributors').first<{ value_json: string }>();
+  assert.deepEqual(new Set(JSON.parse(contributors!.value_json) as number[]), new Set(Array.from({ length: 12 }, (_, index) => index)));
+
+  await db.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').bind('test/corrupt', '{broken', '').run();
+  await assert.rejects(mutateKvJson(db, 'test/corrupt', [], (current) => ({ value: current, result: true })), /malformed JSON/);
+});
+
+test('concurrent dataset target additions do not overwrite one another or create duplicate slugs', async (t) => {
+  const f = fixture(t);
+  const add = (name: string) => f.call('/api/dataset/targets/add', {
+    method: 'POST',
+    headers: { ...admin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+  const [first, second] = await Promise.all([add('Samosa'), add('Pakora')]);
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  const row = await f.db.prepare("SELECT value_json FROM app_kv WHERE key = 'app-data/dataset-targets.json'").first<{ value_json: string }>();
+  assert.deepEqual(new Set((JSON.parse(row!.value_json) as { universalSlug: string }[]).map((target) => target.universalSlug)), new Set(['samosa', 'pakora']));
+
+  const duplicates = await Promise.all([add('Masala Dosa'), add('Masala Dosa')]);
+  assert.deepEqual(duplicates.map((response) => response.status).sort(), [200, 409]);
+  const final = await f.db.prepare("SELECT value_json FROM app_kv WHERE key = 'app-data/dataset-targets.json'").first<{ value_json: string }>();
+  const slugs = (JSON.parse(final!.value_json) as { universalSlug: string }[]).map((target) => target.universalSlug);
+  assert.equal(slugs.filter((slug) => slug === 'masala-dosa').length, 1);
 });
