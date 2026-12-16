@@ -88,6 +88,18 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
       bind,
     });
     return bind();
+  },
+  async batch(statements: Array<{ run(): Promise<unknown> }>) {
+    sqlite.exec('BEGIN');
+    try {
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      sqlite.exec('COMMIT');
+      return results;
+    } catch (error) {
+      sqlite.exec('ROLLBACK');
+      throw error;
+    }
   }} as unknown as D1Database;
   const objects = new Map<string, Uint8Array>();
   let transforms = 0;
