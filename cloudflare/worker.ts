@@ -388,9 +388,9 @@ async function findVerifiedCustomerDomain(db: D1Database, ownerId: string, hostn
     .bind(ownerId, hostname).first<{ id: string; hostname: string }>();
 }
 
-function requestHost(request: Request): string | null {
+function requestHost(request: Request): string | null | undefined {
   const value = request.headers.get('Origin') || request.headers.get('Referer');
-  if (!value) return null;
+  if (!value) return undefined;
   try { return new URL(value).hostname.toLowerCase(); } catch { return null; }
 }
 
@@ -410,11 +410,18 @@ async function handleSignedDashboardAsset(request: Request, env: Env, url: URL, 
     return json({ error: 'This image link is invalid or expired. Fetch a fresh library response using your API key.' }, 401);
   }
 
-  const row = await env.DB.prepare(`SELECT ${API_CLIENT_COLUMNS}, tier FROM api_keys
-    WHERE id = ? AND revoked_at IS NULL LIMIT 1`)
-    .bind(clientId).first<ApiKeyRow>();
-  if (!row) return json({ error: 'The API key used to create this image link was revoked.' }, 401);
-  const client = customerClient(row, env);
+  let client: AuthenticatedClient;
+  if (clientId === 'owner') {
+    // The internal owner API key may mint short-lived URLs for public shared
+    // assets. The signed token is the bearer credential for this delivery.
+    client = ownerClient();
+  } else {
+    const row = await env.DB.prepare(`SELECT ${API_CLIENT_COLUMNS}, tier FROM api_keys
+      WHERE id = ? AND revoked_at IS NULL LIMIT 1`)
+      .bind(clientId).first<ApiKeyRow>();
+    if (!row) return json({ error: 'The API key used to create this image link was revoked.' }, 401);
+    client = customerClient(row, env);
+  }
   let allowedDomain = '';
   if (!client.owner) {
     const normalized = normalizeDomainHost(domain);
@@ -426,7 +433,7 @@ async function handleSignedDashboardAsset(request: Request, env: Env, url: URL, 
     // server-side image proxies have neither Origin nor Referer. The signed URL
     // already binds this verified domain, client key, asset and five-minute TTL.
     // When the browser supplies an origin/referrer, enforce an exact host match.
-    if (host && host !== normalized) {
+    if (host !== undefined && host !== normalized) {
       return json({ error: 'Image delivery is restricted to the registered customer website.' }, 403);
     }
     allowedDomain = normalized;
