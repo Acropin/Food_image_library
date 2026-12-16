@@ -785,9 +785,16 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       const { preview } = await requestImageProcessing(env, bytes, true);
       const destination = `food-assets/${asset.id}/v1/preview-480.webp`;
       await env.FOOD_ASSETS.put(destination, preview.bytes, { httpMetadata: { contentType: 'image/webp' } });
-      if (!await setAssetPreview(env.DB, asset.id, asset.storageKey, destination, preview.bytes.length)) {
-        return json({ error: 'Source image changed.' }, 409);
+      if (!await setAssetPreview(env.DB, asset.id, asset.storageKey, destination, preview.bytes.length, asset.updatedAt)) {
+        const current = await assetById(env.DB, asset.id);
+        // A concurrent backfill may already have stored this deterministic key.
+        // Do not delete it when the winning request now references that object.
+        if (current?.preview480Key !== destination) await env.FOOD_ASSETS.delete(destination);
+        return json({ error: 'Source image changed. Retry preview generation.' }, 409);
       }
+      // Rebuilding at the same R2 key still creates new bytes. Purge all cache
+      // variants and the previous versioned URL after the D1 version is rotated.
+      await purgePreviewCache(ctx, asset);
       return json({ id: asset.id, status: 'ready' });
     } catch (error) {
       if (error instanceof ImageInputError) return json({ error: error.message }, error.status);
