@@ -1,6 +1,7 @@
 /// <reference types="@cloudflare/workers-types" />
 
 import { reserveUpload } from './dashboard-catalog';
+import { ACROPIN_MONTHLY_REQUEST_LIMIT } from './saas-subscriptions';
 import { lookupDashboardImages } from './dashboard-public-api';
 import { assetById } from './dashboard-assets';
 import { menuImageQuality, negotiatePhotoFormat } from '../src/lib/images/delivery-policy';
