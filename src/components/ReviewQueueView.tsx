@@ -34,25 +34,46 @@ export function ReviewQueueView({
   onDecision,
   onViewVariants,
 }: ReviewQueueViewProps) {
-  const [processingId, setProcessingId] = useState<string | null>(null);
+  const [processingIds, setProcessingIds] = useState<Set<string>>(() => new Set());
   const [rejectionReasons, setRejectionReasons] = useState<Record<string, string>>({});
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const startProcessing = (id: string) => {
+    setProcessingIds((current) => new Set(current).add(id));
+    setActionError(null);
+  };
+  const stopProcessing = (id: string) => {
+    setProcessingIds((current) => {
+      const next = new Set(current);
+      next.delete(id);
+      return next;
+    });
+  };
 
   const handleApprove = async (id: string) => {
-    setProcessingId(id);
+    startProcessing(id);
     try {
       await onDecision(id, 'approve');
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'Approval failed. Refresh and try again.');
     } finally {
-      setProcessingId(null);
+      stopProcessing(id);
     }
   };
 
   const handleReject = async (id: string) => {
-    setProcessingId(id);
-    const reason = rejectionReasons[id] || 'Does not meet image library standards';
+    const reason = (rejectionReasons[id] || '').trim();
+    if (!reason) {
+      setActionError('Add a clear rejection reason before rejecting this image.');
+      return;
+    }
+    startProcessing(id);
     try {
       await onDecision(id, 'reject', reason);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'Rejection failed. Refresh and try again.');
     } finally {
-      setProcessingId(null);
+      stopProcessing(id);
     }
   };
 
@@ -83,6 +104,8 @@ export function ReviewQueueView({
         </div>
       </div>
 
+      {actionError && <div role="alert" className="rounded-lg border border-rose-800/70 bg-rose-950/30 px-4 py-3 text-xs text-rose-200">{actionError}</div>}
+
       {pendingAssets.length === 0 ? (
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-12 text-center">
           <CheckCircle2 className="w-12 h-12 text-emerald-400 mx-auto mb-3 opacity-60" />
@@ -94,7 +117,7 @@ export function ReviewQueueView({
       ) : (
         <div className="grid grid-cols-1 gap-4">
           {pendingAssets.map((asset) => {
-            const isActing = processingId === asset.id;
+            const isActing = processingIds.has(asset.id);
             const ml = asset.mlInspection;
 
             return (
@@ -195,6 +218,19 @@ export function ReviewQueueView({
 
                 {/* Decision Actions */}
                 <div className="shrink-0 flex flex-col gap-2 w-full md:w-48 pt-2 md:pt-0 border-t md:border-t-0 border-slate-800">
+                  <label className="block text-[11px] text-slate-400">
+                    Rejection reason (required)
+                    <textarea
+                      value={rejectionReasons[asset.id] || ''}
+                      onChange={(event) => setRejectionReasons((current) => ({ ...current, [asset.id]: event.target.value }))}
+                      disabled={isActing}
+                      maxLength={500}
+                      rows={3}
+                      placeholder="Explain what needs to be corrected..."
+                      aria-label={`Rejection reason for ${asset.dishName}`}
+                      className="mt-1 w-full resize-y rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200 placeholder:text-slate-600 focus:border-sky-500 focus:outline-hidden"
+                    />
+                  </label>
                   <button
                     onClick={() => handleApprove(asset.id)}
                     disabled={isActing}
@@ -206,7 +242,7 @@ export function ReviewQueueView({
 
                   <button
                     onClick={() => handleReject(asset.id)}
-                    disabled={isActing}
+                    disabled={isActing || !(rejectionReasons[asset.id] || '').trim()}
                     className="w-full px-4 py-2 bg-slate-800 hover:bg-red-950 hover:text-red-300 text-slate-300 rounded-lg text-xs font-medium transition-colors flex items-center justify-center gap-1.5 border border-slate-700 hover:border-red-800"
                   >
                     <XCircle className="w-3.5 h-3.5" />

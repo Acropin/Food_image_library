@@ -62,7 +62,7 @@ The status alone cannot distinguish a WAF block from application auth. Saved
 menu URLs should all pass. **Rollback before migration** disable the freeze
 rule and restore prior hostname settings.
 
-## 3. Back up D1, apply migrations 0005–0008, and switch the Worker
+## 3. Back up D1, apply migrations 0005–0009, and switch the Worker
 
 With writes frozen, record the current Worker version ID from the first
 command. Keep the backup restricted and outside Git.
@@ -82,8 +82,10 @@ npx wrangler d1 execute acropin-food-catalog --remote --command \
   "SELECT (SELECT coalesce(json_array_length(value_json),0) FROM app_kv WHERE key='app-data/catalog.json') AS legacy_rows, (SELECT count(*) FROM dashboard_assets) AS new_rows;"
 ```
 
-**Expect** only 0005 dashboard rows, 0006 purge queue, 0007 API key tiers and 0008 upload limits
-pending initially. All four should then show as applied. The Worker should
+**Expect** 0005 dashboard rows, 0006 purge queue, 0007 API key tiers, 0008 upload limits,
+and 0009 atomic dish claims to be pending initially. All five should then show as applied.
+The 0009 migration creates a claim table and backfills active dish slugs without deleting
+or rewriting existing image rows. The Worker should
 report mode `legacy`, processor configured, and matching catalog counts
 before post-cutover writes. Keep legacy alternate hosts disabled during the
 rollout. Disable the freeze after checks pass and verify one authorized test

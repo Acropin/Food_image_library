@@ -70,7 +70,7 @@ and need no API key or catalog request once the URL is known.
    and watermarked preview. No processor server or processor secret is used.
    Follow the [production rollout](docs/food-image-rollout.md) for the existing
    Worker, D1 and R2. Verify the actual watermark before reopening writes.
-2. Apply migrations 0005–0008 to D1 ahead of the Worker cutover. Pause legacy
+2. Apply migrations 0005–0009 to D1 ahead of the Worker cutover. Pause legacy
    dashboard writes during migration and cutover. The old JSON value is kept
    for compatibility reads before the new table exists.
 3. Run `npx tsx scripts/backfill-dashboard-previews.ts` with
@@ -113,7 +113,7 @@ revocation timing, see the [food image rollout runbook](docs/food-image-rollout.
 Select or drop photos up to 2.2 MB (2,200,000 bytes) each. The form excludes oversized files locally.
 For URL submissions the server checks the download length and stops oversized streams.
 The internal processor and legacy backfill keep separate limits. Apply migrations through
-0008 before switching the Worker. See [production rollout](docs/food-image-rollout.md).
+0009 before switching the Worker. See [production rollout](docs/food-image-rollout.md).
 
 Approved API keys can search approved public images with GET `/api/v1/library?q=dal&license=cc0`
 or POST `/api/v1/library/match` with a JSON object containing a `dishNames` array of 1–100 names.
