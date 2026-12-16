@@ -26,7 +26,7 @@ CREATE TABLE acropin_subscriptions (
   start_at INTEGER,
   end_at INTEGER,
   paid_count INTEGER NOT NULL DEFAULT 0,
-  total_count INTEGER NOT NULL DEFAULT 120,
+  total_count INTEGER NOT NULL DEFAULT 1200,
   cancel_at_cycle_end INTEGER NOT NULL DEFAULT 0,
   last_payment_id TEXT,
   monthly_requests_limit INTEGER NOT NULL DEFAULT 5000,
