@@ -21,6 +21,21 @@ export async function listAssets(db: D1Database): Promise<DashboardAsset[]> {
   }
 }
 
+export async function listAssetsByStatus(db: D1Database, status: AssetApprovalStatus): Promise<DashboardAsset[]> {
+  try {
+    const { results } = await db.prepare(`SELECT data FROM dashboard_assets
+      WHERE deleting = 0 AND status = ?
+      ORDER BY updated_at DESC, id DESC`).bind(status).all<{ data: string }>();
+    return results.map((row) => decode(row)!);
+  } catch (error) {
+    if (!missingTable(error)) throw error;
+    return (await oldCatalog(db))
+      .filter((asset) => asset.approvalStatus === status)
+      .sort((a, b) => Date.parse(b.updatedAt || b.createdAt) - Date.parse(a.updatedAt || a.createdAt)
+        || b.id.localeCompare(a.id));
+  }
+}
+
 export async function menuPhotos(db: D1Database, search: string) {
   // SQLite lower() is ASCII only. Preserve the full Unicode search semantics
   // below when the query includes non-ASCII letters.
