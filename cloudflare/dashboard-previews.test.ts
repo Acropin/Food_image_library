@@ -1174,7 +1174,7 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   assert.equal(partialRefund.status, 200, await partialRefund.clone().text());
   assert.deepEqual(await partialRefund.json(), {
     received: true, processed: true, paymentId: refundPaymentId,
-    refundedAmountPaise: 9_900, refundStatus: 'partial',
+    autoRefund: false, refundedAmountPaise: 9_900, refundStatus: 'partial',
   });
   const partialPayment = await f.db.prepare(`SELECT amount_refunded_paise, refund_status, status
     FROM acropin_subscription_payments WHERE razorpay_payment_id = ?`)
