@@ -224,9 +224,13 @@ async function releaseSubscriptionCreationLock(db: D1Database, ownerId: string, 
     .bind(ownerId, token).run();
 }
 
-function subscriptionIsActive(subscription: Pick<AcropinSubscriptionRow, 'status' | 'current_end'> | null | undefined): boolean {
+function subscriptionIsActive(subscription: Pick<AcropinSubscriptionRow, 'status' | 'current_end' | 'charge_at'> | null | undefined): boolean {
   if (!subscription || !['active', 'resumed'].includes(subscription.status)) return false;
-  return subscription.current_end === null || subscription.current_end >= Math.floor(Date.now() / 1000);
+  // Fail closed if Razorpay has not supplied a cycle end. Never grant indefinite access
+  // just because a webhook omitted or failed to persist the billing boundary.
+  const accessEnd = subscription.current_end ?? subscription.charge_at;
+  return typeof accessEnd === 'number' && Number.isFinite(accessEnd) &&
+    accessEnd >= Math.floor(Date.now() / 1000);
 }
 
 async function latestOwnerSubscription(
@@ -1944,7 +1948,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       const rawKey = `acropin_live_${randomBytes(24).toString('hex')}`;
       const keyId = crypto.randomUUID();
       const keyPrefix = rawKey.slice(0, 20) + '...';
-      const expiry = subscription.current_end ? subscription.current_end * 1000 : null;
+      const expiry = (subscription.current_end ?? subscription.charge_at)
+        ? (subscription.current_end ?? subscription.charge_at)! * 1000
+        : null;
       const statements: D1PreparedStatement[] = [];
       if (existing) {
         statements.push(env.DB.prepare('UPDATE api_keys SET revoked_at = ? WHERE owner_id = ? AND revoked_at IS NULL')
@@ -2155,9 +2161,18 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         ).run();
 
       if (payment?.id) {
-        await env.DB.prepare(`INSERT OR IGNORE INTO acropin_subscription_payments
+        await env.DB.prepare(`INSERT INTO acropin_subscription_payments
           (razorpay_payment_id, razorpay_subscription_id, owner_id, amount_paise, currency, status, paid_at, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(razorpay_payment_id) DO UPDATE SET
+            amount_paise = excluded.amount_paise,
+            currency = excluded.currency,
+            status = CASE
+              WHEN excluded.status IN ('captured', 'refunded', 'failed') THEN excluded.status
+              WHEN acropin_subscription_payments.status = 'captured' THEN 'captured'
+              ELSE excluded.status
+            END,
+            paid_at = COALESCE(excluded.paid_at, acropin_subscription_payments.paid_at)`)
           .bind(payment.id, subscriptionId, local.owner_id, payment.amount ?? 0,
             payment.currency ?? 'INR', payment.status ?? (event.event === 'subscription.charged' ? 'captured' : 'authorized'),
             payment.created_at ?? null, now).run();
