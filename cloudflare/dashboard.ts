@@ -1080,6 +1080,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   if (method === 'POST' && (pathname === '/api/images/upload' || pathname === '/api/images/process-url')) {
     let customerSubscription: AcropinSubscriptionRow | null = null;
     let customerUsageReserved = false;
+    let customerUsageCommitted = false;
     try {
       if (access.role === 'contributor' && access.profile.id.startsWith('google_')) {
         customerSubscription = await latestOwnerSubscription(env.DB, access.profile.id, getRazorpayMode(env));
@@ -1129,6 +1130,20 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         return json({ error: 'Attribution is required for CC-BY-4.0 contributions.' }, 400);
       }
       if (requiredAttribution.length > 1000) return json({ error: 'Attribution must be 1,000 characters or fewer.' }, 400);
+
+      // Reserve the paid monthly allowance before any remote download or image
+      // processing work. Invalid/duplicate/storage-failed submissions are
+      // refunded in the outer finally block below.
+      if (customerSubscription) {
+        if (!await reserveCustomerUsage(env.DB, customerSubscription, 'image-upload')) {
+          return json({
+            error: 'Your monthly custom-image upload allowance is used up. It resets with your next billing cycle.',
+            code: 'IMAGE_UPLOAD_QUOTA_REACHED',
+          }, 429);
+        }
+        customerUsageReserved = true;
+      }
+
       const raw = remote ? await downloadDashboardImage(rawUrl) : await (file as File).arrayBuffer();
       const { master, preview, cleanExif } = await requestImageProcessing(env, raw);
       if (!master) throw new ImageInputError('Image processor did not return a master.', 502);
@@ -1196,16 +1211,6 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         await releaseDishReservation();
         return json({ error: 'Daily image upload limit reached.' }, 429);
       }
-      if (customerSubscription) {
-        if (!await reserveCustomerUsage(env.DB, customerSubscription, 'image-upload')) {
-          await Promise.allSettled([
-            releaseUploadReservation(env.DB, subject, reservationDay),
-            releaseDishReservation(),
-          ]);
-          return json({ error: 'Your monthly custom-image upload allowance is used up. It resets with your next billing cycle.', code: 'IMAGE_UPLOAD_QUOTA_REACHED' }, 429);
-        }
-        customerUsageReserved = true;
-      }
       try {
         const options = { httpMetadata: { contentType: 'image/webp' } };
         const writes = await Promise.allSettled([
@@ -1218,11 +1223,15 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         if (!await saveAsset(env.DB, record)) {
           throw new ImageInputError('This image has already been uploaded.', 409);
         }
+        customerUsageCommitted = true;
       } catch (error) {
         let persisted: ImageAsset | undefined;
         let lookupFailed = false;
         try { persisted = await assetById(env.DB, assetId); } catch { lookupFailed = true; }
         if (persisted) {
+          // D1 confirms that the image exists despite the failed response path.
+          // Keep the customer quota charged rather than refunding a persisted upload.
+          customerUsageCommitted = true;
           await commitDishReservation().catch((cleanupError) => {
             console.error('Could not finalize dish claim after a committed upload:', cleanupError);
           });
@@ -1232,14 +1241,14 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
             env.FOOD_ASSETS.delete(preview480Key),
             releaseUploadReservation(env.DB, subject, reservationDay),
             releaseDishReservation(),
-            ...(customerUsageReserved && customerSubscription
-              ? [releaseCustomerImageUpload(env.DB, customerSubscription)]
-              : []),
           ]);
           for (const result of cleanup) if (result.status === 'rejected') {
             console.error('Upload compensation failed:', result.reason);
           }
         } else {
+          // D1 could not confirm whether the asset row committed. Keep the
+          // reservation to avoid giving a free upload if the write succeeded.
+          customerUsageCommitted = true;
           console.error('Upload persistence is uncertain; storage and quota reservation were retained for safety.');
         }
         throw error;
@@ -1253,6 +1262,12 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       if (error instanceof ImageInputError) return json({ error: error.message }, error.status);
       if (error instanceof SyntaxError || error instanceof TypeError) return json({ error: 'Invalid image submission.' }, 400);
       throw error;
+    } finally {
+      if (customerUsageReserved && !customerUsageCommitted && customerSubscription) {
+        await releaseCustomerImageUpload(env.DB, customerSubscription).catch((error) => {
+          console.error('Could not refund failed customer image upload quota:', error);
+        });
+      }
     }
   }
 
