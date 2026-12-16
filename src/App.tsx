@@ -1769,7 +1769,7 @@ const data = await response.json();`}</pre>
                                   <p className="rounded-lg bg-slate-950 p-4 text-xs text-slate-500">No subscription payment has been recorded yet.</p>
                                 ) : (
                                   <div className="overflow-x-auto rounded-xl border border-slate-800">
-                                    <table className="w-full min-w-[520px] text-left text-xs">
+                                    <table className="w-full min-w-[680px] text-left text-xs">
                                       <thead className="bg-slate-950 text-slate-400">
                                         <tr>
                                           <th className="px-3 py-2.5 font-medium">Date</th>
