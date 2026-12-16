@@ -868,10 +868,13 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
     return new Response(JSON.stringify({ error: { description: 'Unexpected fixture request.' } }), { status: 404 });
   };
 
-  const create = await f.call('/api/restaurant/subscription/create', {
+  const createRequest = () => f.call('/api/restaurant/subscription/create', {
     method: 'POST', headers: { ...admin, 'Content-Type': 'application/json' }, body: JSON.stringify({ plan: 'monthly' }),
   });
-  assert.equal(create.status, 201);
+  const [createOne, createTwo] = await Promise.all([createRequest(), createRequest()]);
+  assert.deepEqual([createOne.status, createTwo.status].sort((a, b) => a - b), [201, 409],
+    'concurrent checkout requests must not create two billable subscriptions');
+  const create = createOne.status === 201 ? createOne : createTwo;
   const createBody = await create.json() as { subscriptionId: string; firstMonthInr: number; recurringInr: number; keyId: string };
   assert.equal(createBody.subscriptionId, subscriptionId);
   assert.equal(createBody.firstMonthInr, 199);
