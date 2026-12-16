@@ -945,8 +945,28 @@ test('D1 JSON mutations preserve concurrent updates and refuse malformed state',
 
 test('Razorpay subscription lifecycle provisions a key only after a signed activation webhook', async (t) => {
   const f = fixture(t, [sample('dal-image', { universalName: 'dal', preview480Key: 'food-assets/dal-image/v1/preview-480.webp' })]);
+  f.objects.set('food-assets/dal-image/v1/480.webp', Uint8Array.from(fakeWebp));
   const originalFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = originalFetch; });
+  const originalCachesDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'caches');
+  const cachedResponses = new Map<string, Response>();
+  Object.defineProperty(globalThis, 'caches', {
+    configurable: true,
+    value: {
+      default: {
+        async match(request: Request) {
+          return cachedResponses.get(request.url)?.clone() ?? undefined;
+        },
+        async put(request: Request, response: Response) {
+          cachedResponses.set(request.url, response.clone());
+        },
+      },
+    },
+  });
+  t.after(() => {
+    if (originalCachesDescriptor) Object.defineProperty(globalThis, 'caches', originalCachesDescriptor);
+    else Reflect.deleteProperty(globalThis, 'caches');
+  });
   const planId = 'plan_fixture99';
   const subscriptionId = 'sub_fixture99';
   const cycleStart = Math.floor(Date.now() / 1000) - 60;
@@ -1070,6 +1090,28 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   assert.equal(lookupBody.assets.length, 1);
   assert.equal(lookupBody.assets[0].id, 'dal-image');
   assert.match(lookupBody.assets[0].imageUrl, /\/api\/v1\/assets\/dal-image\/480\.webp\?/u);
+  const signedUrl = new URL(lookupBody.assets[0].imageUrl);
+  assert.ok(Number(signedUrl.searchParams.get('exp')) - Math.floor(Date.now() / 1000) <= 3_600,
+    'customer menu URLs have a one-hour bounded lifetime');
+
+  const waitUntilTasks: Promise<unknown>[] = [];
+  const workerContext = { waitUntil(promise: Promise<unknown>) { waitUntilTasks.push(promise); } } as ExecutionContext;
+  const deliveredImage = await worker.fetch(
+    new Request(signedUrl),
+    f.env as Parameters<typeof worker.fetch>[1],
+    workerContext,
+  );
+  assert.equal(deliveredImage.status, 200, 'the signed URL works when a site suppresses Referer');
+  assert.equal(deliveredImage.headers.get('Content-Type'), 'image/webp');
+  assert.equal(deliveredImage.headers.get('Cache-Control'), 'private, max-age=60');
+  await Promise.all(waitUntilTasks);
+
+  const wrongDomainImage = await worker.fetch(
+    new Request(signedUrl, { headers: { Referer: 'https://attacker.example/menu' } }),
+    f.env as Parameters<typeof worker.fetch>[1],
+    workerContext,
+  );
+  assert.equal(wrongDomainImage.status, 403, 'a supplied foreign referrer is rejected');
 
   const liveModeRequest = await worker.fetch(new Request(origin + '/api/v1/library?q=dal', {
     headers: {
@@ -1090,7 +1132,8 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
     domains: { hostname: string; verified_at: string | null }[];
   };
   assert.equal(billingBody.subscriptionActive, true);
-  assert.equal(billingBody.usage.apiRequestsUsed, 1);
+  assert.equal(billingBody.usage.apiRequestsUsed, 2,
+    'both the catalog lookup and successful image delivery count toward monthly usage');
   assert.equal(billingBody.usage.monthlyApiLimit, 5_000);
   assert.equal(billingBody.apiKey.prefix, keyBody.keyPrefix);
   assert.equal(billingBody.domains[0].hostname, 'menu.example.com');
@@ -1127,9 +1170,9 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   }), f.env as Parameters<typeof worker.fetch>[1], {} as ExecutionContext);
   assert.equal(oldImageRequest.status, 401, 'a previously issued image URL stops working when its API key is rotated');
 
-  await f.db.prepare('UPDATE acropin_subscriptions SET monthly_requests_limit = 2 WHERE razorpay_subscription_id = ?')
+  await f.db.prepare('UPDATE acropin_subscriptions SET monthly_requests_limit = 4 WHERE razorpay_subscription_id = ?')
     .bind(subscriptionId).run();
-  await f.db.prepare('UPDATE api_keys SET monthly_requests_limit = 2 WHERE owner_id = ? AND revoked_at IS NULL')
+  await f.db.prepare('UPDATE api_keys SET monthly_requests_limit = 4 WHERE owner_id = ? AND revoked_at IS NULL')
     .bind('admin_owner').run();
   const authorizedLookup = () => worker.fetch(new Request(origin + '/api/v1/library?q=dal', {
     headers: {
@@ -1139,13 +1182,15 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
     },
   }), f.env as Parameters<typeof worker.fetch>[1], {} as ExecutionContext);
   const quotaSecond = await authorizedLookup();
-  assert.equal(quotaSecond.status, 200, 'the second call reaches the test monthly allowance');
+  assert.equal(quotaSecond.status, 200, 'a request within the remaining monthly allowance is accepted');
   const quotaThird = await authorizedLookup();
-  assert.equal(quotaThird.status, 429, 'the next call is rejected after the monthly allowance is exhausted');
-  assert.equal((await quotaThird.json() as { code: string }).code, 'MONTHLY_QUOTA_REACHED');
+  assert.equal(quotaThird.status, 200, 'the final monthly request is accepted');
+  const quotaFourth = await authorizedLookup();
+  assert.equal(quotaFourth.status, 429, 'the next request is rejected after the monthly allowance is exhausted');
+  assert.equal((await quotaFourth.json() as { code: string }).code, 'MONTHLY_QUOTA_REACHED');
   const usageAfterLimit = await f.db.prepare('SELECT api_request_count FROM customer_usage WHERE owner_id = ? AND razorpay_mode = ? AND period_start = ?')
     .bind('admin_owner', 'test', cycleStart).first<{ api_request_count: number }>();
-  assert.equal(usageAfterLimit?.api_request_count, 2, 'rejected requests do not increment monthly usage');
+  assert.equal(usageAfterLimit?.api_request_count, 4, 'rejected requests do not increment monthly usage');
 
   await f.db.prepare('UPDATE acropin_subscriptions SET status = ? WHERE razorpay_subscription_id = ?')
     .bind('halted', subscriptionId).run();
