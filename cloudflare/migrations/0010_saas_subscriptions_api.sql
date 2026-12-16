@@ -61,13 +61,14 @@ CREATE TABLE acropin_razorpay_webhook_events (
 
 CREATE TABLE customer_usage (
   owner_id TEXT NOT NULL,
+  razorpay_mode TEXT NOT NULL DEFAULT 'test' CHECK(razorpay_mode IN ('test', 'live')),
   subscription_id TEXT NOT NULL,
   period_start INTEGER NOT NULL,
   period_end INTEGER NOT NULL,
   api_request_count INTEGER NOT NULL DEFAULT 0,
   custom_image_upload_count INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL,
-  PRIMARY KEY(owner_id, period_start)
+  PRIMARY KEY(owner_id, razorpay_mode, period_start)
 );
 
 CREATE TABLE customer_domains (
