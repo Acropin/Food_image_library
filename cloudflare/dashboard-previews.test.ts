@@ -870,6 +870,9 @@ test('subscribed restaurant uploads can stay privately customer-owned without gr
   }, settings);
   assert.equal(sameCustomerDuplicate.status, 409,
     'one customer cannot accidentally create two active private images for the same dish');
+  assert.equal(await f.db.prepare('SELECT custom_image_upload_count FROM customer_usage WHERE owner_id = ?')
+    .bind(customer.id).first('custom_image_upload_count'), 1,
+    'a duplicate dish rejection refunds its reserved monthly image-upload slot');
 
   const secondCustomerUpload = await f.call('/api/images/upload', {
     method: 'POST', headers: sessionHeader(secondCustomer.id), body: await makeForm('#d2a66d')(),
@@ -1146,6 +1149,22 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   assert.equal(billingBody.apiKey.prefix, keyBody.keyPrefix);
   assert.equal(billingBody.domains[0].hostname, 'menu.example.com');
   assert.ok(billingBody.domains[0].verified_at);
+
+  // The two successful calls above have consumed the full adjusted fixture quota.
+  await f.db.prepare('UPDATE acropin_subscriptions SET monthly_requests_limit = 2 WHERE razorpay_subscription_id = ?')
+    .bind(subscriptionId).run();
+  const overQuota = await worker.fetch(new Request(origin + '/api/v1/library?q=dal', {
+    headers: {
+      Authorization: 'Bearer ' + keyBody.apiKey,
+      'X-Acropin-Domain': 'menu.example.com',
+      Origin: 'https://menu.example.com',
+    },
+  }), f.env as Parameters<typeof worker.fetch>[1], {} as ExecutionContext);
+  assert.equal(overQuota.status, 429);
+  assert.equal((await overQuota.json() as { code: string }).code, 'MONTHLY_QUOTA_REACHED');
+  assert.equal(await f.db.prepare('SELECT api_request_count FROM customer_usage WHERE owner_id = ? AND razorpay_mode = ?')
+    .bind('admin_owner', 'test').first('api_request_count'), 2,
+    'a request rejected by the monthly quota does not increase billed usage');
 
   const firstKeyId = await f.db.prepare('SELECT id FROM api_keys WHERE key_hash = ?')
     .bind(createHash('sha256').update(keyBody.apiKey).digest('hex'))
