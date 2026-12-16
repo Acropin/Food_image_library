@@ -447,7 +447,10 @@ async function handleSignedDashboardAsset(request: Request, env: Env, url: URL, 
         'X-Content-Type-Options': 'nosniff',
         'X-Acropin-Watermarked': '0',
         'Cross-Origin-Resource-Policy': 'cross-origin',
-        'Cache-Control': 'private, no-store',
+        // This response is stored only in the Worker Cache under a synthetic
+        // asset-version key after authentication; the customer-facing response
+        // below is always rewritten to private, short-lived caching.
+        'Cache-Control': 'public, max-age=3600',
         ...(allowedDomain ? { 'Access-Control-Allow-Origin': `https://${allowedDomain}`, Vary: 'Origin' } : {}),
       },
     });
