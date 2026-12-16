@@ -778,8 +778,8 @@ test('Razorpay checkout verifies the provider order and captured payment and is 
     created_at TEXT NOT NULL, revoked_at TEXT, subscription_expires_at INTEGER
   )`).run();
 
-  const orderId = 'order_test_123';
-  const paymentId = 'pay_test_123';
+  const orderId = 'order_test123';
+  const paymentId = 'pay_test123';
   const secret = 'fixture-razorpay-secret';
   const env = { ...f.env, RAZORPAY_KEY_ID: 'rzp_test_fixture', RAZORPAY_KEY_SECRET: secret };
   let order: Record<string, unknown> = {
@@ -837,8 +837,8 @@ test('Razorpay checkout rejects client plan tampering, wrong owner and non-captu
   )`).run();
 
   const secret = 'fixture-razorpay-secret';
-  const orderId = 'order_invalid_456';
-  const paymentId = 'pay_invalid_456';
+  const orderId = 'order_invalid456';
+  const paymentId = 'pay_invalid456';
   const env = { ...f.env, RAZORPAY_KEY_ID: 'rzp_test_fixture', RAZORPAY_KEY_SECRET: secret };
   let order: Record<string, unknown> = {
     id: orderId, amount: 199_900, amount_paid: 199_900, amount_due: 0,
@@ -890,8 +890,8 @@ test('Razorpay payment.captured webhook fetches provider records before provisio
 
   const secret = 'fixture-razorpay-secret';
   const webhookSecret = 'fixture-webhook-secret';
-  const orderId = 'order_hook_789';
-  const paymentId = 'pay_hook_789';
+  const orderId = 'order_hook789';
+  const paymentId = 'pay_hook789';
   const env = {
     ...f.env,
     RAZORPAY_KEY_ID: 'rzp_test_fixture',
