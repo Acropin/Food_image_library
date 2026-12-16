@@ -770,6 +770,191 @@ test('D1 JSON mutations preserve concurrent updates and refuse malformed state',
   await assert.rejects(mutateKvJson(db, 'test/corrupt', [], (current) => ({ value: current, result: true })), /malformed JSON/);
 });
 
+test('Razorpay checkout verifies the provider order and captured payment and is idempotent', async (t) => {
+  const f = fixture(t);
+  await f.db.prepare(`CREATE TABLE api_keys (
+    id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, label TEXT NOT NULL,
+    requests_per_minute INTEGER NOT NULL, requests_per_day INTEGER NOT NULL,
+    created_at TEXT NOT NULL, revoked_at TEXT, subscription_expires_at INTEGER
+  )`).run();
+
+  const orderId = 'order_test123';
+  const paymentId = 'pay_test123';
+  const secret = 'fixture-razorpay-secret';
+  const env = { ...f.env, RAZORPAY_KEY_ID: 'rzp_test_fixture', RAZORPAY_KEY_SECRET: secret };
+  let order: Record<string, unknown> = {
+    id: orderId, amount: 199_900, amount_paid: 199_900, amount_due: 0,
+    currency: 'INR', status: 'paid', notes: { ownerId: 'admin_owner', plan: 'yearly' },
+  };
+  let payment: Record<string, unknown> = {
+    id: paymentId, order_id: orderId, amount: 199_900, currency: 'INR',
+    status: 'captured', captured: true, amount_refunded: 0, refund_status: null,
+  };
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith('/orders/' + orderId)) return new Response(JSON.stringify(order), { status: 200 });
+    if (url.endsWith('/payments/' + paymentId)) return new Response(JSON.stringify(payment), { status: 200 });
+    return new Response('{}', { status: 404 });
+  };
+
+  const signature = createHmac('sha256', secret).update(`${orderId}|${paymentId}`).digest('hex');
+  const verify = (plan = 'yearly') => f.call('/api/restaurant/checkout/verify', {
+    method: 'POST',
+    headers: { ...admin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      razorpay_order_id: orderId,
+      razorpay_payment_id: paymentId,
+      razorpay_signature: signature,
+      plan,
+    }),
+  }, env);
+
+  const first = await verify();
+  assert.equal(first.status, 200);
+  const firstBody = await first.json() as { verified: boolean; apiKey: string; billing: { lastPaymentId: string; plan: string } };
+  assert.equal(firstBody.verified, true);
+  assert.match(firstBody.apiKey, /^acropin_live_/u);
+  assert.equal(firstBody.billing.lastPaymentId, paymentId);
+  assert.equal(firstBody.billing.plan, 'yearly');
+
+  const replay = await verify();
+  assert.equal(replay.status, 200);
+  assert.deepEqual(await replay.json(), { verified: true, alreadyProcessed: true });
+  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM api_keys').first('n'), 1);
+  const receipt = await f.db.prepare('SELECT value_json FROM app_kv WHERE key = ?')
+    .bind('razorpay-payment:' + paymentId).first<{ value_json: string }>();
+  assert.equal(JSON.parse(receipt!.value_json).status, 'completed');
+});
+
+test('Razorpay checkout rejects client plan tampering, wrong owner and non-captured or underpaid orders', async (t) => {
+  const f = fixture(t);
+  await f.db.prepare(`CREATE TABLE api_keys (
+    id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, label TEXT NOT NULL,
+    requests_per_minute INTEGER NOT NULL, requests_per_day INTEGER NOT NULL,
+    created_at TEXT NOT NULL, revoked_at TEXT, subscription_expires_at INTEGER
+  )`).run();
+
+  const secret = 'fixture-razorpay-secret';
+  const orderId = 'order_invalid456';
+  const paymentId = 'pay_invalid456';
+  const env = { ...f.env, RAZORPAY_KEY_ID: 'rzp_test_fixture', RAZORPAY_KEY_SECRET: secret };
+  let order: Record<string, unknown> = {
+    id: orderId, amount: 199_900, amount_paid: 199_900, amount_due: 0,
+    currency: 'INR', status: 'paid', notes: { ownerId: 'some_other_owner', plan: 'yearly' },
+  };
+  let payment: Record<string, unknown> = {
+    id: paymentId, order_id: orderId, amount: 199_900, currency: 'INR',
+    status: 'captured', captured: true, amount_refunded: 0, refund_status: null,
+  };
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith('/orders/' + orderId)) return new Response(JSON.stringify(order), { status: 200 });
+    if (url.endsWith('/payments/' + paymentId)) return new Response(JSON.stringify(payment), { status: 200 });
+    return new Response('{}', { status: 404 });
+  };
+
+  const signature = createHmac('sha256', secret).update(`${orderId}|${paymentId}`).digest('hex');
+  const verify = (plan = 'yearly') => f.call('/api/restaurant/checkout/verify', {
+    method: 'POST',
+    headers: { ...admin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: signature, plan }),
+  }, env);
+
+  // A valid signature cannot transfer a different owner's payment to this account.
+  assert.equal((await verify()).status, 403);
+  // The plan in the provider-owned order notes is authoritative, not the browser.
+  order = { ...order, notes: { ownerId: 'admin_owner', plan: 'yearly' } };
+  assert.equal((await verify('monthly')).status, 403);
+  // An authorized-but-not-captured payment is not a paid subscription.
+  payment = { ...payment, status: 'authorized', captured: false };
+  assert.equal((await verify()).status, 403);
+  // An order with a short payment must not grant the full plan.
+  order = { ...order, amount_paid: 19_900, amount_due: 180_000 };
+  payment = { ...payment, status: 'captured', captured: true, amount: 19_900 };
+  assert.equal((await verify()).status, 403);
+  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM api_keys').first('n'), 0);
+  assert.equal(await f.db.prepare("SELECT count(*) AS n FROM app_kv WHERE key LIKE 'razorpay-payment:%'").first('n'), 0);
+});
+
+test('Razorpay payment.captured webhook fetches provider records before provisioning and ignores duplicates', async (t) => {
+  const f = fixture(t);
+  await f.db.prepare(`CREATE TABLE api_keys (
+    id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, label TEXT NOT NULL,
+    requests_per_minute INTEGER NOT NULL, requests_per_day INTEGER NOT NULL,
+    created_at TEXT NOT NULL, revoked_at TEXT, subscription_expires_at INTEGER
+  )`).run();
+
+  const secret = 'fixture-razorpay-secret';
+  const webhookSecret = 'fixture-webhook-secret';
+  const orderId = 'order_hook789';
+  const paymentId = 'pay_hook789';
+  const env = {
+    ...f.env,
+    RAZORPAY_KEY_ID: 'rzp_test_fixture',
+    RAZORPAY_KEY_SECRET: secret,
+    RAZORPAY_WEBHOOK_SECRET: webhookSecret,
+  };
+  const order = {
+    id: orderId, amount: 19_900, amount_paid: 19_900, amount_due: 0,
+    currency: 'INR', status: 'paid', notes: { ownerId: 'admin_owner', plan: 'monthly' },
+  };
+  const payment = {
+    id: paymentId, order_id: orderId, amount: 19_900, currency: 'INR',
+    status: 'captured', captured: true, amount_refunded: 0, refund_status: null,
+  };
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith('/orders/' + orderId)) return new Response(JSON.stringify(order), { status: 200 });
+    if (url.endsWith('/payments/' + paymentId)) return new Response(JSON.stringify(payment), { status: 200 });
+    return new Response('{}', { status: 404 });
+  };
+
+  const raw = JSON.stringify({ event: 'payment.captured', payload: { payment: { entity: { id: paymentId, order_id: orderId } } } });
+  const signature = createHmac('sha256', webhookSecret).update(raw).digest('hex');
+  const webhook = () => f.call('/api/webhooks/razorpay', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Razorpay-Signature': signature },
+    body: raw,
+  }, env);
+
+  const first = await webhook();
+  assert.equal(first.status, 200);
+  assert.deepEqual(await first.json(), { received: true, verified: true, awaitingCheckoutVerification: true });
+  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM api_keys').first('n'), 0,
+    'the webhook must not issue a one-time plaintext API key that the customer cannot receive');
+
+  const replay = await webhook();
+  assert.equal(replay.status, 200);
+  assert.deepEqual(await replay.json(), { received: true, verified: true, awaitingCheckoutVerification: true });
+
+  const paymentSignature = createHmac('sha256', secret).update(`${orderId}|${paymentId}`).digest('hex');
+  const checkout = await f.call('/api/restaurant/checkout/verify', {
+    method: 'POST',
+    headers: { ...admin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      razorpay_order_id: orderId,
+      razorpay_payment_id: paymentId,
+      razorpay_signature: paymentSignature,
+      plan: 'monthly',
+    }),
+  }, env);
+  assert.equal(checkout.status, 200);
+  const checkoutBody = await checkout.json() as { apiKey: string; verified: boolean };
+  assert.equal(checkoutBody.verified, true);
+  assert.match(checkoutBody.apiKey, /^acropin_live_/u);
+  assert.equal(await f.db.prepare('SELECT count(*) AS n FROM api_keys').first('n'), 1);
+
+  const completedWebhook = await webhook();
+  assert.equal(completedWebhook.status, 200);
+  assert.deepEqual(await completedWebhook.json(), { received: true, alreadyProcessed: true });
+});
+
 test('concurrent dataset target additions do not overwrite one another or create duplicate slugs', async (t) => {
   const f = fixture(t);
   const add = (name: string) => f.call('/api/dataset/targets/add', {
