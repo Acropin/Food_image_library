@@ -82,6 +82,24 @@ CREATE TABLE customer_domains (
 );
 CREATE INDEX customer_domains_owner ON customer_domains(owner_id, verified_at);
 
+-- Private customer dishes are unique per restaurant, not across the shared library.
+CREATE TABLE customer_dish_claims (
+  owner_id TEXT NOT NULL,
+  universal_name TEXT NOT NULL,
+  asset_id TEXT NOT NULL,
+  lease_expires_at INTEGER,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(owner_id, universal_name)
+);
+CREATE INDEX customer_dish_claim_asset ON customer_dish_claims(asset_id);
+
+INSERT OR IGNORE INTO customer_dish_claims(owner_id, universal_name, asset_id, lease_expires_at, updated_at)
+SELECT json_extract(data, '$.contributorId'), universal_name, id, NULL, updated_at
+FROM dashboard_assets
+WHERE deleting = 0
+  AND visibility = 'private'
+  AND json_extract(data, '$.contributorId') LIKE 'google_%'
+  AND status IN ('pending_review', 'approved', 'revoked');
 
 -- Serialize API-key creation/rotation per customer so concurrent requests
 -- cannot revoke a key another response has just returned.
