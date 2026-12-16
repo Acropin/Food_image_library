@@ -11,6 +11,9 @@ ALTER TABLE acropin_subscription_payments
 ALTER TABLE acropin_subscription_payments
   ADD COLUMN refund_status TEXT CHECK (refund_status IS NULL OR refund_status IN ('partial', 'full'));
 
+ALTER TABLE customer_usage
+  ADD COLUMN image_delivery_count INTEGER NOT NULL DEFAULT 0 CHECK (image_delivery_count >= 0);
+
 CREATE TABLE acropin_subscription_refunds (
   razorpay_refund_id TEXT PRIMARY KEY,
   razorpay_payment_id TEXT NOT NULL,
