@@ -546,10 +546,47 @@ function isAllowedContributorRequest(request: Request, pathname: string): boolea
   return false;
 }
 
+function isAllowedCustomerRequest(request: Request, pathname: string): boolean {
+  const method = request.method.toUpperCase();
+  if (method === 'GET' && [
+    '/api/restaurant/billing',
+    '/api/restaurant/domains',
+    '/api/images/catalog',
+    '/api/dataset/targets',
+    '/api/menu-tasks',
+    '/api/canonical-dishes',
+  ].includes(pathname)) return true;
+
+  if (method === 'POST' && [
+    '/api/restaurant/subscription/create',
+    '/api/restaurant/subscription/verify',
+    '/api/restaurant/subscription/cancel',
+    '/api/restaurant/subscription/resume',
+    '/api/restaurant/api-key',
+    '/api/restaurant/domains',
+    '/api/images/upload',
+    '/api/images/process-url',
+  ].includes(pathname)) return true;
+
+  if (method === 'POST' && /^\\/api\\/restaurant\\/domains\\/[^/]+\\/verify$/u.test(pathname)) return true;
+  if (method === 'DELETE' && /^\\/api\\/restaurant\\/domains\\/[^/]+$/u.test(pathname)) return true;
+  return false;
+}
+
 async function resolveAccess(request: Request, env: DashboardEnv): Promise<{ role: 'admin' } | { role: 'contributor'; profile: ContributorProfile } | Response> {
   const profile = await getSessionContributor(request, env);
   if (isLibraryOwner(profile)) return { role: 'admin' };
   const pathname = new URL(request.url).pathname;
+  // Google OAuth is the SaaS customer identity path. Legacy Google profiles
+  // without an accountType are also treated as customers; GitHub OAuth is the
+  // contributor path. Customer uploads are still available through their own
+  // narrow route allowlist and remain subscription/owner scoped below.
+  const customerAccount = Boolean(profile?.id.startsWith('google_') &&
+    profile.accountType !== 'contributor');
+  if (profile?.accessStatus === 'active' && customerAccount) {
+    if (isAllowedCustomerRequest(request, pathname)) return { role: 'contributor', profile };
+    return json({ error: 'Customer accounts cannot access contributor or library administration routes.' }, 403);
+  }
   if (profile?.accessStatus === 'active' && isAllowedContributorRequest(request, pathname)) {
     return { role: 'contributor', profile };
   }
