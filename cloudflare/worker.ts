@@ -489,7 +489,7 @@ async function handleDashboardLibraryLookup(
   let lookupRequest = request;
   if (url.pathname === '/api/v1/catalog' || url.pathname.startsWith('/api/v1/catalog/')) {
     const target = new URL(url);
-    const suffix = target.pathname.slice('/api/v1/catalog'.length).replace(/^\\/+|\\/+$/gu, '');
+    const suffix = target.pathname.slice('/api/v1/catalog'.length).replace(/^\/+|\/+$/gu, '');
     target.pathname = '/api/v1/library';
     if (suffix) {
       let slug = '';
