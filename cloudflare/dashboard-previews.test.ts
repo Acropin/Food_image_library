@@ -1086,7 +1086,8 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   });
   assert.equal(issued.status, 201);
   const keyBody = await issued.json() as { apiKey: string; keyPrefix: string; monthlyRequestsLimit: number };
-  assert.match(keyBody.apiKey, /^acropin_live_/u);
+  assert.match(keyBody.apiKey, /^acropin_test_/u,
+    'Test Mode API keys must be visibly distinct from production keys');
   assert.equal(keyBody.monthlyRequestsLimit, 5_000);
   assert.ok(keyBody.keyPrefix.endsWith('...'));
 
