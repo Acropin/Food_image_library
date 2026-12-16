@@ -1584,6 +1584,13 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const domains = await env.DB.prepare(`SELECT id, hostname, verification_token, verified_at, created_at
       FROM customer_domains WHERE owner_id = ? ORDER BY created_at DESC`)
       .bind(ownerId).all();
+    const payments = subscription
+      ? await env.DB.prepare(`SELECT razorpay_payment_id, amount_paise, currency, status, paid_at, created_at
+          FROM acropin_subscription_payments
+          WHERE owner_id = ? AND razorpay_subscription_id = ?
+          ORDER BY COALESCE(paid_at, 0) DESC, created_at DESC LIMIT 12`)
+          .bind(ownerId, subscription.razorpay_subscription_id).all()
+      : { results: [] };
     return json({
       razorpayConfigured: Boolean(env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET),
       pricing: {
@@ -1606,6 +1613,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         createdAt: apiKey.created_at,
       } : null,
       domains: domains.results ?? [],
+      payments: payments.results ?? [],
     }, 200, { 'Cache-Control': 'private, no-store' });
   }
 
