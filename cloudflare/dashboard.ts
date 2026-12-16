@@ -1231,7 +1231,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
             env.FOOD_ASSETS.delete(storageKey),
             env.FOOD_ASSETS.delete(preview480Key),
             releaseUploadReservation(env.DB, subject, reservationDay),
-            releaseDishClaim(env.DB, naming.universalName, assetId),
+            releaseDishReservation(),
             ...(customerUsageReserved && customerSubscription
               ? [releaseCustomerImageUpload(env.DB, customerSubscription)]
               : []),
