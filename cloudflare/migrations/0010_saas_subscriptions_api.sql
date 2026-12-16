@@ -13,6 +13,7 @@ CREATE TABLE acropin_subscriptions (
   owner_id TEXT NOT NULL,
   razorpay_subscription_id TEXT NOT NULL UNIQUE,
   razorpay_plan_id TEXT NOT NULL,
+  razorpay_mode TEXT NOT NULL DEFAULT 'test' CHECK(razorpay_mode IN ('test', 'live')),
   status TEXT NOT NULL CHECK(status IN (
     'created', 'authenticated', 'active', 'pending', 'halted',
     'paused', 'resumed', 'cancelled', 'completed', 'expired'
@@ -34,7 +35,7 @@ CREATE TABLE acropin_subscriptions (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
-CREATE INDEX acropin_subscriptions_owner ON acropin_subscriptions(owner_id, status, updated_at);
+CREATE INDEX acropin_subscriptions_owner ON acropin_subscriptions(owner_id, razorpay_mode, status, updated_at);
 CREATE INDEX acropin_subscriptions_status ON acropin_subscriptions(status, current_end);
 
 CREATE TABLE acropin_subscription_payments (
