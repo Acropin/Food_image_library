@@ -1457,6 +1457,30 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     | { status: 'busy' }
     | { status: 'conflict' };
 
+  async function recordVerifiedRazorpayPayment(db: D1Database, paymentId: string, ownerId: string, plan: PaidPlan) {
+    const key = `razorpay-payment:${paymentId}`;
+    const now = Date.now();
+    const valueJson = JSON.stringify({ ownerId, plan, status: 'verified', verifiedAt: now });
+    const inserted = await db.prepare('INSERT OR IGNORE INTO app_kv (key, value_json, updated_at) VALUES (?, ?, ?)')
+      .bind(key, valueJson, new Date(now).toISOString()).run();
+    if (inserted.meta.changes === 1) return 'recorded' as const;
+
+    const row = await db.prepare('SELECT value_json FROM app_kv WHERE key = ? LIMIT 1')
+      .bind(key).first<{ value_json: string }>();
+    if (!row) return 'busy' as const;
+    let existing: { ownerId?: string; plan?: string; status?: string };
+    try {
+      existing = JSON.parse(row.value_json) as typeof existing;
+    } catch {
+      throw new Error('Stored Razorpay payment receipt is malformed.');
+    }
+    if (existing.ownerId !== ownerId || existing.plan !== plan) return 'conflict' as const;
+    if (existing.status === 'completed') return 'completed' as const;
+    if (existing.status === 'processing') return 'processing' as const;
+    if (existing.status === 'verified') return 'already-verified' as const;
+    return 'conflict' as const;
+  }
+
   async function claimRazorpayPayment(
     db: D1Database,
     paymentId: string,
@@ -1484,8 +1508,11 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     }
     if (existing.ownerId !== ownerId || existing.plan !== plan) return { status: 'conflict' };
     if (existing.status === 'completed') return { status: 'completed' };
-    if (existing.status !== 'processing' || !Number.isFinite(existing.claimedAt)) return { status: 'conflict' };
-    if (now - Number(existing.claimedAt) < 10 * 60_000) return { status: 'busy' };
+    if (existing.status === 'processing' &&
+        (!Number.isFinite(existing.claimedAt) || now - Number(existing.claimedAt) < 10 * 60_000)) {
+      return { status: 'busy' };
+    }
+    if (existing.status !== 'verified' && existing.status !== 'processing') return { status: 'conflict' };
 
     const reclaimed = await db.prepare('UPDATE app_kv SET value_json = ?, updated_at = ? WHERE key = ? AND value_json = ?')
       .bind(valueJson, updatedAt, key, existingRow.value_json).run();
@@ -1748,18 +1775,14 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       verifiedPayment = await verifyRazorpayPayment(env, orderId, paymentId, ownerId);
       if (!verifiedPayment.valid) return json({ error: 'Razorpay order or captured payment does not match.' }, 400);
 
-      const claim = await claimRazorpayPayment(env.DB, paymentId, ownerId, verifiedPayment.plan);
-      if (claim.status === 'completed') return json({ received: true, alreadyProcessed: true });
-      if (claim.status === 'busy') return json({ error: 'Payment is already being processed.' }, 409);
-      if (claim.status === 'conflict') return json({ error: 'Payment receipt conflicts with an existing owner or plan.' }, 409);
-
-      try {
-        await issueOrUpgradeOwnerKey(ownerId, `restaurant:${ownerId}`, verifiedPayment.plan, paymentId, false);
-        await completeRazorpayPayment(env.DB, claim);
-      } catch (error) {
-        await releaseRazorpayPayment(env.DB, claim).catch(() => undefined);
-        throw error;
-      }
+      // The webhook records the provider-verified payment but does not provision
+      // the one-time API key. The signed-in checkout verification request issues
+      // the key and returns its plaintext value to the customer.
+      const recorded = await recordVerifiedRazorpayPayment(env.DB, paymentId, ownerId, verifiedPayment.plan);
+      if (recorded === 'conflict') return json({ error: 'Payment receipt conflicts with an existing owner or plan.' }, 409);
+      if (recorded === 'completed') return json({ received: true, alreadyProcessed: true });
+      if (recorded === 'processing') return json({ received: true, checkoutVerificationInProgress: true });
+      return json({ received: true, verified: true, awaitingCheckoutVerification: true });
     } catch (error) {
       console.error('Razorpay webhook verification failed:', error);
       return json({ error: 'Razorpay webhook processing failed. Provider retry is required.' }, 502);
