@@ -16,7 +16,27 @@ import { assetById, changeAssetStatus, listAssets, saveAsset, type DashboardAsse
 import { versionPath } from './dashboard-image-cache';
 
 const origin = 'https://food-img.example';
-const admin = { Authorization: 'Bearer fixture' };
+const OWNER_EMAIL = 'manish.rathaur.dev@gmail.com';
+const OWNER_SESSION_SECRET = 'fixture-google-owner-session-secret-32-bytes';
+const ownerProfile = {
+  id: 'google_fixture',
+  login: 'manish.rathaur.dev',
+  name: 'Library Owner',
+  email: OWNER_EMAIL,
+  avatarUrl: '',
+  profileUrl: '',
+  accessStatus: 'active',
+  contributionCount: 0,
+  createdAt: '2026-01-01T00:00:00.000Z',
+  updatedAt: '2026-01-01T00:00:00.000Z',
+  lastLoginAt: '2026-01-01T00:00:00.000Z',
+};
+function sessionHeader(id: string, secret = OWNER_SESSION_SECRET) {
+  const payload = Buffer.from(JSON.stringify({ id, exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url');
+  const signature = createHmac('sha256', secret).update(payload).digest('base64url');
+  return { Cookie: `acropin_github_session=${payload}.${signature}` };
+}
+const admin = sessionHeader(ownerProfile.id);
 const fakeWebp = Buffer.from('RIFF0000WEBPfixture');
 const sample = (id: string, partial: Partial<DashboardAsset> = {}) => ({
   id, dishName: 'Dal', storageKey: `food-assets/${id}/v1/480.webp`,
@@ -32,6 +52,11 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
     if (filename.startsWith('0005')) sqlite.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').run('app-data/catalog.json', JSON.stringify(seed), '');
     sqlite.exec(readFileSync(new URL('./migrations/' + filename, import.meta.url), 'utf8'));
   }
+  sqlite.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').run(
+    'app-data/contributors.json',
+    JSON.stringify([ownerProfile]),
+    new Date().toISOString()
+  );
   const db = { prepare(sql: string) {
     const statement = sqlite.prepare(sql);
     const bind = (...args: (string | number | null)[]) => ({
@@ -57,7 +82,7 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
     async delete(keys: string | string[]) { for (const key of [keys].flat()) objects.delete(key); },
   } as unknown as R2Bucket;
   const env = {
-    DB: db, FOOD_ASSETS: bucket, OWNER_API_KEY: 'fixture',
+    DB: db, FOOD_ASSETS: bucket, OWNER_API_KEY: 'fixture', GITHUB_SESSION_SECRET: OWNER_SESSION_SECRET,
     IMAGES: { input() { return { transform() { return { draw() { return { async output() {
       transforms++;
       return { image: () => new Blob(['legacy-watermarked']).stream() };
@@ -86,6 +111,38 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
   };
   return { db, env, entries, objects, call, transforms: () => transforms };
 }
+
+test('only the allowlisted verified Google email receives dashboard owner privileges', async (t) => {
+  const f = fixture(t);
+  const ownerStatus = await f.call('/api/auth/status', { headers: admin });
+  assert.equal(ownerStatus.status, 200);
+  assert.equal((await ownerStatus.json() as { administrator: boolean }).administrator, true);
+
+  await f.db.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?')
+    .bind(JSON.stringify([{ ...ownerProfile, accessStatus: 'blocked' }]), 'app-data/contributors.json').run();
+  const blockedOwnerStatus = await f.call('/api/auth/status', { headers: admin });
+  assert.equal((await blockedOwnerStatus.json() as { administrator: boolean }).administrator, true,
+    'the allowlisted owner cannot lose owner access through contributor block status');
+
+  const otherProfiles = [
+    ownerProfile,
+    {
+      ...ownerProfile, id: 'google_other', email: 'other@example.com', login: 'other',
+    },
+    {
+      ...ownerProfile, id: 'github_116822525', email: OWNER_EMAIL, githubId: '116822525', login: 'old-github-owner',
+    },
+  ];
+  await f.db.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?')
+    .bind(JSON.stringify(otherProfiles), 'app-data/contributors.json').run();
+
+  for (const id of ['google_other', 'github_116822525']) {
+    const status = await f.call('/api/auth/status', { headers: sessionHeader(id) });
+    assert.equal((await status.json() as { administrator: boolean }).administrator, false);
+    const queue = await f.call('/api/images/review-queue', { headers: sessionHeader(id) });
+    assert.equal(queue.status, 403);
+  }
+});
 
 test('Sharp honors size budgets and strips EXIF from both WebPs', async () => {
   const image = await sharp({ create: { width: 1500, height: 1000, channels: 3, background: '#a95f26' } })
@@ -157,6 +214,43 @@ test('processor failure and a bad byte budget write nothing; duplicate uploads r
   assert.equal((await send()).status, 409);
   assert.equal(f.objects.size, 2);
   assert.equal((await listAssets(f.db)).length, 1);
+});
+
+test('owner can approve and reject pending submissions through the review API', async (t) => {
+  const f = fixture(t, [
+    sample('approve-dal', { universalName: 'approve-dal', approvalStatus: 'pending_review' }),
+    sample('reject-samosa', { universalName: 'reject-samosa', approvalStatus: 'pending_review' }),
+  ]);
+  const decide = (id: string, body: object) => f.call(`/api/images/review-queue/${id}/decision`, {
+    method: 'POST',
+    headers: { ...admin, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  const approved = await decide('approve-dal', { decision: 'approve' });
+  assert.equal(approved.status, 200);
+  assert.equal((await assetById(f.db, 'approve-dal'))?.approvalStatus, 'approved');
+
+  const rejected = await decide('reject-samosa', { decision: 'reject', rejectionReason: 'Image does not match the dish.' });
+  assert.equal(rejected.status, 200);
+  const rejectedAsset = await assetById(f.db, 'reject-samosa');
+  assert.equal(rejectedAsset?.approvalStatus, 'rejected');
+  assert.equal(rejectedAsset?.rejectionReason, 'Image does not match the dish.');
+  const queue = await f.call('/api/images/review-queue', { headers: admin });
+  assert.deepEqual((await queue.json() as { pending: DashboardAsset[] }).pending, []);
+});
+
+test('approved image library shows one latest image per canonical dish slug', async (t) => {
+  const f = fixture(t, [
+    sample('rajma-old', { dishName: 'Rajma Masala', universalName: 'rajma-masala', updatedAt: '2026-12-01T00:00:00.000Z' }),
+    sample('rajma-new', { dishName: 'Rajma Masala', universalName: 'rajma-masala', updatedAt: '2026-12-15T00:00:00.000Z' }),
+    sample('dal-fry', { dishName: 'Dal Fry', universalName: 'dal-fry', updatedAt: '2026-12-14T00:00:00.000Z' }),
+  ]);
+  const response = await f.call('/api/images/catalog?status=approved', { headers: admin });
+  assert.equal(response.status, 200);
+  const body = await response.json() as { count: number; assets: DashboardAsset[] };
+  assert.equal(body.count, 2);
+  assert.deepEqual(body.assets.map((asset) => asset.id), ['rajma-new', 'dal-fry']);
 });
 
 test('legacy migration retains duplicate IDs and keys, and concurrent review decisions persist', async (t) => {
@@ -280,8 +374,10 @@ test('contributors see watermarked previews of other uploads and cannot preview 
   f.objects.set(asset.preview480Key!, Buffer.from('preview'));
   const secret = 'local-test-only';
   const settings = { ...f.env, CONTRIBUTOR_SESSION_SECRET: secret };
-  const save = (key: string, value: object) => f.db.prepare('INSERT INTO app_kv VALUES (?, ?, ?)')
-    .bind('app-data/' + key + '.json', JSON.stringify(value), '').run();
+  const save = (key: string, value: object) => f.db.prepare(
+    `INSERT INTO app_kv VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+  ).bind('app-data/' + key + '.json', JSON.stringify(value), '').run();
   await save('contributors', ['uploader', 'reader'].map((id) => ({ id, accessStatus: 'active' })));
   await save('restaurants', [{ id: 'venue', restaurantId: 'venue', ownerId: 'uploader', items: [] }]);
   const auth = (id: string) => {
@@ -336,7 +432,7 @@ test('library search and batch require a key and return only public approved pre
     { ...photo, id: 'rejected', approvalStatus: 'rejected' }, { ...photo, id: 'pending', approvalStatus: 'pending_review' },
     { ...photo, id: 'credit', requiredAttribution: 'credit' }]);
   const call = (suffix: string, options: RequestInit = {}) => worker.fetch(
-    new Request(origin + '/api/v1/library' + suffix, { headers: admin, ...options }),
+    new Request(origin + '/api/v1/library' + suffix, { headers: { Authorization: 'Bearer fixture' }, ...options }),
     f.env as Parameters<typeof worker.fetch>[1], {} as ExecutionContext);
   assert.equal((await call('', { headers: {} })).status, 401);
   assert.equal((await call('?format=jpeg')).status, 400);
@@ -368,8 +464,8 @@ test('GitHub and Google sessions submit photos at the size limit for review and 
   const f = fixture(t);
   const secret = 'test-session-signature-for-contributors';
   const ids = ['github_1', 'google_2'];
-  await f.db.prepare('INSERT INTO app_kv VALUES (?, ?, ?)')
-    .bind('app-data/contributors.json', JSON.stringify(ids.map(id => ({ id, login: id, accessStatus: 'active' }))), '').run();
+  await f.db.prepare('UPDATE app_kv SET value_json = ?, updated_at = ? WHERE key = ?')
+    .bind(JSON.stringify(ids.map(id => ({ id, login: id, accessStatus: 'active' }))), new Date().toISOString(), 'app-data/contributors.json').run();
   // A valid PNG with trailing padding exercises the exact 2.2 MB boundary without a large fixture in Git.
   for (const [index, id] of ids.entries()) {
     const png = await sharp({ create: { width: 800, height: 600, channels: 3, background: index ? 'red' : 'green' } }).png().toBuffer();

@@ -29,7 +29,7 @@ import { downloadDashboardImage, ImageInputError, MAX_UPLOAD_BYTES, readLimited 
 import { requestImageProcessing } from './dashboard-processor';
 
 import { assetById, changeAssetStatus, claimAssetDeletion, expiredAssets, findAsset, finishAssetDeletion,
-  listAssets, saveAsset, setAssetPreview } from './dashboard-assets';
+  listAssets, listAssetsByStatus, saveAsset, setAssetPreview } from './dashboard-assets';
 
 import { normalizeMenuInput } from '../src/lib/import/menu-input';
 import { menuPhotos } from './dashboard-assets';
@@ -68,7 +68,7 @@ const SESSION_COOKIE = 'acropin_github_session';
 const OAUTH_STATE_COOKIE = 'acropin_github_oauth_state';
 const GOOGLE_OAUTH_STATE_COOKIE = 'acropin_google_oauth_state';
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
-const DEFAULT_GITHUB_OWNER_ID = '116822525';
+const LIBRARY_OWNER_EMAIL = 'manish.rathaur.dev@gmail.com';
 
 const TARGETS_KV_KEY = 'app-data/dataset-targets.json';
 const RESTAURANTS_KV_KEY = 'app-data/restaurants.json';
@@ -115,23 +115,15 @@ function sessionSecret(env: DashboardEnv): string {
   return (env.CONTRIBUTOR_SESSION_SECRET || env.GITHUB_SESSION_SECRET || '').trim();
 }
 
-function adminToken(env: DashboardEnv): string {
-  return (env.ADMIN_API_TOKEN || env.OWNER_API_KEY || '').trim();
-}
-
 type StoredContributorProfile = ContributorProfile & { email?: string };
 
-function isGitHubOwner(profile: StoredContributorProfile | undefined, env: DashboardEnv): boolean {
-  if (!profile) return false;
-  if (profile.githubId) {
-    const ownerId = (env.GITHUB_OWNER_ID || DEFAULT_GITHUB_OWNER_ID).trim();
-    return Boolean(ownerId) && profile.githubId === ownerId;
-  }
-  if (profile.id.startsWith('google_') && profile.email) {
-    const ownerEmail = (env.GOOGLE_OWNER_EMAIL || '').trim().toLowerCase();
-    return Boolean(ownerEmail) && safeEqual(profile.email.trim().toLowerCase(), ownerEmail);
-  }
-  return false;
+function isLibraryOwner(profile: StoredContributorProfile | undefined): boolean {
+  return Boolean(
+    profile &&
+    profile.id.startsWith('google_') &&
+    profile.email &&
+    safeEqual(profile.email.trim().toLowerCase(), LIBRARY_OWNER_EMAIL)
+  );
 }
 
 function countUserContributions(profile: StoredContributorProfile, catalog: ImageAsset[]): number {
@@ -304,16 +296,14 @@ function redirectHtml(fallbackPath: string, cookies: string[] = []): Response {
   return new Response(null, { status: 302, headers });
 }
 
-function computeDatasetStatus(approved: ImageAsset[], pending: ImageAsset[]) {
-  const active = approved.filter((a) => a.approvalStatus === 'approved');
-  const vegCount = active.filter((a) => a.tags.includes('veg')).length;
-  const nonVegCount = active.filter((a) => a.tags.includes('non-veg')).length;
-  return {
-    totalApproved: active.length,
-    totalPending: pending.length,
-    vegCount,
-    nonVegCount,
-  };
+function uniqueAssetsByDish(assets: ImageAsset[]): ImageAsset[] {
+  const unique = new Map<string, ImageAsset>();
+  for (const asset of assets) {
+    const slug = asset.universalName?.trim().toLowerCase();
+    const key = slug || `asset:${asset.id}`;
+    if (!unique.has(key)) unique.set(key, asset);
+  }
+  return [...unique.values()];
 }
 
 function isAllowedContributorRequest(request: Request, pathname: string): boolean {
@@ -343,15 +333,8 @@ function isAllowedContributorRequest(request: Request, pathname: string): boolea
 }
 
 async function resolveAccess(request: Request, env: DashboardEnv): Promise<{ role: 'admin' } | { role: 'contributor'; profile: ContributorProfile } | Response> {
-  const expected = adminToken(env);
-  const supplied = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-  if (expected && safeEqual(supplied, expected)) {
-    return { role: 'admin' };
-  }
   const profile = await getSessionContributor(request, env);
-  if (isGitHubOwner(profile, env)) {
-    return { role: 'admin' };
-  }
+  if (isLibraryOwner(profile)) return { role: 'admin' };
   const pathname = new URL(request.url).pathname;
   if (profile?.accessStatus === 'active' && isAllowedContributorRequest(request, pathname)) {
     return { role: 'contributor', profile };
@@ -359,7 +342,10 @@ async function resolveAccess(request: Request, env: DashboardEnv): Promise<{ rol
   if (profile?.accessStatus === 'blocked') {
     return json({ error: 'Contributor access for this account is disabled. Contact the library owner.' }, 403);
   }
-  return json({ error: expected ? 'Sign in or enter the administrator access code.' : 'Admin access is not configured. Sign in to use contributor access.' }, expected ? 401 : 503);
+  if (profile) {
+    return json({ error: 'This action requires the designated library owner Google account.' }, 403);
+  }
+  return json({ error: 'Sign in with the authorized Google owner account or an active contributor account.' }, 401);
 }
 
 async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL,
@@ -450,22 +436,18 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
 
   // Auth status
   if (pathname === '/api/auth/status' && method === 'GET') {
-    const expected = adminToken(env);
-    const supplied = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-    const validToken = Boolean(expected) && safeEqual(supplied, expected);
     const contributor = await getSessionContributor(request, env);
-    const catalog = contributor ? await listAssets(env.DB) : [];
-    const contributionCount = contributor ? countUserContributions(contributor, catalog) : 0;
-    const adminAuthenticated = validToken || isGitHubOwner(contributor, env);
+    const adminAuthenticated = isLibraryOwner(contributor);
+    const catalog = contributor && !adminAuthenticated ? await listAssets(env.DB) : [];
+    const contributionCount = contributor && !adminAuthenticated ? countUserContributions(contributor, catalog) : 0;
     const github = getGitHubConfig(env, url);
     const google = getGoogleConfig(env, url);
     return json(
       {
         required: true,
-        configured: Boolean(expected),
+        configured: Boolean(github.configured || google.configured),
         authenticated: adminAuthenticated || contributor?.accessStatus === 'active',
         administrator: adminAuthenticated,
-        administratorTokenAccepted: validToken,
         isContributor: contributionCount > 0,
         githubConfigured: github.configured,
         githubSignInUrl: github.configured ? new URL('/api/auth/github', github.callbackUrl).href : null,
@@ -653,15 +635,10 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
 
   // Public image delivery & leaderboard
   if ((method === 'GET' || method === 'HEAD') && (pathname.startsWith('/api/images/food-assets/') || pathname.startsWith('/api/images/preview/'))) {
-    const expected = adminToken(env);
-    const supplied = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
     let access: ImageRequestAccess | undefined;
-    if (expected && safeEqual(supplied, expected)) access = { role: 'admin' };
-    else {
-      const profile = await getSessionContributor(request, env);
-      if (isGitHubOwner(profile, env)) access = { role: 'admin' };
-      else if (profile?.accessStatus === 'active') access = { role: 'contributor', profile };
-    }
+    const profile = await getSessionContributor(request, env);
+    if (isLibraryOwner(profile)) access = { role: 'admin' };
+    else if (profile?.accessStatus === 'active') access = { role: 'contributor', profile };
     return await handleImageDelivery(request, env, url, access, ctx);
   }
 
@@ -684,19 +661,17 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       const assets = await menuPhotos(env.DB, search);
       return json({ assets, count: assets.length }, 200, { 'Cache-Control': 'private, no-store' });
     }
-    const expected = adminToken(env);
-    const supplied = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
     let readAccess: ImageRequestAccess | undefined;
-    if (expected && safeEqual(supplied, expected)) readAccess = { role: 'admin' };
-    else {
-      const profile = await getSessionContributor(request, env);
-      if (isGitHubOwner(profile, env)) readAccess = { role: 'admin' };
-      else if (profile?.accessStatus === 'active') readAccess = { role: 'contributor', profile };
-    }
+    const profile = await getSessionContributor(request, env);
+    if (isLibraryOwner(profile)) readAccess = { role: 'admin' };
+    else if (profile?.accessStatus === 'active') readAccess = { role: 'contributor', profile };
     const status = url.searchParams.get('status') as AssetApprovalStatus | null;
     const category = url.searchParams.get('category');
     const search = (url.searchParams.get('search') || '').trim().toLowerCase();
-    const all = await listAssets(env.DB);
+    const knownStatuses: AssetApprovalStatus[] = ['pending_review', 'approved', 'rejected', 'revoked'];
+    const all = status && knownStatuses.includes(status)
+      ? await listAssetsByStatus(env.DB, status)
+      : await listAssets(env.DB);
     const filtered = all.filter((asset) => {
       if (!canReadImage(asset, readAccess)) return false;
       if (status && asset.approvalStatus !== status) return false;
@@ -704,7 +679,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       if (search && !asset.dishName?.toLowerCase().includes(search) && !asset.universalName?.toLowerCase().includes(search)) return false;
       return true;
     });
-    return json({ assets: filtered, count: filtered.length }, 200, { 'Cache-Control': 'private, no-store' });
+    const visible = status === 'approved' ? uniqueAssetsByDish(filtered) : filtered;
+    return json({ assets: visible, count: visible.length }, 200, { 'Cache-Control': 'private, no-store' });
   }
 
   // Require auth for all remaining /api/* routes
@@ -735,7 +711,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       const index = all.findIndex((profile) => profile.id === decodeURIComponent(contributorAccessMatch[1]));
       if (index < 0) return { value: all, result: undefined };
       const current = all[index];
-      if (isGitHubOwner(current, env)) {
+      if (isLibraryOwner(current)) {
         return { value: all, result: { ownerManaged: true as const } };
       }
       const updated = { ...current, accessStatus: body.status!, updatedAt: new Date().toISOString() };
@@ -854,9 +830,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   // Review queue
   if (pathname === '/api/images/review-queue' && method === 'GET') {
     if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
-    const all = await listAssets(env.DB);
-    const pending = all.filter((a) => a.approvalStatus === 'pending_review');
-    return json({ pending, count: pending.length });
+    const pending = await listAssetsByStatus(env.DB, 'pending_review');
+    return json({ pending, count: pending.length }, 200, { 'Cache-Control': 'private, no-store' });
   }
 
   const reviewDecisionMatch = /^\/api\/images\/review-queue\/([^/]+)\/decision$/u.exec(pathname);
@@ -872,26 +847,29 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       return json({ error: 'A rejection reason is required.' }, 400);
     }
     if (rejectionReason.length > 500) return json({ error: 'Rejection reason must be 500 characters or fewer.' }, 400);
+    let purgeTask: Awaited<ReturnType<typeof queuePreviewPurge>> = undefined;
     const change = await changeAssetStatus(env.DB, id, body.decision === 'approve' ? 'approved' : 'rejected',
       body.decision === 'reject' ? rejectionReason : undefined, undefined,
-      (previous) => queuePreviewPurge(env, url.origin, previous), 'pending_review');
+      async (previous) => {
+        purgeTask = await queuePreviewPurge(env, url.origin, previous);
+        return purgeTask;
+      }, 'pending_review');
     if (!change) return json({ error: 'This submission has already been reviewed or is no longer available. Refresh the review queue.' }, 409);
     const asset = change.current;
     if (body.decision === 'reject') {
       try { await releaseDishClaim(env.DB, asset.universalName, asset.id); }
       catch (error) { console.error('Rejected dish claim will be recovered on its next submission:', error); }
     }
-    await purgePreview(env, await queuePreviewPurge(env, url.origin, change.previous));
-    await publishDashboardPreview(env, asset);
-    const all = await listAssets(env.DB);
-    const datasetStatus = computeDatasetStatus(
-      all.filter((a) => a.approvalStatus === 'approved'),
-      all.filter((a) => a.approvalStatus === 'pending_review')
-    );
+    const postReviewWork = async () => {
+      try { await purgePreview(env, purgeTask); }
+      catch (error) { console.error('Review cache cleanup deferred:', error); }
+      if (body.decision === 'approve') await publishDashboardPreview(env, asset);
+    };
+    if (ctx) ctx.waitUntil(postReviewWork());
+    else await postReviewWork();
     return json({
       success: true,
       asset,
-      datasetStatus,
       message: body.decision === 'approve' ? 'Approved and committed to live database.' : 'Submission rejected.',
     });
   }
@@ -910,16 +888,25 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const reason = String(body.reason || '').trim();
     if (body.status === 'rejected' && !reason) return json({ error: 'A rejection reason is required.' }, 400);
     if (reason.length > 500) return json({ error: 'Reason must be 500 characters or fewer.' }, 400);
+    let purgeTask: Awaited<ReturnType<typeof queuePreviewPurge>> = undefined;
     const change = await changeAssetStatus(env.DB, id, body.status, reason || undefined, body.visibility,
-      (previous) => queuePreviewPurge(env, url.origin, previous));
+      async (previous) => {
+        purgeTask = await queuePreviewPurge(env, url.origin, previous);
+        return purgeTask;
+      });
     if (!change) return json({ error: 'Asset not found or its prebuilt preview is missing.' }, 409);
     const asset = change.current;
     if (body.status === 'rejected') {
       try { await releaseDishClaim(env.DB, asset.universalName, asset.id); }
       catch (error) { console.error('Rejected dish claim will be recovered on its next submission:', error); }
     }
-    await purgePreview(env, await queuePreviewPurge(env, url.origin, change.previous));
-    await publishDashboardPreview(env, asset);
+    const postStatusWork = async () => {
+      try { await purgePreview(env, purgeTask); }
+      catch (error) { console.error('Image cache cleanup deferred:', error); }
+      await publishDashboardPreview(env, asset);
+    };
+    if (ctx) ctx.waitUntil(postStatusWork());
+    else await postStatusWork();
     return json({ asset });
   }
 
@@ -1071,7 +1058,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         // The persisted dashboard_assets row also protects this slug if the lease cannot be finalized.
         console.error('Could not finalize dish claim:', error);
       });
-      await publishDashboardPreview(env, record);
+      if (ctx) ctx.waitUntil(publishDashboardPreview(env, record));
+      else await publishDashboardPreview(env, record);
       return json({ success: true, asset: record });
     } catch (error) {
       if (error instanceof ImageInputError) return json({ error: error.message }, error.status);
@@ -1083,9 +1071,13 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   // Dataset targets & menu tasks
   if (pathname === '/api/dataset/targets' && method === 'GET') {
     const targets = await readKvJson<DatasetTargetItem[]>(env, TARGETS_KV_KEY, []);
-    const catalog = (await listAssets(env.DB)).filter((asset) => canReadImage(asset, access));
-    const approvedSlugs = new Set(catalog.filter((a) => a.approvalStatus === 'approved').map((a) => a.universalName));
-    const pendingSlugs = new Set(catalog.filter((a) => a.approvalStatus === 'pending_review').map((a) => a.universalName));
+    const [approvedAssets, pendingAssets] = await Promise.all([
+      listAssetsByStatus(env.DB, 'approved'),
+      listAssetsByStatus(env.DB, 'pending_review'),
+    ]);
+    const catalog = [...approvedAssets, ...pendingAssets].filter((asset) => canReadImage(asset, access));
+    const approvedSlugs = new Set(approvedAssets.filter((a) => canReadImage(a, access)).map((a) => a.universalName));
+    const pendingSlugs = new Set(pendingAssets.filter((a) => canReadImage(a, access)).map((a) => a.universalName));
     const rows = targets.map((t) => {
       const asset = catalog.find((a) => a.universalName === t.universalSlug && a.approvalStatus === 'approved')
         || catalog.find((a) => a.universalName === t.universalSlug);

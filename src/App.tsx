@@ -43,7 +43,7 @@ import {
 import type { ImageAsset, MlInspectionResult } from './lib/images/types';
 import type { InventoryTableRow } from './lib/server/dataset-target-store';
 import { photoError, submitPhoto } from './lib/client/photo-upload';
-import { apiFetch, setAdminToken } from './lib/client/api';
+import { apiFetch } from './lib/client/api';
 import { InventoryExcelTable } from './components/InventoryExcelTable';
 import { ReviewQueueView } from './components/ReviewQueueView';
 import { MetadataInspectorModal } from './components/MetadataInspectorModal';
@@ -104,10 +104,8 @@ interface SignedInContributor {
 
 interface AuthStatusResponse {
   required: boolean;
-  configured: boolean;
   authenticated: boolean;
   administrator?: boolean;
-  administratorTokenAccepted?: boolean;
   githubConfigured?: boolean;
   githubSignInUrl?: string | null;
   googleSignInUrl?: string | null;
@@ -117,10 +115,6 @@ interface AuthStatusResponse {
 
 export default function App() {
   const [accessState, setAccessState] = useState<AccessState>('checking');
-  const [adminAccessCode, setAdminAccessCode] = useState('');
-  const [accessError, setAccessError] = useState<string | null>(null);
-  const [adminAccessRequired, setAdminAccessRequired] = useState(false);
-  const [adminAccessConfigured, setAdminAccessConfigured] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
   const [githubConfigured, setGithubConfigured] = useState(false);
   const [githubSignInUrl, setGithubSignInUrl] = useState('/api/auth/github');
@@ -204,8 +198,6 @@ export default function App() {
     const response = await apiFetch('/api/auth/status', { cache: 'no-store' });
     if (!response.ok) throw new Error('Could not check dashboard access.');
     const status = await response.json() as AuthStatusResponse;
-    setAdminAccessRequired(status.required);
-    setAdminAccessConfigured(status.configured);
     setGithubConfigured(Boolean(status.githubConfigured));
     setGithubSignInUrl(status.githubSignInUrl || '/api/auth/github');
     setGoogleSignInUrl(status.googleSignInUrl || null);
@@ -233,13 +225,13 @@ export default function App() {
     } else if (status.contributor?.accessStatus === 'blocked') {
       setIsAdmin(false);
       setAccessState('blocked');
-    } else if (status.required && !status.configured && !status.githubConfigured && !status.googleSignInUrl) {
+    } else if (status.required && !status.githubConfigured && !status.googleSignInUrl) {
       setIsAdmin(false);
       setAccessState('unconfigured');
       setActiveTab((tab) => tab === 'inventory' ? 'assets' : tab);
     } else {
       setIsAdmin(false);
-      setAdminToken(null);
+      
       setAccessState('required');
       setActiveTab((tab) => tab === 'inventory' ? 'assets' : tab);
     }
@@ -570,16 +562,29 @@ export default function App() {
 
   // Handle Review Decision
   const handleReviewDecision = async (id: string, decision: 'approve' | 'reject', reason?: string) => {
-    const res = await apiFetch(`/api/images/review-queue/${id}/decision`, {
+    const res = await apiFetch(`/api/images/review-queue/${encodeURIComponent(id)}/decision`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ decision, rejectionReason: reason }),
     });
-    const payload = await res.json().catch(() => null) as { error?: string } | null;
+    const payload = await res.json().catch(() => null) as { error?: string; asset?: ImageAsset } | null;
     if (!res.ok) {
       throw new Error(payload?.error || `Review action failed (HTTP ${res.status}). Refresh the queue and try again.`);
     }
-    await Promise.all([fetchDataset(), fetchReviewQueue(), fetchCatalog()]);
+    setPendingAssets((current) => current.filter((asset) => asset.id !== id));
+    if (decision === 'approve' && payload?.asset) {
+      const approved = payload.asset;
+      const slug = approved.universalName?.trim().toLowerCase();
+      setCatalog((current) => [
+        approved,
+        ...current.filter((asset) =>
+          asset.id !== approved.id &&
+          (!slug || asset.universalName?.trim().toLowerCase() !== slug)
+        ),
+      ]);
+    }
+    // Refresh dataset summaries without delaying the review action.
+    void fetchDataset();
   };
 
   // Delete Target Dish
@@ -623,44 +628,12 @@ export default function App() {
     }
   };
 
-  const handleAdminLogin = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    setAccessError(null);
-    setAdminToken(adminAccessCode);
-    try {
-      const response = await apiFetch('/api/auth/status');
-      if (!response.ok) throw new Error('The dashboard API could not check the access code.');
-      const status = await response.json() as AuthStatusResponse;
-      setAdminAccessRequired(status.required);
-      setAdminAccessConfigured(status.configured);
-      if (!status.configured) {
-        setAdminToken(null);
-        setAccessState('unconfigured');
-      } else if (!status.administratorTokenAccepted) {
-        setAdminToken(null);
-        setAccessError('That access code was not accepted. Check it and try again.');
-        setAccessState('required');
-      } else {
-        setIsAdmin(true);
-        setCurrentContributor(null);
-        setAdminAccessCode('');
-        setAccessState('authenticated');
-        setShowSignInModal(false);
-        setSignInModalMessage(null);
-      }
-    } catch {
-      setAdminToken(null);
-      setAccessError('Could not reach the dashboard API. Check the deployment and try again.');
-    }
-  };
-
   const handleSignOut = async () => {
     setSigningOut(true);
     setSignOutError(null);
     try {
       const response = await apiFetch('/api/auth/logout', { method: 'POST', cache: 'no-store' });
       if (!response.ok) throw new Error('Sign-out failed.');
-      setAdminToken(null);
       setCurrentContributor(null);
       setIsAdmin(false);
       setAuthNotice(null);
@@ -848,7 +821,7 @@ export default function App() {
             <p className="text-sm text-slate-300">Checking dashboard access…</p>
           ) : (
             <div className="space-y-3 text-sm text-rose-200">
-              <p>{accessError || 'The dashboard API is unavailable.'}</p>
+              <p>The dashboard API is unavailable.</p>
               <button onClick={() => window.location.reload()} className="rounded-lg bg-slate-800 px-3 py-2 text-xs text-slate-100">Try again</button>
             </div>
           )}
@@ -974,17 +947,6 @@ export default function App() {
           </main>
         </div>
 
-        <footer className="max-w-5xl w-full mx-auto pt-10 text-center text-xs text-slate-500">
-          {adminAccessConfigured && !isAdmin && (
-            <button
-              type="button"
-              onClick={() => { setSignInModalMessage(null); setShowSignInModal(true); }}
-              className="text-slate-400 hover:text-slate-200 underline underline-offset-4"
-            >
-              Library Owner Access Code
-            </button>
-          )}
-        </footer>
       </div>
     );
   }
@@ -1149,7 +1111,7 @@ export default function App() {
               <span className="hidden lg:inline">Contributors</span>
             </button>}
           </nav>
-          {((isAdmin && adminAccessRequired) || currentContributor) && (
+          {(isAdmin || currentContributor) && (
             <button
               onClick={() => void handleSignOut()}
               disabled={signingOut}
@@ -2002,24 +1964,7 @@ Authorization: Bearer YOUR_RESTAURANT_API_KEY`}</pre>
                   </button>
                 )}
                 {!githubConfigured && !googleSignInUrl && <p className="text-sm text-amber-200">Contributor sign-in is unavailable on this deployment.</p>}
-                {adminAccessRequired && !adminAccessConfigured && <p className="rounded-lg border border-amber-900/70 bg-amber-950/30 p-3 text-xs text-amber-200">Owner controls are unavailable until <code>ADMIN_API_TOKEN</code> is configured.</p>}
-                {adminAccessConfigured && <>
-                  <div className="border-t border-slate-800 pt-3 text-center text-[11px] uppercase tracking-wide text-slate-500">Owner sign-in</div>
-                  <form onSubmit={handleAdminLogin} className="space-y-3">
-                    <label htmlFor="modal-admin-access-code" className="block text-sm text-slate-300">Dashboard access code</label>
-                    <input
-                      id="modal-admin-access-code"
-                      type="password"
-                      autoComplete="current-password"
-                      required
-                      value={adminAccessCode}
-                      onChange={(event) => setAdminAccessCode(event.target.value)}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-sky-500"
-                    />
-                    {accessError && <p role="alert" className="text-xs text-rose-300">{accessError}</p>}
-                    <button type="submit" className="w-full rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-500">Unlock owner dashboard</button>
-                  </form>
-                </>}
+                <p className="text-xs text-slate-500">Library administration is available only to the authorized Google account.</p>
               </div>
             )}
           </section>
