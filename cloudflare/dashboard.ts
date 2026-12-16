@@ -1665,6 +1665,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const ownerId = ownerIdForAccess(access);
     const subscription = await latestOwnerSubscription(env.DB, ownerId, getRazorpayMode(env));
     const usage = subscription ? await readCustomerUsage(env.DB, subscription) : null;
+    const quotaDefaults = await getSubscriptionQuotaDefaults(env.DB);
     const apiKey = await env.DB.prepare(`SELECT k.id, k.key_prefix, k.label, k.created_at
       FROM api_keys k JOIN acropin_subscriptions s ON s.razorpay_subscription_id = k.subscription_id
       WHERE k.owner_id = ? AND k.revoked_at IS NULL AND s.razorpay_mode = ?
@@ -1692,8 +1693,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         recurringPaise: ACROPIN_MONTHLY_AMOUNT_PAISE,
         recurringInr: ACROPIN_MONTHLY_AMOUNT_PAISE / 100,
         period: 'monthly',
-        apiRequestsPerCycle: subscription?.monthly_requests_limit ?? ACROPIN_MONTHLY_REQUEST_LIMIT,
-        customImageUploadsPerCycle: subscription?.monthly_image_upload_limit ?? ACROPIN_MONTHLY_IMAGE_UPLOAD_LIMIT,
+        apiRequestsPerCycle: subscription?.monthly_requests_limit ?? quotaDefaults.monthlyRequestsLimit,
+        customImageUploadsPerCycle: subscription?.monthly_image_upload_limit ?? quotaDefaults.monthlyImageUploadLimit,
+        quotaSource: subscription ? 'subscription' : quotaDefaults.source,
       },
       subscription,
       subscriptionActive: subscriptionIsActive(subscription),
@@ -1706,6 +1708,40 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       } : null,
       domains: domains.results ?? [],
       payments: payments.results ?? [],
+    }, 200, { 'Cache-Control': 'private, no-store' });
+  }
+
+  if (pathname === '/api/admin/subscription-limits' && (method === 'GET' || method === 'PUT')) {
+    if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
+    if (method === 'GET') {
+      return json(await getSubscriptionQuotaDefaults(env.DB), 200, { 'Cache-Control': 'private, no-store' });
+    }
+    const body = await request.json().catch(() => null) as {
+      monthlyRequestsLimit?: unknown;
+      monthlyImageUploadLimit?: unknown;
+    } | null;
+    const requests = body?.monthlyRequestsLimit;
+    const uploads = body?.monthlyImageUploadLimit;
+    if (typeof requests !== 'number' || !Number.isSafeInteger(requests) || requests < 1 || requests > 1_000_000 ||
+        typeof uploads !== 'number' || !Number.isSafeInteger(uploads) || uploads < 0 || uploads > 10_000) {
+      return json({
+        error: 'Monthly API requests must be an integer from 1 to 1,000,000. Monthly custom uploads must be an integer from 0 to 10,000.',
+      }, 400);
+    }
+    const updatedAt = new Date().toISOString();
+    await env.DB.prepare(`INSERT INTO app_kv (key, value_json, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`)
+      .bind(SUBSCRIPTION_QUOTAS_KV_KEY, JSON.stringify({
+        monthlyRequestsLimit: requests,
+        monthlyImageUploadLimit: uploads,
+      }), updatedAt)
+      .run();
+    return json({
+      monthlyRequestsLimit: requests,
+      monthlyImageUploadLimit: uploads,
+      source: 'admin-configured',
+      updatedAt,
+      appliesTo: 'new subscriptions only; existing subscriptions keep their stored limits',
     }, 200, { 'Cache-Control': 'private, no-store' });
   }
 
