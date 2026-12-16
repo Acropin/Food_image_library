@@ -88,3 +88,11 @@ CREATE TABLE api_key_rotation_locks (
   lock_token TEXT NOT NULL UNIQUE,
   locked_at INTEGER NOT NULL
 );
+
+
+-- Avoid duplicate billable Razorpay subscriptions from concurrent checkouts.
+CREATE TABLE acropin_subscription_creation_locks (
+  owner_id TEXT PRIMARY KEY,
+  lock_token TEXT NOT NULL UNIQUE,
+  locked_at INTEGER NOT NULL
+);
