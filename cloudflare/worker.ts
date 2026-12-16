@@ -868,7 +868,7 @@ export default {
         if (!client) return json({ error: 'API access requires an approved key.' }, 401);
         const limit = await enforceCustomerLimit(client, env);
         if (limit) return limit;
-        const response = await lookupDashboardImages(request, env.DB);
+        const response = await lookupDashboardImages(request, env);
         const headers = new Headers(response.headers);
         for (const [name, value] of Object.entries(corsHeaders())) headers.set(name, value);
         headers.set('Cache-Control', 'private, no-store');
