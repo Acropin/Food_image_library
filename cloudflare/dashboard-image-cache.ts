@@ -18,7 +18,7 @@ export const LEGACY_CACHE = 'public, max-age=300, stale-while-revalidate=60';
 export const BROWSER_CACHE = 'public, max-age=31536000, immutable';
 const CDN_CACHE = 'public, max-age=86400';
 
-export function isPublicImage(asset: DashboardAsset) {
+export function isPublicImage(asset: Pick<DashboardAsset, 'approvalStatus' | 'visibility'>) {
   return asset.approvalStatus === 'approved' && (asset.visibility ?? 'public') === 'public';
 }
 export function canReadImage(asset: DashboardAsset, access?: ImageRequestAccess) {
