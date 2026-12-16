@@ -202,15 +202,15 @@ async function reserveMonthlyApiRequest(env: Env, client: AuthenticatedClient): 
   const periodStart = client.currentStart ?? now;
   const periodEnd = client.currentEnd ?? (periodStart + 30 * 86_400);
   const result = await env.DB.prepare(`INSERT INTO customer_usage
-    (owner_id, subscription_id, period_start, period_end, api_request_count, custom_image_upload_count, updated_at)
-    VALUES (?, ?, ?, ?, 1, 0, ?)
-    ON CONFLICT(owner_id, period_start) DO UPDATE SET
+    (owner_id, razorpay_mode, subscription_id, period_start, period_end, api_request_count, custom_image_upload_count, updated_at)
+    VALUES (?, ?, ?, ?, ?, 1, 0, ?)
+    ON CONFLICT(owner_id, razorpay_mode, period_start) DO UPDATE SET
       subscription_id = excluded.subscription_id,
       period_end = excluded.period_end,
       api_request_count = customer_usage.api_request_count + 1,
       updated_at = excluded.updated_at
     WHERE customer_usage.api_request_count < ?`)
-    .bind(client.ownerId, client.subscriptionId, periodStart, periodEnd,
+    .bind(client.ownerId, getRazorpayMode(env), client.subscriptionId, periodStart, periodEnd,
       new Date().toISOString(), client.monthlyRequestsLimit).run();
   return result.meta.changes === 1;
 }
