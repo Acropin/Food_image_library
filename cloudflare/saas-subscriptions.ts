@@ -6,6 +6,12 @@ export interface RazorpayCredentials {
   RAZORPAY_SUBSCRIPTION_PLAN_ID?: string;
 }
 
+export type RazorpayMode = 'test' | 'live';
+
+export function getRazorpayMode(env: RazorpayCredentials): RazorpayMode {
+  return env.RAZORPAY_KEY_ID?.startsWith('rzp_live_') ? 'live' : 'test';
+}
+
 export const ACROPIN_MONTHLY_AMOUNT_PAISE = 9_900;
 export const ACROPIN_FIRST_MONTH_UPFRONT_PAISE = 10_000;
 // Razorpay allows subscriptions up to 100 years; 1,200 monthly cycles avoids a forced ten-year renewal.
@@ -101,7 +107,7 @@ export async function getOrCreateAcropinMonthlyPlan(
     return configured;
   }
 
-  const key = 'razorpay-plan:acropin-food-library-monthly-v1';
+  const key = `razorpay-plan:acropin-food-library-monthly-v1:${getRazorpayMode(env)}`;
   const existing = await db.prepare('SELECT value_json FROM app_kv WHERE key = ? LIMIT 1')
     .bind(key).first<{ value_json: string }>();
   if (existing) {
