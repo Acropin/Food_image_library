@@ -568,8 +568,8 @@ function isAllowedCustomerRequest(request: Request, pathname: string): boolean {
     '/api/images/process-url',
   ].includes(pathname)) return true;
 
-  if (method === 'POST' && /^\\/api\\/restaurant\\/domains\\/[^/]+\\/verify$/u.test(pathname)) return true;
-  if (method === 'DELETE' && /^\\/api\\/restaurant\\/domains\\/[^/]+$/u.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/restaurant\/domains\/[^/]+\/verify$/u.test(pathname)) return true;
+  if (method === 'DELETE' && /^\/api\/restaurant\/domains\/[^/]+$/u.test(pathname)) return true;
   return false;
 }
 
