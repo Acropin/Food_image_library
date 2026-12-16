@@ -409,9 +409,6 @@ async function handleSignedDashboardAsset(request: Request, env: Env, url: URL, 
     .bind(clientId).first<ApiKeyRow>();
   if (!row) return json({ error: 'The API key used to create this image link was revoked.' }, 401);
   const client = customerClient(row);
-  const limitResponse = await enforceCustomerLimit(client, env);
-  if (limitResponse) return limitResponse;
-
   let allowedDomain = '';
   if (!client.owner) {
     const normalized = normalizeDomainHost(domain);
@@ -432,6 +429,10 @@ async function handleSignedDashboardAsset(request: Request, env: Env, url: URL, 
   const isPublic = (asset.visibility ?? 'public') === 'public';
   const isOwnedPrivate = !isPublic && Boolean(client.ownerId) && asset.contributorId === client.ownerId;
   if (!isPublic && !isOwnedPrivate) return json({ error: 'This image is not available to this customer.' }, 403);
+
+  // Count only image requests that pass subscription, domain and asset checks.
+  const limitResponse = await enforceCustomerLimit(client, env);
+  if (limitResponse) return limitResponse;
 
   const sourceKey = asset.storageKey;
   const cache = (caches as CacheStorage & { default: Cache }).default;
@@ -490,6 +491,10 @@ async function handleDashboardLibraryLookup(
   if (!client.owner && !env.IMAGE_URL_SECRET) {
     return json({ error: 'Signed image delivery is not configured. Contact Acropin support.' }, 503);
   }
+
+  // Validate domain ownership before charging API quota for an invalid caller.
+  const limitResponse = await enforceCustomerLimit(client, env);
+  if (limitResponse) return limitResponse;
 
   let lookupRequest = request;
   if (url.pathname === '/api/v1/catalog' || url.pathname.startsWith('/api/v1/catalog/')) {
@@ -1132,8 +1137,6 @@ export default {
       if (url.pathname === '/api/v1/library' || url.pathname === '/api/v1/library/match') {
         const client = await authenticate(request, env);
         if (!client) return json({ error: 'API access requires an approved key.' }, 401);
-        const limit = await enforceCustomerLimit(client, env);
-        if (limit) return limit;
         return await handleDashboardLibraryLookup(request, env, url, client);
       }
 
@@ -1164,8 +1167,6 @@ export default {
         if (request.method !== 'GET') return json({ error: 'Method not allowed.' }, 405, { Allow: 'GET, OPTIONS' });
         const client = await authenticate(request, env);
         if (!client) return json({ error: 'API access requires an approved key. Contact the owner to request access.', contact: env.ACCESS_CONTACT_URL }, 401);
-        const limitResponse = await enforceCustomerLimit(client, env);
-        if (limitResponse) return limitResponse;
         return await handleDashboardLibraryLookup(request, env, url, client);
       }
 
