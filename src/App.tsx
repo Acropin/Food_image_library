@@ -562,7 +562,7 @@ export default function App() {
 
   // Handle Review Decision
   const handleReviewDecision = async (id: string, decision: 'approve' | 'reject', reason?: string) => {
-    const res = await apiFetch(`/api/images/review-queue/${id}/decision`, {
+    const res = await apiFetch(`/api/images/review-queue/${encodeURIComponent(id)}/decision`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ decision, rejectionReason: reason }),
@@ -634,7 +634,6 @@ export default function App() {
     try {
       const response = await apiFetch('/api/auth/logout', { method: 'POST', cache: 'no-store' });
       if (!response.ok) throw new Error('Sign-out failed.');
-      
       setCurrentContributor(null);
       setIsAdmin(false);
       setAuthNotice(null);
