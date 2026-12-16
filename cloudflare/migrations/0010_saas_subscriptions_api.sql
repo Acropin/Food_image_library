@@ -1,0 +1,78 @@
+-- Acropin Food Image Library SaaS billing, API quotas and verified customer domains.
+ALTER TABLE api_keys ADD COLUMN owner_id TEXT;
+ALTER TABLE api_keys ADD COLUMN subscription_id TEXT;
+ALTER TABLE api_keys ADD COLUMN monthly_requests_limit INTEGER NOT NULL DEFAULT 5000;
+
+CREATE INDEX api_keys_owner_active ON api_keys(owner_id, revoked_at);
+CREATE INDEX api_keys_subscription ON api_keys(subscription_id);
+
+CREATE TABLE acropin_subscriptions (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  razorpay_subscription_id TEXT NOT NULL UNIQUE,
+  razorpay_plan_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN (
+    'created', 'authenticated', 'active', 'pending', 'halted',
+    'paused', 'resumed', 'cancelled', 'completed', 'expired'
+  )),
+  amount_paise INTEGER NOT NULL DEFAULT 9900,
+  upfront_amount_paise INTEGER NOT NULL DEFAULT 10000,
+  currency TEXT NOT NULL DEFAULT 'INR',
+  current_start INTEGER,
+  current_end INTEGER,
+  charge_at INTEGER,
+  start_at INTEGER,
+  end_at INTEGER,
+  paid_count INTEGER NOT NULL DEFAULT 0,
+  total_count INTEGER NOT NULL DEFAULT 120,
+  cancel_at_cycle_end INTEGER NOT NULL DEFAULT 0,
+  last_payment_id TEXT,
+  monthly_requests_limit INTEGER NOT NULL DEFAULT 5000,
+  monthly_image_upload_limit INTEGER NOT NULL DEFAULT 10,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX acropin_subscriptions_owner ON acropin_subscriptions(owner_id, status, updated_at);
+CREATE INDEX acropin_subscriptions_status ON acropin_subscriptions(status, current_end);
+
+CREATE TABLE acropin_subscription_payments (
+  razorpay_payment_id TEXT PRIMARY KEY,
+  razorpay_subscription_id TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  amount_paise INTEGER NOT NULL,
+  currency TEXT NOT NULL,
+  status TEXT NOT NULL,
+  paid_at INTEGER,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX acropin_subscription_payments_owner ON acropin_subscription_payments(owner_id, paid_at);
+
+CREATE TABLE acropin_razorpay_webhook_events (
+  event_key TEXT PRIMARY KEY,
+  event_type TEXT NOT NULL,
+  subscription_id TEXT,
+  status TEXT NOT NULL CHECK(status IN ('processing', 'processed', 'failed')),
+  received_at TEXT NOT NULL,
+  processed_at TEXT
+);
+
+CREATE TABLE api_usage_monthly (
+  api_key_id TEXT NOT NULL,
+  period_start INTEGER NOT NULL,
+  period_end INTEGER NOT NULL,
+  request_count INTEGER NOT NULL DEFAULT 0,
+  image_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(api_key_id, period_start)
+);
+
+CREATE TABLE customer_domains (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  hostname TEXT NOT NULL,
+  verification_token TEXT NOT NULL UNIQUE,
+  verified_at TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE(owner_id, hostname)
+);
+CREATE INDEX customer_domains_owner ON customer_domains(owner_id, verified_at);
