@@ -98,7 +98,7 @@ SELECT json_extract(data, '$.contributorId'), universal_name, id, NULL, updated_
 FROM dashboard_assets
 WHERE deleting = 0
   AND visibility = 'private'
-  AND json_extract(data, '$.contributorId') LIKE 'google_%'
+  AND json_extract(data, '$.contributorId') GLOB 'google_*'
   AND status IN ('pending_review', 'approved', 'revoked');
 
 -- Serialize API-key creation/rotation per customer so concurrent requests
