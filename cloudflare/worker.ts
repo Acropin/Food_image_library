@@ -381,11 +381,11 @@ function requestHost(request: Request): string | null {
   try { return new URL(value).hostname.toLowerCase(); } catch { return null; }
 }
 
-async function handleSignedDashboardAsset(request: Request, env: Env, url: URL, clientHint?: string): Promise<Response> {
+async function handleSignedDashboardAsset(request: Request, env: Env, url: URL, context: ExecutionContext): Promise<Response> {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return json({ error: 'Method not allowed.' }, 405, { Allow: 'GET, HEAD' });
   }
-  const match = /^\\/api\\/v1\\/assets\\/([A-Za-z0-9_-]{8,64})\\/480\\.webp$/u.exec(url.pathname);
+  const match = /^\/api\/v1\/assets\/([A-Za-z0-9_-]{8,64})\/480\.webp$/u.exec(url.pathname);
   if (!match) return json({ error: 'Image not found.' }, 404);
   const assetId = match[1];
   const clientId = url.searchParams.get('client') || '';
@@ -446,7 +446,7 @@ async function handleSignedDashboardAsset(request: Request, env: Env, url: URL, 
         ...(allowedDomain ? { 'Access-Control-Allow-Origin': `https://${allowedDomain}`, Vary: 'Origin' } : {}),
       },
     });
-    context.waitUntil(Promise.resolve(cache.put(cacheKey, response.clone())));
+    context.waitUntil(cache.put(cacheKey, response.clone()));
   }
   const headers = new Headers(response.headers);
   headers.set('Cache-Control', 'private, max-age=60');
