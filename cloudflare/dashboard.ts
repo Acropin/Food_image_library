@@ -294,14 +294,15 @@ async function releaseCustomerImageUpload(db: D1Database, subscription: AcropinS
 
 async function readCustomerUsage(db: D1Database, subscription: AcropinSubscriptionRow) {
   const { start, end } = subscriptionUsageWindow(subscription);
-  const row = await db.prepare(`SELECT api_request_count, custom_image_upload_count
+  const row = await db.prepare(`SELECT api_request_count, image_delivery_count, custom_image_upload_count
     FROM customer_usage WHERE owner_id = ? AND razorpay_mode = ? AND period_start = ? LIMIT 1`)
     .bind(subscription.owner_id, subscription.razorpay_mode, start)
-    .first<{ api_request_count: number; custom_image_upload_count: number }>();
+    .first<{ api_request_count: number; image_delivery_count: number; custom_image_upload_count: number }>();
   return {
     periodStart: start,
     periodEnd: end,
     apiRequestsUsed: row?.api_request_count ?? 0,
+    imageDeliveriesUsed: row?.image_delivery_count ?? 0,
     customImagesUploaded: row?.custom_image_upload_count ?? 0,
     monthlyApiLimit: subscription.monthly_requests_limit,
     monthlyCustomImageLimit: subscription.monthly_image_upload_limit,
@@ -1811,6 +1812,10 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
             WHERE u.owner_id = s.owner_id AND u.razorpay_mode = s.razorpay_mode
               AND u.period_start = COALESCE(s.current_start, s.start_at, CAST(strftime('%s', s.created_at) AS INTEGER))
             LIMIT 1) AS api_requests_used,
+          (SELECT u.image_delivery_count FROM customer_usage u
+            WHERE u.owner_id = s.owner_id AND u.razorpay_mode = s.razorpay_mode
+              AND u.period_start = COALESCE(s.current_start, s.start_at, CAST(strftime('%s', s.created_at) AS INTEGER))
+            LIMIT 1) AS image_deliveries_used,
           (SELECT u.custom_image_upload_count FROM customer_usage u
             WHERE u.owner_id = s.owner_id AND u.razorpay_mode = s.razorpay_mode
               AND u.period_start = COALESCE(s.current_start, s.start_at, CAST(strftime('%s', s.created_at) AS INTEGER))
