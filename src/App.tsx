@@ -776,7 +776,10 @@ export default function App() {
     setAdminSubscriptionsLoading(true);
     setAdminSubscriptionsError(null);
     try {
-      const response = await apiFetch('/api/admin/subscriptions', { cache: 'no-store' });
+      const [response, quotaResponse] = await Promise.all([
+        apiFetch('/api/admin/subscriptions', { cache: 'no-store' }),
+        apiFetch('/api/admin/subscription-limits', { cache: 'no-store' }),
+      ]);
       const result = await response.json().catch(() => ({})) as {
         mode?: 'test' | 'live';
         subscriptions?: AdminSubscriptionView[];
@@ -785,12 +788,68 @@ export default function App() {
       if (!response.ok) throw new Error(result.error || 'Could not load subscription records.');
       setAdminSubscriptions(result.subscriptions || []);
       setAdminSubscriptionsMode(result.mode || 'test');
+
+      const quotaResult = await quotaResponse.json().catch(() => ({})) as {
+        monthlyRequestsLimit?: number;
+        monthlyImageUploadLimit?: number;
+        source?: 'provisional-default' | 'admin-configured';
+        updatedAt?: string | null;
+        error?: string;
+      };
+      if (!quotaResponse.ok) throw new Error(quotaResult.error || 'Could not load subscription quota settings.');
+      const quotaSettings = {
+        monthlyRequestsLimit: quotaResult.monthlyRequestsLimit ?? 5_000,
+        monthlyImageUploadLimit: quotaResult.monthlyImageUploadLimit ?? 10,
+        source: quotaResult.source ?? 'provisional-default',
+        updatedAt: quotaResult.updatedAt ?? null,
+      };
+      setAdminQuotaSettings(quotaSettings);
+      setAdminQuotaDraft({
+        monthlyRequestsLimit: quotaSettings.monthlyRequestsLimit,
+        monthlyImageUploadLimit: quotaSettings.monthlyImageUploadLimit,
+      });
     } catch (error) {
       setAdminSubscriptionsError(error instanceof Error ? error.message : 'Could not load subscription records.');
     } finally {
       setAdminSubscriptionsLoading(false);
     }
   }, [isAdmin]);
+
+  const handleSaveAdminQuotaSettings = async () => {
+    setAdminQuotaSaving(true);
+    setAdminQuotaMessage(null);
+    try {
+      const response = await apiFetch('/api/admin/subscription-limits', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(adminQuotaDraft),
+      });
+      const result = await response.json().catch(() => ({})) as {
+        monthlyRequestsLimit?: number;
+        monthlyImageUploadLimit?: number;
+        source?: 'provisional-default' | 'admin-configured';
+        updatedAt?: string | null;
+        error?: string;
+      };
+      if (!response.ok) throw new Error(result.error || 'Could not save quota settings.');
+      const nextSettings = {
+        monthlyRequestsLimit: result.monthlyRequestsLimit ?? adminQuotaDraft.monthlyRequestsLimit,
+        monthlyImageUploadLimit: result.monthlyImageUploadLimit ?? adminQuotaDraft.monthlyImageUploadLimit,
+        source: result.source ?? 'admin-configured',
+        updatedAt: result.updatedAt ?? null,
+      };
+      setAdminQuotaSettings(nextSettings);
+      setAdminQuotaDraft({
+        monthlyRequestsLimit: nextSettings.monthlyRequestsLimit,
+        monthlyImageUploadLimit: nextSettings.monthlyImageUploadLimit,
+      });
+      setAdminQuotaMessage('Default quotas saved. They apply to new subscriptions; existing subscriptions are unchanged.');
+    } catch (error) {
+      setAdminQuotaMessage(error instanceof Error ? error.message : 'Could not save quota settings.');
+    } finally {
+      setAdminQuotaSaving(false);
+    }
+  };
 
   useEffect(() => {
     if (activeTab === 'admin_subscriptions' && isAdmin) void fetchAdminSubscriptions();
