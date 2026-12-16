@@ -29,7 +29,10 @@ export function isAnonymousImageRequest(request: Request) {
 export function edgeCache(): Cache | undefined {
   return (globalThis.caches as (CacheStorage & { default?: Cache }) | undefined)?.default;
 }
-export function previewVersion(asset: DashboardAsset) {
+export type PreviewAssetIdentity = Pick<DashboardAsset,
+  'id' | 'sha256Hash' | 'preview480Key' | 'updatedAt' | 'approvalStatus' | 'visibility' | 'publicPreviewVersion'>;
+
+export function previewVersion(asset: PreviewAssetIdentity) {
   return createHash('sha256').update(JSON.stringify([
     asset.sha256Hash, asset.preview480Key, asset.updatedAt, asset.approvalStatus, asset.visibility,
   ])).digest('hex').slice(0, 20);
@@ -46,10 +49,10 @@ function mirrorSettings(env: ImageCacheEnv) {
   }
   return { bucket: env.PUBLIC_PREVIEWS, origin: origin.origin };
 }
-function mirrorKey(asset: DashboardAsset) {
+function mirrorKey(asset: PreviewAssetIdentity) {
   return 'previews/' + previewVersion(asset) + '/' + encodeURIComponent(asset.id) + '.webp';
 }
-export function mirrorUrl(env: ImageCacheEnv, asset: DashboardAsset) {
+export function mirrorUrl(env: ImageCacheEnv, asset: PreviewAssetIdentity) {
   const mirror = mirrorSettings(env);
   if (!mirror || !isPublicImage(asset) || asset.publicPreviewVersion !== previewVersion(asset)) return undefined;
   return new URL('/' + mirrorKey(asset), mirror.origin).href;
