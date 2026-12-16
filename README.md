@@ -77,7 +77,7 @@ curl -fsS -X POST \
   "https://food-img.acropin.com/api/v1/library/match"
 ```
 
-The API returns short-lived signed image URLs, valid for five minutes. Fetch a fresh lookup when a URL expires. Do not expose the API key in browser JavaScript.
+The API returns one-hour signed image URLs. Each image request rechecks the API key, active subscription, verified domain and current approval state. Fetch a fresh lookup when a URL expires. Do not expose the API key in browser JavaScript.
 
 See [SaaS subscriptions and API integration](docs/saas-subscriptions-api.md) for the complete onboarding, webhook, secrets and API guide.
 
