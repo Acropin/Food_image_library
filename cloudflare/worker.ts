@@ -2,6 +2,7 @@
 
 import { reserveUpload } from './dashboard-catalog';
 import { lookupDashboardImages } from './dashboard-public-api';
+import { assetById, type DashboardAsset } from './dashboard-assets';
 import { menuImageQuality, negotiatePhotoFormat } from '../src/lib/images/delivery-policy';
 import { previewWatermark, previewWatermarkWidth } from '../src/lib/images/preview-watermark';
 import { expireDashboardAssets, handleDashboardApi, type DashboardEnv } from './dashboard';
@@ -24,6 +25,12 @@ interface ApiKeyRow {
   requests_per_day: number;
   subscription_expires_at: number | null;
   tier?: 'free' | 'premium';
+  owner_id?: string | null;
+  subscription_id?: string | null;
+  monthly_requests_limit?: number | null;
+  subscription_status?: string | null;
+  subscription_current_start?: number | null;
+  subscription_current_end?: number | null;
 }
 
 interface ImageVariant {
@@ -54,6 +61,12 @@ interface AuthenticatedClient {
   id: string;
   label: string;
   owner: boolean;
+  ownerId?: string;
+  subscriptionId?: string;
+  subscriptionActive: boolean;
+  currentStart?: number;
+  currentEnd?: number;
+  monthlyRequestsLimit: number;
   canDownloadClean: boolean;
   requestsPerMinute: number;
   requestsPerDay: number;
@@ -68,7 +81,11 @@ const TIER_LIMITS = {
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_IMAGE_SOURCE_BYTES = 20 * 1024 * 1024;
 const IMAGE_URL_TTL_SECONDS = 15 * 60;
-const API_CLIENT_COLUMNS = 'id, label, requests_per_minute, requests_per_day, subscription_expires_at';
+const API_CLIENT_COLUMNS = `id, label, requests_per_minute, requests_per_day, subscription_expires_at,
+  owner_id, subscription_id, monthly_requests_limit,
+  (SELECT status FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_status,
+  (SELECT current_start FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_current_start,
+  (SELECT current_end FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_current_end`;
 const VARIANT_SIZES = new Set(['128', '480', '960', '1600']);
 const PROHIBITED_SOURCE_HOSTS = [
   'unsplash.com', 'pexels.com', 'shutterstock.com', 'gettyimages.com',
@@ -105,7 +122,7 @@ function corsHeaders(): Record<string, string> {
   return {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Acropin-Domain',
     'Access-Control-Expose-Headers': 'X-Acropin-Watermarked, Retry-After',
     'Access-Control-Max-Age': '86400',
   };
