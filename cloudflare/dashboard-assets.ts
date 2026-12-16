@@ -45,7 +45,7 @@ export async function menuPhotos(db: D1Database, search: string) {
   // below when the query includes non-ASCII letters.
   const simple = /^[\x00-\x7f]*$/.test(search);
   try {
-    const { results } = await db.prepare(\`SELECT id,
+    const { results } = await db.prepare(`SELECT id,
       json_extract(data, '$.dishName') AS dishName,
       universal_name AS universalName, public_url AS publicUrl, status AS approvalStatus,
       coalesce(visibility, 'public') AS visibility, json_extract(data, '$.licenseType') AS licenseType,
@@ -56,7 +56,7 @@ export async function menuPhotos(db: D1Database, search: string) {
         AND json_extract(data, '$.licenseType') IN ('CC0', 'CC0-1.0')
         AND coalesce(trim(json_extract(data, '$.requiredAttribution')), '') = ''
         AND (? = '' OR instr(lower(json_extract(data, '$.dishName')), ?) > 0 OR instr(lower(universal_name), ?) > 0)
-      ORDER BY updated_at DESC, id LIMIT ?\`)
+      ORDER BY updated_at DESC, id LIMIT ?`)
       .bind(simple ? search : '', search, search, search && simple ? 20 : -1)
       .all<{
         id: string; dishName: string; universalName: string; publicUrl: string;
@@ -86,7 +86,7 @@ export async function countContributionsByProfile(
 ): Promise<Map<string, number>> {
   if (!profiles.length) return new Map();
   try {
-    const { results } = await db.prepare(\`WITH profiles AS (
+    const { results } = await db.prepare(`WITH profiles AS (
       SELECT json_extract(value, '$.id') AS id,
         json_extract(value, '$.login') AS login,
         json_extract(value, '$.githubId') AS github_id
@@ -101,7 +101,7 @@ export async function countContributionsByProfile(
           AND dashboard_assets.contributor_id IS NULL
           AND dashboard_assets.contributor_github = profiles.login)
       )
-    GROUP BY profiles.id\`).bind(JSON.stringify(profiles)).all<{ contributor_id: string; contribution_count: number }>();
+    GROUP BY profiles.id`).bind(JSON.stringify(profiles)).all<{ contributor_id: string; contribution_count: number }>();
     return new Map(results.map((row) => [row.contributor_id, Number(row.contribution_count)]));
   } catch (error) {
     if (!missingTable(error) && !String(error).includes('no such column')) throw error;
