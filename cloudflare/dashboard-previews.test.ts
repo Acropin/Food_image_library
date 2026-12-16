@@ -797,18 +797,27 @@ test('subscribed restaurant uploads can stay privately customer-owned without gr
     updatedAt: new Date().toISOString(),
     lastLoginAt: new Date().toISOString(),
   };
+  const secondCustomer = {
+    ...customer,
+    id: 'google_customer_456',
+    login: 'restaurant-second',
+    name: 'Second Restaurant',
+    email: 'owner@second-restaurant.example',
+  };
   await f.db.prepare('INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES (?, ?, ?)')
-    .bind('app-data/contributors.json', JSON.stringify([ownerProfile, githubOwnerProfile, customer]), new Date().toISOString()).run();
+    .bind('app-data/contributors.json', JSON.stringify([ownerProfile, githubOwnerProfile, customer, secondCustomer]), new Date().toISOString()).run();
   const now = new Date().toISOString();
-  await f.db.prepare(`INSERT INTO acropin_subscriptions (
-    id, owner_id, razorpay_subscription_id, razorpay_plan_id, razorpay_mode, status,
-    amount_paise, upfront_amount_paise, currency, monthly_requests_limit,
-    monthly_image_upload_limit, created_at, updated_at
-  ) VALUES (?, ?, ?, ?, 'test', 'active', 9900, 10000, 'INR', 5000, 10, ?, ?)`)
-    .bind('customer-subscription', customer.id, 'sub_customer123', 'plan_test123', now, now).run();
+  for (const [suffix, account] of [['one', customer], ['two', secondCustomer]] as const) {
+    await f.db.prepare(`INSERT INTO acropin_subscriptions (
+      id, owner_id, razorpay_subscription_id, razorpay_plan_id, razorpay_mode, status,
+      amount_paise, upfront_amount_paise, currency, monthly_requests_limit,
+      monthly_image_upload_limit, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, 'test', 'active', 9900, 10000, 'INR', 5000, 10, ?, ?)`)
+      .bind(`customer-subscription-${suffix}`, account.id, `sub_customer${suffix}`, 'plan_test123', now, now).run();
+  }
 
-  const photo = await sharp({ create: { width: 800, height: 600, channels: 3, background: '#b58a62' } }).jpeg().toBuffer();
-  const makeForm = (allowPublicUse: boolean) => {
+  const makeForm = (background: string, allowPublicUse = false) => async () => {
+    const photo = await sharp({ create: { width: 800, height: 600, channels: 3, background } }).jpeg().toBuffer();
     const form = new FormData();
     form.set('image', new Blob([Uint8Array.from(photo)]));
     form.set('dishName', 'Restaurant Signature Curry');
@@ -824,7 +833,7 @@ test('subscribed restaurant uploads can stay privately customer-owned without gr
   };
   const session = sessionHeader(customer.id);
   const privateUpload = await f.call('/api/images/upload', {
-    method: 'POST', headers: session, body: makeForm(false),
+    method: 'POST', headers: session, body: await makeForm('#b58a62')(),
   }, settings);
   assert.equal(privateUpload.status, 200);
   const privateBody = await privateUpload.json() as { asset: DashboardAsset };
@@ -835,13 +844,30 @@ test('subscribed restaurant uploads can stay privately customer-owned without gr
   assert.equal(await f.db.prepare('SELECT custom_image_upload_count FROM customer_usage WHERE owner_id = ?')
     .bind(customer.id).first('custom_image_upload_count'), 1);
 
+  const sameCustomerDuplicate = await f.call('/api/images/upload', {
+    method: 'POST', headers: session, body: await makeForm('#7a5538')(),
+  }, settings);
+  assert.equal(sameCustomerDuplicate.status, 409,
+    'one customer cannot accidentally create two active private images for the same dish');
+
+  const secondCustomerUpload = await f.call('/api/images/upload', {
+    method: 'POST', headers: sessionHeader(secondCustomer.id), body: await makeForm('#d2a66d')(),
+  }, settings);
+  assert.equal(secondCustomerUpload.status, 200,
+    'a different restaurant can upload its own private image for the same dish');
+  const secondBody = await secondCustomerUpload.json() as { asset: DashboardAsset };
+  assert.equal(secondBody.asset.contributorId, secondCustomer.id);
+  assert.equal(secondBody.asset.visibility, 'private');
+
   const publicUploadWithPrivateLicense = await f.call('/api/images/upload', {
-    method: 'POST', headers: session, body: makeForm(true),
+    method: 'POST', headers: session, body: await makeForm('#3a2c20', true)(),
   }, settings);
   assert.equal(publicUploadWithPrivateLicense.status, 400,
     'a customer cannot place a private-only licence into the public shared library');
   assert.equal(await f.db.prepare(`SELECT count(*) AS n FROM dashboard_assets WHERE json_extract(data, '$.contributorId') = ?`)
     .bind(customer.id).first('n'), 1);
+  assert.equal(await f.db.prepare(`SELECT count(*) AS n FROM dashboard_assets WHERE json_extract(data, '$.contributorId') = ?`)
+    .bind(secondCustomer.id).first('n'), 1);
 });
 
 test('different photos cannot concurrently claim an already-submitted dish', async (t) => {
