@@ -456,6 +456,54 @@ async function handleSignedDashboardAsset(request: Request, env: Env, url: URL, 
   return new Response(response.body, { status: response.status, headers });
 }
 
+async function handleDashboardLibraryLookup(
+  request: Request,
+  env: Env,
+  url: URL,
+  client: AuthenticatedClient,
+): Promise<Response> {
+  let domain = '';
+  if (!client.owner) {
+    domain = normalizeDomainHost(request.headers.get('X-Acropin-Domain') || '') || '';
+    if (!domain || !client.ownerId) {
+      return json({ error: 'Register and verify a customer domain, then send it in X-Acropin-Domain.', code: 'VERIFIED_DOMAIN_REQUIRED' }, 403);
+    }
+    if (!(await findVerifiedCustomerDomain(env.DB, client.ownerId, domain))) {
+      return json({ error: 'This API key is not authorized for the requested domain.', code: 'DOMAIN_NOT_VERIFIED' }, 403);
+    }
+    const origin = request.headers.get('Origin');
+    if (origin && normalizeDomainHost(origin) !== domain) {
+      return json({ error: 'The browser origin does not match the verified customer domain.' }, 403);
+    }
+  }
+
+  if (!env.IMAGE_URL_SECRET) {
+    return json({ error: 'Signed image delivery is not configured. Contact Acropin support.' }, 503);
+  }
+
+  let lookupRequest = request;
+  if (url.pathname === '/api/v1/catalog' || url.pathname.startsWith('/api/v1/catalog/')) {
+    const target = new URL(url);
+    target.pathname = target.pathname.replace('/api/v1/catalog', '/api/v1/library');
+    if (!target.searchParams.has('q') && target.searchParams.has('search')) {
+      target.searchParams.set('q', target.searchParams.get('search') || '');
+    }
+    lookupRequest = new Request(target, request);
+  }
+
+  const response = await lookupDashboardImages(lookupRequest, env, {
+    ...(client.owner ? {} : { ownerId: client.ownerId! }),
+    createImageUrl: (asset) => signDashboardAssetUrl(env, client.id, asset.id, domain, url.origin),
+  });
+  const headers = new Headers(response.headers);
+  for (const [name, value] of Object.entries(corsHeaders())) headers.set(name, value);
+  const origin = request.headers.get('Origin');
+  headers.set('Access-Control-Allow-Origin', origin && domain ? origin : '*');
+  headers.set('Cache-Control', 'private, no-store');
+  headers.set('Vary', 'Origin');
+  return new Response(response.body, { status: response.status, headers });
+}
+
 function parseVariants(row: FoodImageRow): Record<string, ImageVariant> {
   try {
     const parsed = JSON.parse(row.variants_json) as Record<string, ImageVariant>;
