@@ -335,7 +335,7 @@ function normalizeDomainHost(value: string): string | null {
     const parsed = new URL(value.includes('://') ? value : `https://${value}`);
     if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port ||
         parsed.pathname !== '/' || parsed.search || parsed.hash ||
-        !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$/u.test(parsed.hostname)) {
+        !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u.test(parsed.hostname)) {
       return null;
     }
     return parsed.hostname.toLowerCase();
