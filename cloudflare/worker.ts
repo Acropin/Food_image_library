@@ -33,6 +33,7 @@ interface ApiKeyRow {
   subscription_mode?: 'test' | 'live' | null;
   subscription_current_start?: number | null;
   subscription_current_end?: number | null;
+  subscription_charge_at?: number | null;
   subscription_start_at?: number | null;
   subscription_created_at?: string | null;
 }
@@ -91,6 +92,7 @@ const API_CLIENT_COLUMNS = `id, label, requests_per_minute, requests_per_day, su
   (SELECT razorpay_mode FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_mode,
   (SELECT current_start FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_current_start,
   (SELECT current_end FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_current_end,
+  (SELECT charge_at FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_charge_at,
   (SELECT start_at FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_start_at,
   (SELECT created_at FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_created_at`;
 const VARIANT_SIZES = new Set(['128', '480', '960', '1600']);
@@ -176,10 +178,12 @@ function customerClient(row: ApiKeyRow, env: Env): AuthenticatedClient {
   const limits = TIER_LIMITS[row.tier ?? 'free'];
   // Customer API keys are valid only in the same Razorpay mode that created
   // their subscription. Test-mode payments never authorize production traffic.
+  const subscriptionEnd = row.subscription_current_end ?? row.subscription_charge_at ?? null;
   const subscriptionActive = Boolean(row.subscription_id) &&
     row.subscription_mode === getRazorpayMode(env) &&
     ['active', 'resumed'].includes(row.subscription_status || '') &&
-    (row.subscription_current_end == null || row.subscription_current_end >= Math.floor(Date.now() / 1000));
+    typeof subscriptionEnd === 'number' && Number.isFinite(subscriptionEnd) &&
+    subscriptionEnd >= Math.floor(Date.now() / 1000);
   return {
     id: row.id,
     label: row.label,
@@ -188,7 +192,7 @@ function customerClient(row: ApiKeyRow, env: Env): AuthenticatedClient {
     subscriptionId: row.subscription_id ?? undefined,
     subscriptionActive,
     currentStart: row.subscription_current_start ?? row.subscription_start_at ?? (row.subscription_created_at ? Math.floor(Date.parse(row.subscription_created_at) / 1000) : undefined),
-    currentEnd: row.subscription_current_end ?? undefined,
+    currentEnd: subscriptionEnd ?? undefined,
     monthlyRequestsLimit: Math.max(0, row.monthly_requests_limit ?? ACROPIN_MONTHLY_REQUEST_LIMIT),
     canDownloadClean: subscriptionActive,
     requestsPerMinute: Math.min(row.requests_per_minute, limits.minute),
