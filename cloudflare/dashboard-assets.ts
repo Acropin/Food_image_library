@@ -149,10 +149,22 @@ export async function changeAssetStatus(db: D1Database, id: string, status: Asse
   throw new Error('The image status changed concurrently. Retry the review decision.');
 }
 
-export async function setAssetPreview(db: D1Database, id: string, source: string, key: string, size: number) {
+export async function setAssetPreview(
+  db: D1Database,
+  id: string,
+  source: string,
+  key: string,
+  size: number,
+  expectedUpdatedAt: string,
+) {
+  // Bump the asset version whenever its preview bytes are repaired or replaced.
+  // The expected timestamp makes concurrent backfills compare-and-swap safe.
+  const previousTime = Date.parse(expectedUpdatedAt);
+  const updatedAt = new Date(Math.max(Date.now(), Number.isFinite(previousTime) ? previousTime + 1 : 0)).toISOString();
   const result = await db.prepare(`UPDATE dashboard_assets SET data = json_set(data,
-     '$.preview480Key', ?, '$.preview480ByteSize', ?) WHERE id = ? AND storage_key = ? AND deleting = 0`)
-    .bind(key, size, id, source).run();
+     '$.preview480Key', ?, '$.preview480ByteSize', ?, '$.updatedAt', ?)
+     WHERE id = ? AND storage_key = ? AND updated_at = ? AND deleting = 0`)
+    .bind(key, size, updatedAt, id, source, expectedUpdatedAt).run();
   return result.meta.changes === 1;
 }
 

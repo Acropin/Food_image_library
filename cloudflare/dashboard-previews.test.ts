@@ -13,7 +13,7 @@ import sharp from 'sharp';
 import { processDashboardImage } from '../src/lib/images/dashboard-preview';
 import { handleDashboardApi, type DashboardEnv } from './dashboard';
 import { assetById, changeAssetStatus, countContributionsByProfile, listAssets, saveAsset, type DashboardAsset } from './dashboard-assets';
-import { versionPath } from './dashboard-image-cache';
+import { previewCacheTag, purgePreviewCache, versionPath } from './dashboard-image-cache';
 
 const origin = 'https://food-img.example';
 const OWNER_EMAIL = 'manish.rathaur.dev@gmail.com';
@@ -600,6 +600,65 @@ test('legacy preview backfill leaves the stored master untouched and skips compl
   const second = await f.call(path, post, { ...settings, IMAGES: {} as ImagesBinding });
   assert.deepEqual(await second.json(), { id: 'existing', status: 'already-ready' });
   assert.equal(f.objects.size, 2);
+});
+
+test('repairing a missing prebuilt object rotates its version and purges the cached preview', async (t) => {
+  const previewKey = 'food-assets/repair-preview/v1/preview-480.webp';
+  const asset = sample('repair-preview', { preview480Key: previewKey });
+  const f = fixture(t, [asset]);
+  const source = await sharp({ create: { width: 480, height: 320, channels: 3, background: '#9b6b42' } }).jpeg().toBuffer();
+  f.objects.set(asset.storageKey, source);
+  f.objects.set(previewKey, fakeWebp);
+
+  const oldPath = versionPath(asset);
+  assert.equal((await f.call(oldPath)).status, 200);
+  assert.ok(f.entries.has(oldPath), 'the old versioned preview is cached');
+
+  // Simulate an R2 preview object being removed or found invalid after it was cached.
+  f.objects.delete(previewKey);
+  const repaired = await f.call('/api/images/collection/repair-preview/preview', {
+    method: 'POST',
+    headers: admin,
+  }, { ...f.env, IMAGES: testBinding() });
+  assert.equal(repaired.status, 200);
+  assert.deepEqual(await repaired.json(), { id: asset.id, status: 'ready' });
+
+  const updated = await assetById(f.db, asset.id);
+  assert.ok(updated);
+  assert.notEqual(updated.updatedAt, asset.updatedAt, 'repair advances the asset version timestamp');
+  const newPath = versionPath(updated);
+  assert.notEqual(newPath, oldPath, 'repaired bytes receive a new immutable URL');
+  assert.equal(f.entries.has(oldPath), false, 'the previously cached response is purged');
+  assert.deepEqual(f.invalidatedTags, [previewCacheTag(asset.id)]);
+
+  const fresh = await f.call(newPath);
+  assert.equal(fresh.status, 200);
+  assert.equal(fresh.headers.get('Cloudflare-CDN-Cache-Control'), 'public, max-age=31536000');
+});
+
+test('cache invalidation retries hard purge, falls back to stale invalidation, and fails closed without a cache context', async () => {
+  let purges = 0;
+  let invalidations = 0;
+  const context = {
+    cache: {
+      async purge() {
+        purges += 1;
+        return { success: false, errors: ['temporary purge error'] };
+      },
+      async invalidate() {
+        invalidations += 1;
+        return { success: true, errors: [] };
+      },
+    },
+  } as unknown as ExecutionContext;
+
+  await purgePreviewCache(context, { id: 'invalidate-fallback' });
+  assert.equal(purges, 2);
+  assert.equal(invalidations, 1);
+  await assert.rejects(
+    purgePreviewCache(undefined, { id: 'missing-context' }),
+    /Workers Cache is unavailable/
+  );
 });
 
 test('dish claims serialize competing submissions and recover expired or rejected claims', async (t) => {
