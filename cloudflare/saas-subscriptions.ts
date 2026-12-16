@@ -92,6 +92,11 @@ export async function getOrCreateAcropinMonthlyPlan(
   const configured = env.RAZORPAY_SUBSCRIPTION_PLAN_ID?.trim();
   if (configured) {
     if (!/^plan_[A-Za-z0-9]+$/u.test(configured)) throw new Error('RAZORPAY_SUBSCRIPTION_PLAN_ID is invalid.');
+    const plan = await razorpayRequest<RazorpayPlan>(env, `/plans/${encodeURIComponent(configured)}`);
+    if (plan.id !== configured || plan.period !== 'monthly' || plan.interval !== 1 ||
+        plan.item?.amount !== ACROPIN_MONTHLY_AMOUNT_PAISE || plan.item?.currency !== 'INR') {
+      throw new Error('Configured Razorpay plan must be ₹99 INR billed every month. Remove RAZORPAY_SUBSCRIPTION_PLAN_ID to let Acropin create the correct plan automatically.');
+    }
     return configured;
   }
 
