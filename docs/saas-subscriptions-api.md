@@ -52,6 +52,7 @@ Use the same value for the Worker secret `RAZORPAY_WEBHOOK_SECRET`. Subscribe to
 - `subscription.authenticated`
 - `subscription.activated`
 - `subscription.charged`
+- `subscription.updated`
 - `subscription.pending`
 - `subscription.halted`
 - `subscription.paused`
@@ -63,7 +64,7 @@ Use the same value for the Worker secret `RAZORPAY_WEBHOOK_SECRET`. Subscribe to
 - `refund.failed`
 - `refund.speed_changed`
 
-The endpoint verifies Razorpay's HMAC signature over the exact raw request body and deduplicates event IDs. Subscription lifecycle events re-fetch the current subscription from Razorpay before changing entitlement. Refund events are linked to an Acropin subscription payment by Razorpay payment ID; processed refunds are recorded separately and update the payment's partial/full refund total. Refund notifications for payments not belonging to this subscription product are ignored. Refund recording does not itself cancel the recurring subscription; cancellation remains a separate subscription lifecycle action. Razorpay should retry a webhook when the endpoint returns a 5xx response.
+The endpoint verifies Razorpay's HMAC signature over the exact raw request body and deduplicates event IDs. Subscription lifecycle events re-fetch the current subscription from Razorpay before changing entitlement. Refund events are linked to an Acropin subscription payment by Razorpay payment ID; processed refunds are recorded separately and update the payment's partial/full refund total. Refund notifications for payments not belonging to this subscription product are ignored. Razorpay can also emit automatic-refund webhooks for payments that were never captured; those are retained in the refund audit ledger but excluded from customer refunded totals. Refund recording does not itself cancel the recurring subscription; cancellation remains a separate subscription lifecycle action. Razorpay should retry a webhook when the endpoint returns a 5xx response.
 
 ## Customer onboarding
 
