@@ -628,7 +628,7 @@ export default function App() {
     }
   };
 
-remove admin login handler  const handleSignOut = async () => {
+  const handleSignOut = async () => {
     setSigningOut(true);
     setSignOutError(null);
     try {
