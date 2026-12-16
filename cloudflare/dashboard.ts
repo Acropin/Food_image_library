@@ -1,6 +1,9 @@
 import { PHOTO_LIMIT_BYTES, PHOTO_LIMIT_MESSAGE } from '../src/lib/images/photo-limit';
 import { reserveUpload, releaseUploadReservation } from './dashboard-catalog';
-import { claimDish, commitDishClaim, releaseDishClaim } from './dashboard-dish-claims';
+import {
+  claimCustomerDish, claimDish, commitCustomerDishClaim, commitDishClaim,
+  releaseCustomerDishClaim, releaseDishClaim,
+} from './dashboard-dish-claims';
 import { mutateKvJson } from './dashboard-kv';
 import {
   ACROPIN_FIRST_MONTH_UPFRONT_PAISE,
@@ -1002,8 +1005,15 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const asset = change.current;
     await purgePreviewCache(ctx, change.previous);
     if (body.decision === 'reject') {
-      try { await releaseDishClaim(env.DB, asset.universalName, asset.id); }
-      catch (error) { console.error('Rejected dish claim will be recovered on its next submission:', error); }
+      try {
+        if (asset.visibility === 'private' && asset.contributorId?.startsWith('google_')) {
+          await releaseCustomerDishClaim(env.DB, asset.contributorId, asset.universalName, asset.id);
+        } else {
+          await releaseDishClaim(env.DB, asset.universalName, asset.id);
+        }
+      } catch (error) {
+        console.error('Rejected dish claim will be recovered on its next submission:', error);
+      }
     }
     return json({
       success: true,
@@ -1031,8 +1041,15 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const asset = change.current;
     await purgePreviewCache(ctx, change.previous);
     if (body.status === 'rejected') {
-      try { await releaseDishClaim(env.DB, asset.universalName, asset.id); }
-      catch (error) { console.error('Rejected dish claim will be recovered on its next submission:', error); }
+      try {
+        if (asset.visibility === 'private' && asset.contributorId?.startsWith('google_')) {
+          await releaseCustomerDishClaim(env.DB, asset.contributorId, asset.universalName, asset.id);
+        } else {
+          await releaseDishClaim(env.DB, asset.universalName, asset.id);
+        }
+      } catch (error) {
+        console.error('Rejected dish claim will be recovered on its next submission:', error);
+      }
     }
     return json({ asset });
   }
@@ -1155,25 +1172,35 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         return json({ error: 'Dish name must produce a valid library identity.' }, 400);
       }
       const subject = access.role === 'contributor' ? 'contributor:' + access.profile.id : 'dashboard-owner';
-      if (!await claimDish(env.DB, naming.universalName, assetId)) {
-        return json({ error: 'A contribution for this dish is already pending, approved, revoked, or being submitted.' }, 409);
+      const customerPrivateOwner = isCustomerPrivateUpload && contributor ? contributor.id : null;
+      const claimForDish = () => customerPrivateOwner
+        ? claimCustomerDish(env.DB, customerPrivateOwner, naming.universalName, assetId)
+        : claimDish(env.DB, naming.universalName, assetId);
+      const commitDishReservation = () => customerPrivateOwner
+        ? commitCustomerDishClaim(env.DB, customerPrivateOwner, naming.universalName, assetId)
+        : commitDishClaim(env.DB, naming.universalName, assetId);
+      const releaseDishReservation = () => customerPrivateOwner
+        ? releaseCustomerDishClaim(env.DB, customerPrivateOwner, naming.universalName, assetId)
+        : releaseDishClaim(env.DB, naming.universalName, assetId);
+      if (!await claimForDish()) {
+        return json({ error: 'An image for this dish is already pending or approved in this library or your restaurant account.' }, 409);
       }
       let reservationDay: string | null;
       try {
         reservationDay = await reserveUpload(env.DB, subject, contributorDailyLimit(env));
       } catch (error) {
-        await releaseDishClaim(env.DB, naming.universalName, assetId).catch(() => false);
+        await releaseDishReservation().catch(() => false);
         throw error;
       }
       if (!reservationDay) {
-        await releaseDishClaim(env.DB, naming.universalName, assetId);
+        await releaseDishReservation();
         return json({ error: 'Daily image upload limit reached.' }, 429);
       }
       if (customerSubscription) {
         if (!await reserveCustomerUsage(env.DB, customerSubscription, 'image-upload')) {
           await Promise.allSettled([
             releaseUploadReservation(env.DB, subject, reservationDay),
-            releaseDishClaim(env.DB, naming.universalName, assetId),
+            releaseDishReservation(),
           ]);
           return json({ error: 'Your monthly custom-image upload allowance is used up. It resets with your next billing cycle.', code: 'IMAGE_UPLOAD_QUOTA_REACHED' }, 429);
         }
@@ -1196,7 +1223,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         let lookupFailed = false;
         try { persisted = await assetById(env.DB, assetId); } catch { lookupFailed = true; }
         if (persisted) {
-          await commitDishClaim(env.DB, naming.universalName, assetId).catch((cleanupError) => {
+          await commitDishReservation().catch((cleanupError) => {
             console.error('Could not finalize dish claim after a committed upload:', cleanupError);
           });
         } else if (!lookupFailed) {
@@ -1217,7 +1244,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         }
         throw error;
       }
-      await commitDishClaim(env.DB, naming.universalName, assetId).catch((error) => {
+      await commitDishReservation().catch((error) => {
         // The persisted dashboard_assets row also protects this slug if the lease cannot be finalized.
         console.error('Could not finalize dish claim:', error);
       });
