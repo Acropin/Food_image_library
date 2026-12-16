@@ -1,7 +1,7 @@
 /// <reference types="@cloudflare/workers-types" />
 
 import { reserveUpload } from './dashboard-catalog';
-import { ACROPIN_MONTHLY_REQUEST_LIMIT } from './saas-subscriptions';
+import { ACROPIN_MONTHLY_REQUEST_LIMIT, getRazorpayMode } from './saas-subscriptions';
 import { lookupDashboardImages } from './dashboard-public-api';
 import { assetById } from './dashboard-assets';
 import { menuImageQuality, negotiatePhotoFormat } from '../src/lib/images/delivery-policy';
@@ -30,6 +30,7 @@ interface ApiKeyRow {
   subscription_id?: string | null;
   monthly_requests_limit?: number | null;
   subscription_status?: string | null;
+  subscription_mode?: 'test' | 'live' | null;
   subscription_current_start?: number | null;
   subscription_current_end?: number | null;
   subscription_start_at?: number | null;
@@ -87,6 +88,7 @@ const IMAGE_URL_TTL_SECONDS = 15 * 60;
 const API_CLIENT_COLUMNS = `id, label, requests_per_minute, requests_per_day, subscription_expires_at,
   owner_id, subscription_id, monthly_requests_limit,
   (SELECT status FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_status,
+  (SELECT razorpay_mode FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_mode,
   (SELECT current_start FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_current_start,
   (SELECT current_end FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_current_end,
   (SELECT start_at FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_start_at,
@@ -170,12 +172,12 @@ function ownerClient(): AuthenticatedClient {
   };
 }
 
-function customerClient(row: ApiKeyRow): AuthenticatedClient {
+function customerClient(row: ApiKeyRow, env: Env): AuthenticatedClient {
   const limits = TIER_LIMITS[row.tier ?? 'free'];
-  // Customer API keys from the previous one-time/free tier model are not
-  // grandfathered into recurring access. Every customer key must be linked to
-  // a current Razorpay subscription; the internal OWNER_API_KEY is separate.
+  // Customer API keys are valid only in the same Razorpay mode that created
+  // their subscription. Test-mode payments never authorize production traffic.
   const subscriptionActive = Boolean(row.subscription_id) &&
+    row.subscription_mode === getRazorpayMode(env) &&
     ['active', 'resumed'].includes(row.subscription_status || '') &&
     (row.subscription_current_end == null || row.subscription_current_end >= Math.floor(Date.now() / 1000));
   return {
@@ -227,7 +229,7 @@ async function authenticate(request: Request, env: Env): Promise<AuthenticatedCl
   const row = await env.DB.prepare(
     `SELECT ${API_CLIENT_COLUMNS}, tier FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL LIMIT 1`
   ).bind(keyHash).first<ApiKeyRow>();
-  return row ? customerClient(row) : null;
+  return row ? customerClient(row, env) : null;
 }
 
 async function enforceCustomerLimit(client: AuthenticatedClient, env: Env): Promise<Response | null> {
@@ -408,7 +410,7 @@ async function handleSignedDashboardAsset(request: Request, env: Env, url: URL, 
     WHERE id = ? AND revoked_at IS NULL LIMIT 1`)
     .bind(clientId).first<ApiKeyRow>();
   if (!row) return json({ error: 'The API key used to create this image link was revoked.' }, 401);
-  const client = customerClient(row);
+  const client = customerClient(row, env);
   let allowedDomain = '';
   if (!client.owner) {
     const normalized = normalizeDomainHost(domain);
@@ -669,7 +671,7 @@ async function handleSignedImage(request: Request, env: Env, url: URL, context: 
       `SELECT ${API_CLIENT_COLUMNS}, tier FROM api_keys WHERE id = ? AND revoked_at IS NULL LIMIT 1`
     ).bind(clientId).first<ApiKeyRow>();
     if (!row) return json({ error: 'The API key used to create this image link was revoked.' }, 401);
-    client = customerClient(row);
+    client = customerClient(row, env);
     if (!client.ownerId) return json({ error: 'This legacy image link is no longer supported. Fetch a fresh library response.' }, 403);
     const host = requestHost(request);
     if (!host || !(await findVerifiedCustomerDomain(env.DB, client.ownerId, host))) {
