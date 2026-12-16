@@ -1869,7 +1869,7 @@ export default function App() {
                       )}
                     </div>
                     <div>
-                      <label htmlFor="contribution-license" className="block text-[11px] text-slate-400 mb-1">License *</label>
+                      <label htmlFor="contribution-license" className="block text-[11px] text-slate-400 mb-1">Image rights / usage *</label>
                       <select
                         id="contribution-license"
                         value={effectiveContributionLicense}
@@ -1897,7 +1897,7 @@ export default function App() {
                       : 'Public shared-library images require CC0-1.0 or CC-BY-4.0 rights and team review before release.'}
                   </p>
 
-                  {licenseType === 'CC-BY-4.0' && (
+                  {effectiveContributionLicense === 'CC-BY-4.0' && (
                     <div>
                       <label className="block text-[11px] text-slate-400 mb-1">Required attribution *</label>
                       <input
