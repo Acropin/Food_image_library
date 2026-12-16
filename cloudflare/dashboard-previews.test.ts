@@ -1087,6 +1087,14 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   assert.equal(createBody.firstMonthInr, 199);
   assert.equal(createBody.recurringInr, 99);
   assert.equal(typeof createBody.keyId, 'string');
+
+  const changedFutureDefaults = await f.call('/api/admin/subscription-limits', {
+    method: 'PUT',
+    headers: { ...admin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ monthlyRequestsLimit: 4_321, monthlyImageUploadLimit: 8 }),
+  });
+  assert.equal(changedFutureDefaults.status, 200);
+  // The active subscription must retain the limits and source captured at creation.
   assert.equal((createdPlanBody?.item as { amount: number }).amount, 9_900);
   assert.deepEqual(createdSubscriptionBody?.addons, [{
     item: { name: 'First-month onboarding and image setup fee', amount: 10_000, currency: 'INR' },
