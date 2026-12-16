@@ -2434,7 +2434,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         'subscription.cancelled': 'cancelled',
         'subscription.completed': 'completed',
       };
-      const status = String(authoritative.status || eventStatus[event.event] || entity?.status || 'created');
+      const status = String(authoritative.status || eventStatus[event.event ?? ''] || entity?.status || 'created');
       if (!['created', 'authenticated', 'active', 'pending', 'halted', 'paused', 'cancelled', 'completed', 'expired'].includes(status)) {
         throw new Error('Razorpay returned an unsupported subscription state.');
       }
