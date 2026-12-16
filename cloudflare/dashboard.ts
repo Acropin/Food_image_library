@@ -435,7 +435,7 @@ function isAllowedContributorRequest(request: Request, pathname: string): boolea
     method === 'POST' &&
     (
       ['/api/images/upload', '/api/images/process-url', '/api/ml/inspect', '/api/dataset/targets/import', '/api/dataset/targets/add',
-        '/api/restaurant/subscription/create', '/api/restaurant/subscription/verify', '/api/restaurant/subscription/cancel',
+        '/api/restaurant/subscription/create', '/api/restaurant/subscription/verify', '/api/restaurant/subscription/cancel', '/api/restaurant/subscription/resume',
         '/api/restaurant/api-key', '/api/restaurant/domains', '/api/restaurants'].includes(pathname) ||
       /^\/api\/restaurant\/domains\/[^/]+\/verify$/u.test(pathname) ||
       /^\/api\/restaurants\/[^/]+\/(?:import-preview|import-commit)$/u.test(pathname)
@@ -1666,6 +1666,32 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         ? 'Subscription is active. You can now create your API key.'
         : 'Authorization was verified. API access will activate when Razorpay confirms the subscription activation webhook.',
     });
+  }
+
+  if (pathname === '/api/restaurant/subscription/resume' && method === 'POST') {
+    const ownerId = ownerIdForAccess(access);
+    const subscription = await latestOwnerSubscription(env.DB, ownerId);
+    if (!subscription) return json({ error: 'No subscription was found.' }, 404);
+    if (subscription.status !== 'paused') {
+      return json({ error: 'Only a paused Razorpay subscription can be resumed from this screen.', status: subscription.status }, 409);
+    }
+    const resumed = await razorpayRequest<RazorpaySubscription>(
+      env,
+      `/subscriptions/${encodeURIComponent(subscription.razorpay_subscription_id)}/resume`,
+      { method: 'POST', body: JSON.stringify({ resume_at: 'now' }) },
+    );
+    await env.DB.prepare(`UPDATE acropin_subscriptions SET status = ?,
+      current_start = ?, current_end = ?, charge_at = ?, start_at = ?, end_at = ?,
+      paid_count = ?, total_count = ?, updated_at = ?
+      WHERE razorpay_subscription_id = ? AND owner_id = ?`)
+      .bind(
+        resumed.status || 'resumed', resumed.current_start ?? subscription.current_start,
+        resumed.current_end ?? subscription.current_end, resumed.charge_at ?? subscription.charge_at,
+        resumed.start_at ?? subscription.start_at, resumed.end_at ?? subscription.end_at,
+        resumed.paid_count ?? subscription.paid_count, resumed.total_count ?? subscription.total_count,
+        new Date().toISOString(), subscription.razorpay_subscription_id, ownerId,
+      ).run();
+    return json({ success: true, status: resumed.status || 'resumed' });
   }
 
   if (pathname === '/api/restaurant/subscription/cancel' && method === 'POST') {
