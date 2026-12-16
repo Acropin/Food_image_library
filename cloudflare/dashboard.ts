@@ -2126,6 +2126,14 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       payload?: {
         subscription?: { entity?: RazorpaySubscription & { customer_id?: string; ended_at?: number; cancel_at_cycle_end?: boolean } };
         payment?: { entity?: RazorpayPayment };
+        refund?: { entity?: {
+          id?: string;
+          payment_id?: string;
+          amount?: number;
+          currency?: string;
+          status?: string;
+          created_at?: number;
+        } };
       };
     };
     try {
@@ -2133,11 +2141,65 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     } catch {
       return json({ error: 'Invalid webhook JSON.' }, 400);
     }
-    if (!event.event?.startsWith('subscription.')) return json({ received: true, ignored: true });
-
+    const isRefundEvent = /^refund\.(?:created|processed|failed|speed_changed)$/u.test(event.event || '');
+    const isSubscriptionEvent = Boolean(event.event?.startsWith('subscription.'));
     const entity = event.payload?.subscription?.entity;
-    const subscriptionId = String(entity?.id || '');
-    if (!/^sub_[A-Za-z0-9]+$/u.test(subscriptionId)) return json({ error: 'Webhook is missing a valid subscription ID.' }, 400);
+    const refund = event.payload?.refund?.entity;
+    const paymentEntity = event.payload?.payment?.entity;
+    let subscriptionId = '';
+
+    if (isRefundEvent) {
+      const paymentId = String(refund?.payment_id || paymentEntity?.id || '');
+      const refundId = String(refund?.id || '');
+      if (!/^pay_[A-Za-z0-9]+$/u.test(paymentId) || !/^rfnd_[A-Za-z0-9]+$/u.test(refundId)) {
+        return json({ error: 'Refund webhook is missing a valid refund or payment ID.' }, 400);
+      }
+
+      let linkedPayment = await env.DB.prepare(`SELECT razorpay_subscription_id, owner_id
+        FROM acropin_subscription_payments WHERE razorpay_payment_id = ? LIMIT 1`)
+        .bind(paymentId)
+        .first<{ razorpay_subscription_id: string; owner_id: string }>();
+
+      // A refund notification can race the subscription.charged delivery. If
+      // its payment entity carries subscription_id, reconstruct the association
+      // only after verifying that subscription belongs to this Acropin product.
+      if (!linkedPayment && paymentEntity?.subscription_id && paymentEntity.id === paymentId) {
+        const parent = await env.DB.prepare(`SELECT owner_id
+          FROM acropin_subscriptions WHERE razorpay_subscription_id = ? LIMIT 1`)
+          .bind(paymentEntity.subscription_id)
+          .first<{ owner_id: string }>();
+        if (parent) {
+          await env.DB.prepare(`INSERT OR IGNORE INTO acropin_subscription_payments
+            (razorpay_payment_id, razorpay_subscription_id, owner_id, amount_paise, currency, status, paid_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+            .bind(paymentId, paymentEntity.subscription_id, parent.owner_id,
+              Math.max(0, Math.floor(Number(paymentEntity.amount) || 0)),
+              paymentEntity.currency || 'INR',
+              paymentEntity.status || (paymentEntity.captured ? 'captured' : 'authorized'),
+              paymentEntity.created_at ?? null, new Date().toISOString())
+            .run();
+          linkedPayment = await env.DB.prepare(`SELECT razorpay_subscription_id, owner_id
+            FROM acropin_subscription_payments WHERE razorpay_payment_id = ? LIMIT 1`)
+            .bind(paymentId)
+            .first<{ razorpay_subscription_id: string; owner_id: string }>();
+        }
+      }
+
+      // The shared Razorpay webhook may receive refunds for unrelated products.
+      if (!linkedPayment) return json({ received: true, ignored: true });
+      if (paymentEntity?.subscription_id && paymentEntity.subscription_id !== linkedPayment.razorpay_subscription_id) {
+        return json({ error: 'Refund payment does not match its recorded subscription.' }, 400);
+      }
+      subscriptionId = linkedPayment.razorpay_subscription_id;
+    } else if (isSubscriptionEvent) {
+      subscriptionId = String(entity?.id || '');
+      if (!/^sub_[A-Za-z0-9]+$/u.test(subscriptionId)) {
+        return json({ error: 'Webhook is missing a valid subscription ID.' }, 400);
+      }
+    } else {
+      return json({ received: true, ignored: true });
+    }
+
     const eventHeaderId = request.headers.get('X-Razorpay-Event-Id');
     const eventKey = eventHeaderId && /^[A-Za-z0-9_-]{8,160}$/u.test(eventHeaderId)
       ? eventHeaderId
@@ -2167,6 +2229,81 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       const local = await env.DB.prepare('SELECT owner_id, razorpay_plan_id FROM acropin_subscriptions WHERE razorpay_subscription_id = ? LIMIT 1')
         .bind(subscriptionId).first<{ owner_id: string; razorpay_plan_id: string }>();
       if (!local) throw new Error('Webhook subscription does not exist in Acropin billing records.');
+      const now = new Date().toISOString();
+      if (isRefundEvent) {
+        const refundId = String(refund?.id || '');
+        const paymentId = String(refund?.payment_id || paymentEntity?.id || '');
+        const amountPaise = Math.max(0, Math.floor(Number(refund?.amount) || 0));
+        const eventRefundStatus = event.event === 'refund.processed'
+          ? 'processed'
+          : event.event === 'refund.failed'
+            ? 'failed'
+            : String(refund?.status || (event.event === 'refund.created' ? 'created' : 'pending'));
+        if (!['created', 'pending', 'processed', 'failed'].includes(eventRefundStatus)) {
+          throw new Error('Razorpay returned an unsupported refund state.');
+        }
+
+        await env.DB.prepare(`INSERT INTO acropin_subscription_refunds
+          (razorpay_refund_id, razorpay_payment_id, razorpay_subscription_id, owner_id,
+           amount_paise, currency, status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(razorpay_refund_id) DO UPDATE SET
+            amount_paise = excluded.amount_paise,
+            currency = excluded.currency,
+            status = CASE
+              WHEN acropin_subscription_refunds.status = 'processed' AND excluded.status <> 'processed'
+                THEN acropin_subscription_refunds.status
+              ELSE excluded.status
+            END,
+            updated_at = excluded.updated_at`)
+          .bind(refundId, paymentId, subscriptionId, local.owner_id, amountPaise,
+            refund?.currency || paymentEntity?.currency || 'INR', eventRefundStatus,
+            refund?.created_at ? new Date(refund.created_at * 1000).toISOString() : now, now)
+          .run();
+
+        const [refundTotals, paymentRecord] = await Promise.all([
+          env.DB.prepare(`SELECT COALESCE(SUM(amount_paise), 0) AS amount
+            FROM acropin_subscription_refunds
+            WHERE razorpay_payment_id = ? AND status = 'processed'`)
+            .bind(paymentId).first<{ amount: number }>(),
+          env.DB.prepare(`SELECT amount_paise, amount_refunded_paise, status
+            FROM acropin_subscription_payments
+            WHERE razorpay_payment_id = ? AND razorpay_subscription_id = ? LIMIT 1`)
+            .bind(paymentId, subscriptionId)
+            .first<{ amount_paise: number; amount_refunded_paise: number; status: string }>(),
+        ]);
+        if (!paymentRecord) throw new Error('Refund payment record disappeared during processing.');
+
+        const payloadRefunded = Number(paymentEntity?.amount_refunded);
+        const aggregatedRefunded = Math.max(0, Number(refundTotals?.amount) || 0);
+        const effectiveRefunded = Math.min(paymentRecord.amount_paise,
+          Math.max(aggregatedRefunded, Number.isFinite(payloadRefunded) ? payloadRefunded : 0,
+            paymentRecord.amount_refunded_paise || 0));
+        const normalizedRefundStatus = effectiveRefunded >= paymentRecord.amount_paise
+          ? 'full'
+          : effectiveRefunded > 0 ? 'partial' : null;
+        const paymentStatus = normalizedRefundStatus === 'full'
+          ? 'refunded'
+          : normalizedRefundStatus === 'partial' ? 'partially_refunded' : paymentRecord.status;
+
+        await env.DB.prepare(`UPDATE acropin_subscription_payments
+          SET amount_refunded_paise = ?, refund_status = ?, status = ?
+          WHERE razorpay_payment_id = ? AND razorpay_subscription_id = ?`)
+          .bind(effectiveRefunded, normalizedRefundStatus, paymentStatus, paymentId, subscriptionId)
+          .run();
+
+        await env.DB.prepare(`UPDATE acropin_razorpay_webhook_events
+          SET status = 'processed', processed_at = ? WHERE event_key = ?`)
+          .bind(now, eventKey).run();
+        return json({
+          received: true,
+          processed: true,
+          paymentId,
+          refundedAmountPaise: effectiveRefunded,
+          refundStatus: normalizedRefundStatus,
+        });
+      }
+
       // Webhooks can be delayed or arrive out of order. Re-read the provider's
       // current state so an older "pending" event cannot downgrade an active plan.
       const authoritative = await razorpayRequest<RazorpaySubscription>(
@@ -2192,8 +2329,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       if (!['created', 'authenticated', 'active', 'pending', 'halted', 'paused', 'cancelled', 'completed', 'expired'].includes(status)) {
         throw new Error('Razorpay returned an unsupported subscription state.');
       }
-      const payment = event.payload?.payment?.entity;
-      const now = new Date().toISOString();
+      const payment = paymentEntity;
       await env.DB.prepare(`UPDATE acropin_subscriptions SET status = ?, current_start = ?,
         current_end = ?, charge_at = ?, start_at = ?, end_at = ?, paid_count = ?,
         total_count = ?,
