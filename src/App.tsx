@@ -113,6 +113,39 @@ interface AuthStatusResponse {
   contributor?: SignedInContributor | null;
 }
 
+interface CustomerSubscriptionView {
+  id: string;
+  owner_id: string;
+  razorpay_subscription_id: string;
+  status: string;
+  current_start: number | null;
+  current_end: number | null;
+  cancel_at_cycle_end: number;
+  paid_count: number;
+  total_count: number;
+}
+
+interface CustomerBillingInfo {
+  razorpayConfigured: boolean;
+  pricing: {
+    firstMonthInr: number;
+    recurringInr: number;
+    apiRequestsPerCycle: number;
+    customImageUploadsPerCycle: number;
+  };
+  subscription: CustomerSubscriptionView | null;
+  subscriptionActive: boolean;
+  usage: {
+    apiRequestsUsed: number;
+    customImagesUploaded: number;
+    monthlyApiLimit: number;
+    monthlyCustomImageLimit: number;
+    periodEnd: number;
+  } | null;
+  apiKey: { id: string; prefix: string | null; label: string; createdAt: string } | null;
+  domains: Array<{ id: string; hostname: string; verification_token: string; verified_at: string | null; created_at: string }>;
+}
+
 export default function App() {
   const [accessState, setAccessState] = useState<AccessState>('checking');
   const [isAdmin, setIsAdmin] = useState(false);
@@ -129,7 +162,6 @@ export default function App() {
   const [roleView, setRoleView] = useState<UserRoleView>('landing');
   const hasAutoRoutedRef = useRef(false);
   const [activeTab, setActiveTab] = useState<'inventory' | 'processor' | 'queue' | 'assets' | 'contributors' | 'leaderboard' | 'restaurant_plan'>('inventory');
-  const [billingCycle, setBillingCycle] = useState<'monthly' | 'yearly'>('yearly');
   const [inputMode, setInputMode] = useState<'upload' | 'bulk' | 'url'>('upload');
   const [selectionError, setSelectionError] = useState<string | null>(null);
   const [bulkWarning, setBulkWarning] = useState<string | null>(null);
@@ -166,19 +198,14 @@ export default function App() {
   const dishTitle = selectedTarget?.name ?? customDishName.trim();
   const universalSlug = selectedTarget?.universalSlug ?? (dishTitle ? dishTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') : '');
 
-  // Restaurant Billing & Razorpay Checkout state
-  const [billingInfo, setBillingInfo] = useState<{
-    razorpayConfigured: boolean;
-    billing: {
-      keyPrefix: string;
-      plan: 'free' | 'monthly' | 'yearly';
-      subscriptionExpiresAt: number | null;
-      lastPaymentId?: string;
-    } | null;
-  } | null>(null);
-  const [checkoutBusy, setCheckoutBusy] = useState<'free' | 'monthly' | 'yearly' | null>(null);
+  // Acropin SaaS subscription, API key and verified domain state
+  const [billingInfo, setBillingInfo] = useState<CustomerBillingInfo | null>(null);
+  const [checkoutBusy, setCheckoutBusy] = useState<'monthly' | null>(null);
   const [checkoutNotice, setCheckoutNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [issuedApiKey, setIssuedApiKey] = useState<string | null>(null);
+  const [domainInput, setDomainInput] = useState('');
+  const [domainBusy, setDomainBusy] = useState(false);
+  const [domainNotice, setDomainNotice] = useState<string | null>(null);
 
   // Review Queue state
   const [pendingAssets, setPendingAssets] = useState<ImageAsset[]>([]);
