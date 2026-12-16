@@ -7,14 +7,16 @@ export async function claimDish(db: D1Database, universalName: string, assetId: 
   const leaseExpiresAt = nowMs + Math.max(30_000, leaseMs);
   const sql = `INSERT INTO dashboard_dish_claims (universal_name, asset_id, lease_expires_at, updated_at)
     SELECT ?, ?, ?, ?
-    WHERE NOT EXISTS (SELECT 1 FROM dashboard_assets WHERE universal_name = ? AND deleting = 0 AND status IN (${activeStatuses}))
+    WHERE NOT EXISTS (SELECT 1 FROM dashboard_assets WHERE universal_name = ? AND deleting = 0 AND status IN (${activeStatuses})
+      AND coalesce(visibility, 'public') = 'public')
     ON CONFLICT(universal_name) DO UPDATE SET asset_id = excluded.asset_id,
       lease_expires_at = excluded.lease_expires_at, updated_at = excluded.updated_at
     WHERE (
       (dashboard_dish_claims.lease_expires_at IS NOT NULL AND dashboard_dish_claims.lease_expires_at <= ?)
       OR (dashboard_dish_claims.lease_expires_at IS NULL AND NOT EXISTS (SELECT 1 FROM dashboard_assets WHERE id = dashboard_dish_claims.asset_id AND deleting = 0 AND status IN (${activeStatuses})))
     )
-    AND NOT EXISTS (SELECT 1 FROM dashboard_assets WHERE universal_name = ? AND deleting = 0 AND status IN (${activeStatuses}))`;
+    AND NOT EXISTS (SELECT 1 FROM dashboard_assets WHERE universal_name = ? AND deleting = 0 AND status IN (${activeStatuses})
+      AND coalesce(visibility, 'public') = 'public')`;
   const result = await db.prepare(sql).bind(universalName, assetId, leaseExpiresAt, updatedAt, universalName, nowMs, universalName).run();
   return result.meta.changes === 1;
 }
