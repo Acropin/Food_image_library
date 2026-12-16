@@ -1449,7 +1449,7 @@ export default function App() {
                       Rotate API key
                     </button>
                   )}
-                  {!billingInfo.subscription.cancel_at_cycle_end && (
+                  {!billingInfo.subscription?.cancel_at_cycle_end && (
                     <button type="button" onClick={() => void handleCancelSubscription()}
                       className="inline-flex min-h-10 items-center justify-center rounded-lg border border-rose-900 px-4 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-950/40">
                       Cancel automatic renewal
