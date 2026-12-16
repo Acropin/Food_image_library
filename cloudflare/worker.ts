@@ -358,7 +358,7 @@ function signatureTextToBytes(value: string): Uint8Array | null {
 
 async function signDashboardAssetUrl(env: Env, clientId: string, assetId: string, domain: string, origin: string): Promise<string> {
   if (!env.IMAGE_URL_SECRET) throw new Error('IMAGE_URL_SECRET is not configured on the Worker.');
-  const expires = Math.floor(Date.now() / 1000) + 300;
+  const expires = Math.floor(Date.now() / 1000) + 3_600;
   const payload = `${clientId}\n${assetId}\n480\n${domain}\n${expires}`;
   const key = await importImageSigningKey(env, 'sign');
   const signed = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload));
@@ -369,7 +369,7 @@ async function signDashboardAssetUrl(env: Env, clientId: string, assetId: string
 
 async function verifyDashboardAssetUrl(env: Env, clientId: string, assetId: string, domain: string, expires: number, signatureText: string): Promise<boolean> {
   const now = Math.floor(Date.now() / 1000);
-  if (!Number.isSafeInteger(expires) || expires < now || expires > now + 330) return false;
+  if (!Number.isSafeInteger(expires) || expires < now || expires > now + 3_630) return false;
   if (!env.IMAGE_URL_SECRET) return false;
   const signature = signatureTextToBytes(signatureText);
   if (!signature) return false;
