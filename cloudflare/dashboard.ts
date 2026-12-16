@@ -260,16 +260,16 @@ async function reserveCustomerUsage(
   const column = api ? 'api_request_count' : 'custom_image_upload_count';
   const limit = api ? subscription.monthly_requests_limit : subscription.monthly_image_upload_limit;
   const result = await db.prepare(`INSERT INTO customer_usage
-    (owner_id, subscription_id, period_start, period_end, api_request_count, custom_image_upload_count, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(owner_id, period_start) DO UPDATE SET
+    (owner_id, razorpay_mode, subscription_id, period_start, period_end, api_request_count, custom_image_upload_count, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(owner_id, razorpay_mode, period_start) DO UPDATE SET
       subscription_id = excluded.subscription_id,
       period_end = excluded.period_end,
       ${column} = customer_usage.${column} + 1,
       updated_at = excluded.updated_at
     WHERE customer_usage.${column} < ?`)
-    .bind(subscription.owner_id, subscription.razorpay_subscription_id, start, end,
-      api ? 1 : 0, api ? 0 : 1, now, limit).run();
+    .bind(subscription.owner_id, subscription.razorpay_mode, subscription.razorpay_subscription_id,
+      start, end, api ? 1 : 0, api ? 0 : 1, now, limit).run();
   return result.meta.changes === 1;
 }
 
@@ -277,15 +277,15 @@ async function releaseCustomerImageUpload(db: D1Database, subscription: AcropinS
   const { start } = subscriptionUsageWindow(subscription);
   await db.prepare(`UPDATE customer_usage SET custom_image_upload_count = CASE
     WHEN custom_image_upload_count > 0 THEN custom_image_upload_count - 1 ELSE 0 END,
-    updated_at = ? WHERE owner_id = ? AND period_start = ?`)
-    .bind(new Date().toISOString(), subscription.owner_id, start).run();
+    updated_at = ? WHERE owner_id = ? AND razorpay_mode = ? AND period_start = ?`)
+    .bind(new Date().toISOString(), subscription.owner_id, subscription.razorpay_mode, start).run();
 }
 
 async function readCustomerUsage(db: D1Database, subscription: AcropinSubscriptionRow) {
   const { start, end } = subscriptionUsageWindow(subscription);
   const row = await db.prepare(`SELECT api_request_count, custom_image_upload_count
-    FROM customer_usage WHERE owner_id = ? AND period_start = ? LIMIT 1`)
-    .bind(subscription.owner_id, start)
+    FROM customer_usage WHERE owner_id = ? AND razorpay_mode = ? AND period_start = ? LIMIT 1`)
+    .bind(subscription.owner_id, subscription.razorpay_mode, start)
     .first<{ api_request_count: number; custom_image_upload_count: number }>();
   return {
     periodStart: start,
