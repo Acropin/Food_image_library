@@ -71,6 +71,7 @@ const TIER_LIMITS = {
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_IMAGE_SOURCE_BYTES = 20 * 1024 * 1024;
 const IMAGE_URL_TTL_SECONDS = 15 * 60;
+const VARIANT_SIZES = new Set(['128', '480', '960', '1600']);
 const API_CLIENT_COLUMNS = `id, label, requests_per_minute, requests_per_day, subscription_expires_at,
   owner_id, subscription_id, monthly_requests_limit,
   (SELECT monthly_requests_limit FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_monthly_requests_limit,
@@ -285,23 +286,6 @@ async function importImageSigningKey(env: Env, usage: 'sign' | 'verify'): Promis
     false,
     [usage]
   );
-}
-
-async function signImageUrls(
-  signingKey: CryptoKey,
-  clientId: string,
-  slug: string,
-  sizes: string[],
-  origin: string
-): Promise<Record<string, string>> {
-  const expires = Math.floor(Date.now() / 1000) + IMAGE_URL_TTL_SECONDS;
-  const payload = `${clientId}\n${slug}\n${expires}`;
-  const signature = await crypto.subtle.sign('HMAC', signingKey, new TextEncoder().encode(payload));
-  const signatureText = toBase64Url(new Uint8Array(signature));
-  return Object.fromEntries(sizes.map((size) => {
-    const signedPath = `/api/v1/images/${encodeURIComponent(slug)}/${size}.webp?client=${encodeURIComponent(clientId)}&exp=${expires}&sig=${signatureText}`;
-    return [size, new URL(signedPath, origin).toString()];
-  }));
 }
 
 async function verifyImageUrl(
@@ -534,6 +518,14 @@ async function handleDashboardLibraryLookup(
   headers.set('Cache-Control', 'private, no-store');
   headers.set('Vary', 'Origin');
   return new Response(response.body, { status: response.status, headers });
+}
+
+function dimensionsAtMaxEdge(width: number, height: number, maxEdge: number): { width: number; height: number } {
+  const scale = Math.min(1, maxEdge / Math.max(width, height));
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
 }
 
 async function handleSignedImage(request: Request, env: Env, url: URL, context: ExecutionContext): Promise<Response> {
