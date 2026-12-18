@@ -49,7 +49,7 @@ export interface FoodImageClientOptions {
 }
 
 export declare class FoodImageApiError extends Error {
-  constructor(message: string, options: { status?: number; retryAfterSeconds?: number; contact?: string });
+  constructor(message: string, options?: { status?: number; retryAfterSeconds?: number; contact?: string });
   status?: number;
   retryAfterSeconds?: number;
   contact?: string;

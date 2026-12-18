@@ -1,50 +1,46 @@
-# Contributing to Acropin-SharpVips
+# Contributing to Acropin Food Image Library
 
-Thank you for helping grow the shared restaurant menu image library and Cloudflare edge API.
+Thank you for helping improve the shared restaurant-menu image library and its managed API.
 
-## Architecture Overview
+## Architecture
 
-- **Frontend (`src/`)**: Vite + React + TypeScript UI with three distinct role flows:
-  - **Visitor**: Public approved catalog and contributor leaderboard (no sign-in required).
-  - **Contributor (GitHub OAuth)**: Mobile-friendly single and bulk dish photo uploads, target inventory progress, and monthly leaderboard.
-  - **Restaurant Owner (Google OAuth)**: Restaurant dish photo staging/review queue, subscription plans, and `/api/v1/catalog` Web API access.
-- **Backend (`cloudflare/`)**:
-  - `cloudflare/worker.ts`: Main Cloudflare Worker entrypoint serving static assets (`env.ASSETS`), `/api/v1/*` edge APIs (with Durable Object per-key rate limiting and `caches.default` edge caching), and delegating `/api/*` dashboard routes.
-  - `cloudflare/dashboard.ts`: Dashboard OAuth (GitHub & Google PKCE), D1 `app_kv` persistence, R2 `FOOD_ASSETS` storage, and Cloudflare Images WebP optimization/watermarking.
-  - `cloudflare/migrations/`: D1 SQL schema migrations.
+- **Frontend (`src/`)**: Vite, React, and TypeScript dashboard for visitors, GitHub-authenticated contributors, and Google-authenticated restaurant customers.
+- **Cloudflare Worker (`cloudflare/worker.ts`)**: Production entry point for static assets, public catalog endpoints, subscription-backed customer APIs, signed image delivery, and scheduled maintenance.
+- **Dashboard services (`cloudflare/dashboard.ts`)**: OAuth, customer and contributor access, D1 persistence, R2 image operations, subscription billing, and administrative routes.
+- **Image package (`packages/food-images/`)**: Reviewed, license-aware catalog packaged for npm.
+- **Local server (`server.ts`)**: Express development/compatibility server; production API delivery is handled by the Cloudflare Worker.
 
-## Local Setup
+## Local setup
 
-```bash
+```sh
 git clone https://github.com/Acropin/Food_image_library.git
 cd Food_image_library
-npm install
+npm ci
 ```
 
-Copy `.env.example` if running the local Express development server, or use Wrangler for Cloudflare Worker development.
+Use `.env.example` only for local development. Cloudflare and Razorpay secrets must be configured through their intended secret stores, never committed to the repository.
 
-## Required Checks Before Opening a PR
+## Required checks
 
-Run all checks locally and ensure they pass with zero errors:
+Run the checks before opening a pull request:
 
-```bash
+```sh
+npm run build:food-images
 npm test
 npm run lint
 npm run cloudflare:lint
+npm audit --audit-level=high
 npm run build
 ```
 
-## Deployment (Maintainers)
+## Production changes
 
-```bash
-npm run build
-npm run cloudflare:migrate
-npm run cloudflare:deploy
-```
+Production changes are gated. Follow [the image-delivery rollout runbook](docs/food-image-rollout.md) and [the SaaS API guide](docs/saas-subscriptions-api.md). Back up D1, verify pending migration state, and complete the documented test-mode checks before applying remote migrations or deploying Worker code. Do not run `cloudflare:migrate` or `cloudflare:deploy` as an unreviewed one-step shortcut.
 
-## Pull Request Guidelines
+## Pull request guidelines
 
-- Keep changes focused and well-typed (no `any` leaks or suppressed TypeScript errors).
-- Preserve role isolation between Visitors, Contributors (GitHub), and Restaurant Owners (Google).
-- Never commit secrets, `.env*` files, or `.wrangler/` state.
-- Add unit tests under `src/lib/**` for new catalog, auth, or storage logic.
+- Keep changes focused, typed, and backed by tests.
+- Preserve isolation between visitors, GitHub contributors, Google customers, and administrators.
+- Avoid duplicate helpers and dead code; prefer the existing service/module boundaries.
+- Never commit secrets, `.env*` files, tokens, or `.wrangler/` state.
+- Include migration and rollback notes whenever a change alters persistent D1 or R2 data.

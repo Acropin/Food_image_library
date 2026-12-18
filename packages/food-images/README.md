@@ -33,7 +33,7 @@ const vegetarian = searchFoodImages('pizza', { tags: ['vegetarian'] });
 
 ## Use the managed live API
 
-The managed API is a subscription-backed service. Access requires an approved customer account and an active Razorpay subscription. Pricing, quota policy, onboarding, and operational requirements are maintained in the [SaaS API guide](../../docs/saas-subscriptions-api.md). Never put an owner key in an application. Keep customer API keys on your server and proxy image requests when the key must remain private.
+The managed API is a subscription-backed service. Access requires an approved customer account and an active Razorpay subscription. Pricing, quota policy, onboarding, and operational requirements are maintained in the [SaaS API guide](../../docs/saas-subscriptions-api.md). Never put an owner key in an application. Keep customer API keys on your server and proxy image requests when the key must remain private. Register and verify the customer hostname in the dashboard; SDK lookups send it in `X-Acropin-Domain`.
 
 ```ts
 import { createFoodImageClient } from 'acropin-food-images';
@@ -41,6 +41,7 @@ import { createFoodImageClient } from 'acropin-food-images';
 const images = createFoodImageClient({
   baseUrl: process.env.ACROPIN_FOOD_API_URL!, // Cloudflare Worker origin
   apiKey: process.env.ACROPIN_FOOD_API_KEY!, // subscription-backed customer key
+  domain: process.env.ACROPIN_CUSTOMER_DOMAIN!, // DNS-verified hostname, e.g. menu.example.com
 });
 
 const firstPage = await images.search('pizza', { limit: 20 });
