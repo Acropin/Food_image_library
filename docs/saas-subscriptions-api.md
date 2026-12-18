@@ -14,6 +14,8 @@ This document describes the customer subscription flow implemented in the Worker
 - Administrators can change the defaults for new subscriptions in the dashboard or through `GET/PUT /api/admin/subscription-limits`.
   Existing subscriptions retain the limits stored when they were created.
 - The API key also has a 120 requests/minute and 5,000 requests/day ceiling. The per-cycle quota is an additional hard limit.
+- Every accepted signed image delivery counts once toward the monthly API request allowance and is also shown in a separate image-delivery counter. Invalid links, unverified domains, unavailable assets and requests rejected by the quota are not counted as image deliveries.
+- Customer-generated image links are signed for one hour. Revoked keys, expired subscriptions, removed domain verification or withdrawn asset approval are rechecked at delivery time.
 - API usage includes both library lookup calls and signed image-delivery requests.
 - Usage resets using Razorpay's current billing-cycle timestamps.
 
