@@ -2373,27 +2373,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         if (!['created', 'pending', 'processed', 'failed'].includes(eventRefundStatus)) {
           throw new Error('Razorpay returned an unsupported refund state.');
         }
-
-        await env.DB.prepare(`INSERT INTO acropin_subscription_refunds
-          (razorpay_refund_id, razorpay_payment_id, razorpay_subscription_id, owner_id,
-           amount_paise, currency, status, is_auto_refund, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(razorpay_refund_id) DO UPDATE SET
-            amount_paise = excluded.amount_paise,
-            currency = excluded.currency,
-            is_auto_refund = MAX(acropin_subscription_refunds.is_auto_refund, excluded.is_auto_refund),
-            status = CASE
-              WHEN acropin_subscription_refunds.status = 'processed' AND excluded.status <> 'processed'
-                THEN acropin_subscription_refunds.status
-              ELSE excluded.status
-            END,
-            updated_at = excluded.updated_at`)
-          .bind(refundId, paymentId, subscriptionId, local.owner_id, amountPaise,
-            refund?.currency || paymentEntity?.currency || 'INR', eventRefundStatus, isAutoRefund ? 1 : 0,
-            refund?.created_at ? new Date(refund.created_at * 1000).toISOString() : now, now)
-          .run();
-
         if (amountPaise <= 0) throw new Error('Razorpay refund amount must be positive.');
+
         const paymentRecord = await env.DB.prepare(`SELECT amount_paise, currency, amount_refunded_paise, status
           FROM acropin_subscription_payments
           WHERE razorpay_payment_id = ? AND razorpay_subscription_id = ? LIMIT 1`)
@@ -2404,6 +2385,26 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         if (refundCurrency !== paymentRecord.currency || amountPaise > paymentRecord.amount_paise) {
           throw new Error('Refund amount or currency does not match the recorded payment.');
         }
+
+        await env.DB.prepare(`INSERT INTO acropin_subscription_refunds
+          (razorpay_refund_id, razorpay_payment_id, razorpay_subscription_id, owner_id,
+           amount_paise, currency, status, is_auto_refund, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(razorpay_refund_id) DO UPDATE SET
+            amount_paise = excluded.amount_paise,
+            currency = excluded.currency,
+            is_auto_refund = MAX(acropin_subscription_refunds.is_auto_refund, excluded.is_auto_refund),
+            status = CASE
+              WHEN acropin_subscription_refunds.status = 'processed' THEN 'processed'
+              WHEN acropin_subscription_refunds.status = 'failed' AND excluded.status IN ('created', 'pending')
+                THEN 'failed'
+              ELSE excluded.status
+            END,
+            updated_at = excluded.updated_at`)
+          .bind(refundId, paymentId, subscriptionId, local.owner_id, amountPaise,
+            refundCurrency, eventRefundStatus, isAutoRefund ? 1 : 0,
+            refund?.created_at ? new Date(refund.created_at * 1000).toISOString() : now, now)
+          .run();
 
         // Aggregate processed refund rows inside one D1 UPDATE. This avoids a
         // read-then-write race when Razorpay delivers two refund events together.
