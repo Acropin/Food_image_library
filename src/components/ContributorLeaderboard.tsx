@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Award, ChefHat, RefreshCw, Trophy } from 'lucide-react';
 import { apiFetch } from '../lib/client/api';
 

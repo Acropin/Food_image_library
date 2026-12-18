@@ -10,7 +10,6 @@ on:
       - "scripts/sync-cloudflare-catalog.ts"
       - "src/lib/images/process-image.ts"
       - "cloudflare/worker.ts"
-      - "cloudflare/migrations/**"
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/sync-cloudflare-food-images.yml"
@@ -30,7 +29,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm install
+      - run: npm ci
       - run: npm run build:food-images
       - name: Check Cloudflare sync configuration
         id: cloudflare

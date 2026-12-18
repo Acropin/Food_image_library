@@ -3,7 +3,7 @@
 1. Fork this repository and create `packages/food-images/contributions/<unique-kebab-case-slug>/`.
 2. Add exactly one original source image in that folder, for example `source.jpg`.
 3. Copy `packages/food-images/contributions/_template/metadata.json` to the same folder as `metadata.json`. Fill every required field and replace all placeholders.
-4. Run `npm install` once after cloning, then `npm run build:food-images` and `npm run lint` from the repository root.
+4. Run `npm ci` after cloning, then `npm run build:food-images` and `npm run lint` from the repository root.
 5. Open a pull request with a title such as `feat(food-images): add margherita pizza photo`. A maintainer reviews ownership, license evidence, attribution, image quality, and duplicate content before merging.
 
 ## Rights checklist
@@ -29,7 +29,7 @@ After merge, Release Please prepares a versioned release pull request. Merging t
 
 ## One-time maintainer release setup
 
-1. An npm package owner signs in, then publishes the initial `0.1.0` package from the repository root:
+1. An npm package owner signs in, then publishes the package version currently declared in `packages/food-images/package.json` from the repository root:
 
    ```sh
    npm login
@@ -37,7 +37,7 @@ After merge, Release Please prepares a versioned release pull request. Merging t
    npm publish --workspace packages/food-images --access public
    ```
 
-2. In npmjs.com, open the `acropin-food-images` package settings and add a GitHub Actions trusted publisher for organization/user `Acropin`, repository `Acropin-SharpVips`, workflow filename `release-food-images.yml`, with direct `npm publish` allowed.
+2. In npmjs.com, open the `acropin-food-images` package settings and add a GitHub Actions trusted publisher for organization/user `Acropin`, repository `Food_image_library`, workflow filename `release-food-images.yml`, with direct `npm publish` allowed.
 3. Keep the workflow on a GitHub-hosted runner with its `id-token: write` permission. The first OIDC publish must succeed within 2 days after creating the trusted-publisher configuration. npm requires npm CLI 11.5.1+ and Node 22.14+ for trusted publishing; this workflow uses Node 24 and npm 12. npm 12 blocks dependency install scripts unless approved in the root `package.json` allowlist.
 4. Enable GitHub Actions to create pull requests and releases for the repository, then merge image contributions using Conventional Commit titles such as `feat(food-images): add margherita pizza`. Release Please opens the release PR; merging it triggers npm publication.
 

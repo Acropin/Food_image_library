@@ -20,7 +20,7 @@ A contributor submits a food image. The system optimizes it and checks for dupli
 ### Using the library
 
 - Install the package with `npm install acropin-food-images`.
-- Or contact the owner to request an API key for the food image API.
+- Or use the subscription-backed managed API described in [the SaaS API guide](docs/saas-subscriptions-api.md).
 - Use only approved images from the shared library.
 
 ### Contributor recognition
@@ -85,7 +85,7 @@ See [SaaS subscriptions and API integration](docs/saas-subscriptions-api.md) for
 
 The preview system uses the existing private R2 bucket `acropin-food-images` and the Worker cache. **No second public R2 bucket, public R2 endpoint, or new preview-origin hostname is required.** Keep source/master images private.
 
-Follow the [production rollout runbook](docs/food-image-rollout.md) for deployment order, D1 migrations 0005–0009, backfill, verification probes, cache invalidation and rollback steps. The SaaS subscription migrations `0010_saas_subscriptions_api.sql` and `0011_subscription_refunds.sql` are separate release gates: apply them in order only after the implementation has passed the full verification phase and before deploying the subscription code.
+Follow the [production rollout runbook](docs/food-image-rollout.md) for the Worker deployment sequence, database backup, delivery probes, cache checks, and rollback. The image-delivery rollout itself does not add a D1 migration. The subscription API is a separate release gate: after verification, apply `0010_saas_subscriptions_api.sql` followed by `0011_subscription_refunds.sql` before deploying code that uses subscription billing.
 
 ### Contributor uploads and restaurant lookup
 

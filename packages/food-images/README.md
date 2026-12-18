@@ -33,14 +33,15 @@ const vegetarian = searchFoodImages('pizza', { tags: ['vegetarian'] });
 
 ## Use the managed live API
 
-Restaurant developers can request a free API key by emailing [manish.rathaur.dev@gmail.com](mailto:manish.rathaur.dev@gmail.com?subject=Acropin%20Food%20Images%20API%20access). Each approved restaurant receives its own read-only key and strict usage limits. Never put the maintainer's owner key in an app. For browser applications, a customer key can be inspected by users, so use a server-side proxy if the key must remain private.
+The managed API is a subscription-backed service. Access requires an approved customer account and an active Razorpay subscription. Pricing, quota policy, onboarding, and operational requirements are maintained in the [SaaS API guide](../../docs/saas-subscriptions-api.md). Never put an owner key in an application. Keep customer API keys on your server and proxy image requests when the key must remain private. Register and verify the customer hostname in the dashboard; SDK lookups send it in `X-Acropin-Domain`.
 
 ```ts
 import { createFoodImageClient } from 'acropin-food-images';
 
 const images = createFoodImageClient({
   baseUrl: process.env.ACROPIN_FOOD_API_URL!, // Cloudflare Worker origin
-  apiKey: process.env.ACROPIN_FOOD_API_KEY!, // free key supplied by the maintainer
+  apiKey: process.env.ACROPIN_FOOD_API_KEY!, // subscription-backed customer key
+  domain: process.env.ACROPIN_CUSTOMER_DOMAIN!, // DNS-verified hostname, e.g. menu.example.com
 });
 
 const firstPage = await images.search('pizza', { limit: 20 });
@@ -52,11 +53,11 @@ if (firstPage.nextOffset !== null) {
 }
 ```
 
-The API returns signed URLs for on-demand 128, 480, 960, and 1600 px maximum-edge images when the source has enough pixels, along with the contributor/creator, source, license, and attribution. It stores one lossless WebP master in R2 and generates the requested size and WebP, AVIF, JPEG, or PNG format when fetched; it does not save a copy for each size or format. The default page size is 24 and the maximum is 50; use `nextOffset` to fetch later catalog pages. Links expire after 15 minutes; call `list()` or `get(slug)` again if an image URL expires. The API requires contact approval. Community contributors submit pull requests; approved merges sync the catalog and single master to the managed API automatically once its deployment secrets are configured.
+The API returns signed URLs for on-demand 128, 480, 960, and 1600 px maximum-edge images when the source has enough pixels, along with the contributor/creator, source, license, and attribution. It stores one lossless WebP master in R2 and generates the requested size and WebP, AVIF, JPEG, or PNG format when fetched; it does not save a copy for each size or format. The default page size is 24 and the maximum is 50; use `nextOffset` to fetch later catalog pages. Signed image links expire after one hour; call `list()` or `get(slug)` again when a link expires. Managed API use is subject to the active subscription, verified-domain, and per-account quota checks described in the [SaaS API guide](../../docs/saas-subscriptions-api.md). Community contributors submit pull requests; approved merges sync the catalog and single master to the managed API automatically once its deployment secrets are configured.
 
 Image URLs point to the immutable npm package version on jsDelivr. Metadata is available locally from `foodImages` or `./catalog.json`; the 480 px WebP can be imported with `acropin-food-images/assets/<slug>.webp`, and variants with `acropin-food-images/assets/<slug>/<size>.webp` in bundlers that support asset imports.
 
-The npm package and its images remain public/open source under each image's `CC0-1.0` or `CC-BY-4.0` license. Restaurant developers who need the managed catalog API must contact the owner for a free, individually rate-limited API key. API approval does not change the license or restrict direct downloads of images already published in npm.
+The npm package and its images remain public/open source under each image's `CC0-1.0` or `CC-BY-4.0` license. Managed API access requires an approved account and active subscription. API access does not change image licenses or restrict direct downloads of images already published in npm.
 
 ## How community images reach the package
 

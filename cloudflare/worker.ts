@@ -47,22 +47,6 @@ interface ImageVariant {
   format: 'webp';
 }
 
-interface FoodImageRow {
-  slug: string;
-  dish_name: string;
-  canonical_dish_id: string | null;
-  category: string;
-  creator: string;
-  tags_json: string;
-  license: string;
-  attribution: string | null;
-  source_url: string | null;
-  license_evidence_url: string | null;
-  variants_json: string;
-  rating_score: number;
-  rating_count: number;
-}
-
 interface AuthenticatedClient {
   id: string;
   label: string;
@@ -87,6 +71,7 @@ const TIER_LIMITS = {
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_IMAGE_SOURCE_BYTES = 20 * 1024 * 1024;
 const IMAGE_URL_TTL_SECONDS = 15 * 60;
+const VARIANT_SIZES = new Set(['128', '480', '960', '1600']);
 const API_CLIENT_COLUMNS = `id, label, requests_per_minute, requests_per_day, subscription_expires_at,
   owner_id, subscription_id, monthly_requests_limit,
   (SELECT monthly_requests_limit FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_monthly_requests_limit,
@@ -97,7 +82,6 @@ const API_CLIENT_COLUMNS = `id, label, requests_per_minute, requests_per_day, su
   (SELECT charge_at FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_charge_at,
   (SELECT start_at FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_start_at,
   (SELECT created_at FROM acropin_subscriptions s WHERE s.razorpay_subscription_id = api_keys.subscription_id) AS subscription_created_at`;
-const VARIANT_SIZES = new Set(['128', '480', '960', '1600']);
 const PROHIBITED_SOURCE_HOSTS = [
   'unsplash.com', 'pexels.com', 'shutterstock.com', 'gettyimages.com',
   'istockphoto.com', 'adobe.com', 'freepik.com',
@@ -302,23 +286,6 @@ async function importImageSigningKey(env: Env, usage: 'sign' | 'verify'): Promis
     false,
     [usage]
   );
-}
-
-async function signImageUrls(
-  signingKey: CryptoKey,
-  clientId: string,
-  slug: string,
-  sizes: string[],
-  origin: string
-): Promise<Record<string, string>> {
-  const expires = Math.floor(Date.now() / 1000) + IMAGE_URL_TTL_SECONDS;
-  const payload = `${clientId}\n${slug}\n${expires}`;
-  const signature = await crypto.subtle.sign('HMAC', signingKey, new TextEncoder().encode(payload));
-  const signatureText = toBase64Url(new Uint8Array(signature));
-  return Object.fromEntries(sizes.map((size) => {
-    const signedPath = `/api/v1/images/${encodeURIComponent(slug)}/${size}.webp?client=${encodeURIComponent(clientId)}&exp=${expires}&sig=${signatureText}`;
-    return [size, new URL(signedPath, origin).toString()];
-  }));
 }
 
 async function verifyImageUrl(
@@ -553,124 +520,12 @@ async function handleDashboardLibraryLookup(
   return new Response(response.body, { status: response.status, headers });
 }
 
-function parseVariants(row: FoodImageRow): Record<string, ImageVariant> {
-  try {
-    const parsed = JSON.parse(row.variants_json) as Record<string, ImageVariant>;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function slugIsValid(slug: string): boolean {
-  return /^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(slug) && slug.length <= 64;
-}
-
 function dimensionsAtMaxEdge(width: number, height: number, maxEdge: number): { width: number; height: number } {
   const scale = Math.min(1, maxEdge / Math.max(width, height));
   return {
     width: Math.max(1, Math.round(width * scale)),
     height: Math.max(1, Math.round(height * scale)),
   };
-}
-
-async function handleCatalogRequest(request: Request, env: Env, client: AuthenticatedClient): Promise<Response> {
-  const url = new URL(request.url);
-  const search = (url.searchParams.get('search') ?? '').trim().slice(0, 100).toLowerCase();
-  const category = (url.searchParams.get('category') ?? '').trim().slice(0, 80).toLowerCase();
-  const limit = Math.max(1, Math.min(50, Number.parseInt(url.searchParams.get('limit') ?? '24', 10) || 24));
-  const offset = Math.max(0, Math.min(1_000_000, Number.parseInt(url.searchParams.get('offset') ?? '0', 10) || 0));
-  const slug = url.pathname.startsWith('/api/v1/catalog/')
-    ? decodeURIComponent(url.pathname.slice('/api/v1/catalog/'.length))
-    : null;
-
-  if (slug && !slugIsValid(slug)) return json({ error: 'Invalid food image slug.' }, 400);
-
-  const canonicalDishId = (url.searchParams.get('dishId') ?? '').trim().slice(0, 100);
-  let query = `SELECT slug, dish_name, canonical_dish_id, category, creator, tags_json, license, attribution, source_url, license_evidence_url, variants_json, rating_score, rating_count
-    FROM food_images WHERE approval_status = 'approved'`;
-  const bindings: (string | number)[] = [];
-  if (slug) {
-    query += ' AND slug = ?';
-    bindings.push(slug);
-  }
-  if (category) {
-    query += ' AND lower(category) = ?';
-    bindings.push(category);
-  }
-  if (canonicalDishId) {
-    query += ' AND canonical_dish_id = ?';
-    bindings.push(canonicalDishId);
-  }
-  if (search) {
-    query += ' AND (lower(dish_name) LIKE ? OR lower(slug) LIKE ? OR lower(tags_json) LIKE ?)';
-    const pattern = `%${search}%`;
-    bindings.push(pattern, pattern, pattern);
-  }
-  query += ' ORDER BY rating_score DESC, dish_name LIMIT ? OFFSET ?';
-  bindings.push(limit + 1, offset);
-
-  const results = await env.DB.prepare(query).bind(...bindings).all<FoodImageRow>();
-  const selectedRows = results.results ?? [];
-  const hasMore = selectedRows.length > limit;
-  const pageRows = selectedRows.slice(0, limit);
-  const signingKey = pageRows.length ? await importImageSigningKey(env, 'sign') : null;
-  const assets = await Promise.all(pageRows.map(async (row) => {
-    let tags: string[] = [];
-    try {
-      const decoded = JSON.parse(row.tags_json) as unknown;
-      if (Array.isArray(decoded)) tags = decoded.filter((tag): tag is string => typeof tag === 'string');
-    } catch {
-      tags = [];
-    }
-    const variants = parseVariants(row);
-    const master = variants.source;
-    const imageSizes = master?.objectKey
-      ? [...VARIANT_SIZES].filter((size) => Number(size) <= Math.max(master.width, master.height))
-      : Object.keys(variants).filter((size) => VARIANT_SIZES.has(size) && variants[size]?.objectKey);
-    const signedUrls = imageSizes.length
-      ? await signImageUrls(signingKey!, client.id, row.slug, imageSizes, url.origin)
-      : {};
-    const publicVariants: Record<string, {
-      width: number;
-      height: number;
-      byteSize?: number;
-      format: 'webp' | 'auto';
-      url: string;
-    }> = {};
-    for (const size of imageSizes) {
-      const storedVariant = variants[size];
-      const variant = master?.objectKey
-        ? { ...dimensionsAtMaxEdge(master.width, master.height, Number(size)), byteSize: undefined }
-        : storedVariant;
-      if (!variant) continue;
-      const signedUrl = signedUrls[size];
-      if (!signedUrl) continue;
-      publicVariants[size] = {
-        width: variant.width,
-        height: variant.height,
-        byteSize: variant.byteSize,
-        format: master?.objectKey ? 'auto' : 'webp',
-        url: signedUrl,
-      };
-    }
-    return {
-      slug: row.slug,
-      dishName: row.dish_name,
-      canonicalDishId: row.canonical_dish_id,
-      category: row.category,
-      creator: row.creator,
-      tags,
-      license: row.license,
-      attribution: row.attribution,
-      sourceUrl: row.source_url,
-      licenseEvidenceUrl: row.license_evidence_url,
-      variants: publicVariants,
-    };
-  }));
-
-  if (slug && assets.length === 0) return json({ error: 'Food image not found.' }, 404);
-  return json({ assets, total: assets.length, hasMore, nextOffset: hasMore ? offset + assets.length : null, watermarked: !client.canDownloadClean, contact: env.ACCESS_CONTACT_URL });
 }
 
 async function handleSignedImage(request: Request, env: Env, url: URL, context: ExecutionContext): Promise<Response> {

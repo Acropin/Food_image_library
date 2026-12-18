@@ -3,19 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import { useState } from 'react';
 import {
   CheckCircle2,
   XCircle,
   AlertCircle,
   Clock,
   ShieldCheck,
-  ShieldAlert,
   User,
-  ExternalLink,
   Layers,
   RefreshCw,
-  Sparkles,
 } from 'lucide-react';
 import type { ImageAsset } from '../lib/images/types';
 
