@@ -438,7 +438,7 @@ async function handleSignedDashboardAsset(request: Request, env: Env, url: URL, 
     const host = requestHost(request);
     // Some customer sites deliberately use Referrer-Policy: no-referrer, and
     // server-side image proxies have neither Origin nor Referer. The signed URL
-    // already binds this verified domain, client key, asset and five-minute TTL.
+    // already binds this verified domain, client key, asset and one-hour TTL.
     // When the browser supplies an origin/referrer, enforce an exact host match.
     if (host !== undefined && host !== normalized) {
       return json({ error: 'Image delivery is restricted to the registered customer website.' }, 403);
