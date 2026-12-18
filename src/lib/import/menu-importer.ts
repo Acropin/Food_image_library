@@ -7,7 +7,6 @@ import { matchCanonicalDish } from '../catalog/matcher.js';
 import { getAllAssets, getAssetById } from '../server/catalog-store.js';
 import { getRestaurantMenu, saveRestaurantMenu } from '../server/restaurant-store.js';
 import type {
-  ImageAsset,
   ImportPreviewItem,
   ImportSummary,
   MenuItem,

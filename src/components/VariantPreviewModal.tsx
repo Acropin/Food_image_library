@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
-import { X, Download, Copy, Check, ExternalLink, Image as ImageIcon, Layers } from 'lucide-react';
+import { useState } from 'react';
+import { X, Download, Copy, Check, Layers } from 'lucide-react';
 import type { ImageAsset } from '../lib/images/types';
 
 interface VariantPreviewModalProps {

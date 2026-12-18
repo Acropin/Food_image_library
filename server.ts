@@ -81,7 +81,6 @@ import { buildMonthlyContributorLeaderboard } from './src/lib/server/contributor
 import { isBlobStorageConfigured } from './src/lib/storage/persistent-json.js';
 import {
   initializeTargetDataset,
-  getAllTargetItems,
   addTargetItem,
   bulkImportTargets,
   deleteTargetItem,

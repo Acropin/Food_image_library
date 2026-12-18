@@ -10,12 +10,9 @@ import {
   AlertCircle,
   Clock,
   ShieldCheck,
-  ShieldAlert,
   User,
-  ExternalLink,
   Layers,
   RefreshCw,
-  Sparkles,
 } from 'lucide-react';
 import type { ImageAsset } from '../lib/images/types';
 

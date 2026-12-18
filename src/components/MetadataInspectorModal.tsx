@@ -3,8 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React from 'react';
-import { ShieldCheck, X, Tag, CheckCircle2, Lock } from 'lucide-react';
+import { ShieldCheck, X, CheckCircle2 } from 'lucide-react';
 import type { ImageAsset, AcropinMetadataTags } from '../lib/images/types';
 
 interface MetadataInspectorModalProps {
