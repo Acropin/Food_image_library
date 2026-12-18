@@ -150,6 +150,7 @@ interface CustomerBillingInfo {
   subscriptionActive: boolean;
   usage: {
     apiRequestsUsed: number;
+    imageDeliveriesUsed: number;
     customImagesUploaded: number;
     monthlyApiLimit: number;
     monthlyCustomImageLimit: number;
@@ -181,6 +182,7 @@ interface AdminSubscriptionView {
   api_key_prefix: string | null;
   verified_domain_count: number;
   api_requests_used: number | null;
+  image_deliveries_used: number | null;
   custom_images_uploaded: number | null;
   payment_count: number;
   customer: {
@@ -1636,7 +1638,7 @@ export default function App() {
                     <h3 className="text-base font-semibold text-white">Monthly usage</h3>
                     <p className="mt-1 text-xs text-slate-400">Usage resets with the Razorpay subscription billing cycle.</p>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                     <div className="rounded-xl bg-slate-950 p-4">
                       <div className="flex items-center justify-between gap-3">
                         <span className="text-xs text-slate-400">API requests</span>
@@ -1647,6 +1649,15 @@ export default function App() {
                       <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-800">
                         <div className="h-full rounded-full bg-amber-400" style={{ width: Math.min(100, ((billingInfo.usage?.apiRequestsUsed ?? 0) / Math.max(1, billingInfo.usage?.monthlyApiLimit ?? billingInfo.pricing.apiRequestsPerCycle)) * 100) + '%' }} />
                       </div>
+                    </div>
+                    <div className="rounded-xl bg-slate-950 p-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-xs text-slate-400">Image deliveries</span>
+                        <span className="text-sm font-semibold text-white tabular-nums">
+                          {(billingInfo.usage?.imageDeliveriesUsed ?? 0).toLocaleString()}
+                        </span>
+                      </div>
+                      <p className="mt-3 text-[11px] leading-relaxed text-slate-500">Successful signed image loads, included in API request usage.</p>
                     </div>
                     <div className="rounded-xl bg-slate-950 p-4">
                       <div className="flex items-center justify-between gap-3">
@@ -1885,6 +1896,7 @@ const data = await response.json();`}</pre>
                       </td>
                       <td className="px-4 py-3 tabular-nums">
                         {(item.api_requests_used || 0).toLocaleString()} / {item.monthly_requests_limit.toLocaleString()} requests
+                        <p className="mt-1 text-[11px] text-slate-400">{(item.image_deliveries_used || 0).toLocaleString()} image deliveries</p>
                         <p className="mt-1 text-[11px] text-slate-400">{item.custom_images_uploaded || 0} / {item.monthly_image_upload_limit} custom uploads</p>
                       </td>
                       <td className="px-4 py-3">{item.verified_domain_count}</td>
