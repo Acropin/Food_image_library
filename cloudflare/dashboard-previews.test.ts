@@ -1370,7 +1370,7 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   assert.equal(billing.status, 200);
   const billingBody = await billing.json() as {
     subscriptionActive: boolean;
-    usage: { apiRequestsUsed: number; monthlyApiLimit: number };
+    usage: { apiRequestsUsed: number; imageDeliveriesUsed: number; monthlyApiLimit: number };
     pricing: { apiRequestsPerCycle: number; customImageUploadsPerCycle: number; quotaSource: string };
     apiKey: { prefix: string };
     domains: { hostname: string; verified_at: string | null }[];
@@ -1378,6 +1378,8 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   assert.equal(billingBody.subscriptionActive, true);
   assert.equal(billingBody.usage.apiRequestsUsed, 2,
     'both the catalog lookup and successful image delivery count toward monthly usage');
+  assert.equal(billingBody.usage.imageDeliveriesUsed, 1,
+    'successful signed image responses are visible in the separate delivery counter');
   assert.equal(billingBody.usage.monthlyApiLimit, 1_234);
   assert.equal(billingBody.pricing.apiRequestsPerCycle, 1_234);
   assert.equal(billingBody.pricing.customImageUploadsPerCycle, 7);
@@ -1451,6 +1453,10 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   const quotaFourth = await authorizedLookup();
   assert.equal(quotaFourth.status, 429, 'the next request is rejected after the monthly allowance is exhausted');
   assert.equal((await quotaFourth.json() as { code: string }).code, 'MONTHLY_QUOTA_REACHED');
+  assert.equal(await f.db.prepare('SELECT image_delivery_count FROM customer_usage WHERE owner_id = ? AND razorpay_mode = ?')
+    .bind('admin_owner', 'test').first('image_delivery_count'), 1,
+    'the image counter includes the successful signed image response');
+
   const usageAfterLimit = await f.db.prepare('SELECT api_request_count FROM customer_usage WHERE owner_id = ? AND razorpay_mode = ? AND period_start = ?')
     .bind('admin_owner', 'test', cycleStart).first<{ api_request_count: number }>();
   assert.equal(usageAfterLimit?.api_request_count, 4, 'rejected requests do not increment monthly usage');
