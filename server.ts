@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import express from 'express';
+import express, { type ErrorRequestHandler } from 'express';
 import multer from 'multer';
 import { PHOTO_LIMIT_BYTES, PHOTO_LIMIT_MESSAGE } from './src/lib/images/photo-limit.js';
 import path from 'node:path';
@@ -1663,10 +1663,31 @@ app.all('/api/*', (req, res) => {
 });
 
 // Global API error handler
-app.use('/api', (err: any, _req: any, res: any, _next: any) => {
-  const status = err.status || err.statusCode || (err.code === 'LIMIT_FILE_SIZE' ? 413 : 500);
-  res.status(status).json({ error: err.code === 'LIMIT_FILE_SIZE' ? PHOTO_LIMIT_MESSAGE : err.message || 'Internal API error' });
-});
+const apiErrorHandler: ErrorRequestHandler = (cause: unknown, _req, res, next) => {
+  if (res.headersSent) {
+    next(cause);
+    return;
+  }
+
+  const error = (cause && typeof cause === 'object' ? cause : {}) as {
+    status?: unknown;
+    statusCode?: unknown;
+    code?: unknown;
+    message?: unknown;
+  };
+  const suppliedStatus = [error.status, error.statusCode].find(
+    (value): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 400 && value <= 599
+  );
+  const status = suppliedStatus ?? (error.code === 'LIMIT_FILE_SIZE' ? 413 : 500);
+  const message = error.code === 'LIMIT_FILE_SIZE'
+    ? PHOTO_LIMIT_MESSAGE
+    : typeof error.message === 'string' && error.message.trim()
+      ? error.message
+      : 'Internal API error';
+
+  res.status(status).json({ error: message });
+};
+app.use('/api', apiErrorHandler);
 
 // -------------------------------------------------------------
 // Vite Dev Server / Static File Serving
