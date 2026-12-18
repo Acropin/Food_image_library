@@ -309,16 +309,6 @@ async function readCustomerUsage(db: D1Database, subscription: AcropinSubscripti
   };
 }
 
-async function requireCustomerSubscription(
-  db: D1Database,
-  access: { role: 'admin' } | { role: 'contributor'; profile: ContributorProfile },
-  mode: 'test' | 'live',
-): Promise<AcropinSubscriptionRow | null> {
-  if (access.role === 'admin' || !access.profile.id.startsWith('google_')) return null;
-  const subscription = await latestOwnerSubscription(db, access.profile.id, mode);
-  return subscriptionIsActive(subscription) ? subscription : null;
-}
-
 async function readKvJson<T>(env: DashboardEnv, key: string, fallback: T): Promise<T> {
   const row = await env.DB.prepare('SELECT value_json FROM app_kv WHERE key = ? LIMIT 1')
     .bind(key)
@@ -370,14 +360,6 @@ async function getSubscriptionQuotaDefaults(db: D1Database): Promise<Subscriptio
     console.error('Stored Acropin subscription quota settings are malformed; using provisional defaults.');
     return fallback;
   }
-}
-
-async function writeKvJson<T>(env: DashboardEnv, key: string, value: T): Promise<void> {
-  const now = new Date().toISOString();
-  await env.DB.prepare(
-    `INSERT INTO app_kv (key, value_json, updated_at) VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
-  ).bind(key, JSON.stringify(value), now).run();
 }
 
 async function listContributors(env: DashboardEnv): Promise<StoredContributorProfile[]> {
