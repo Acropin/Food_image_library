@@ -205,22 +205,24 @@ function customerClient(row: ApiKeyRow, env: Env): AuthenticatedClient {
   };
 }
 
-async function reserveMonthlyApiRequest(env: Env, client: AuthenticatedClient): Promise<boolean> {
+async function reserveMonthlyApiRequest(env: Env, client: AuthenticatedClient, usageKind: 'api' | 'image-delivery' = 'api'): Promise<boolean> {
   if (client.owner || !client.ownerId || !client.subscriptionId) return true;
   const now = Math.floor(Date.now() / 1000);
   const periodStart = client.currentStart ?? now;
   const periodEnd = client.currentEnd ?? (periodStart + 30 * 86_400);
+  const imageDeliveryCount = usageKind === 'image-delivery' ? 1 : 0;
   const result = await env.DB.prepare(`INSERT INTO customer_usage
-    (owner_id, razorpay_mode, subscription_id, period_start, period_end, api_request_count, custom_image_upload_count, updated_at)
-    VALUES (?, ?, ?, ?, ?, 1, 0, ?)
+    (owner_id, razorpay_mode, subscription_id, period_start, period_end, api_request_count, custom_image_upload_count, image_delivery_count, updated_at)
+    VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?)
     ON CONFLICT(owner_id, razorpay_mode, period_start) DO UPDATE SET
       subscription_id = excluded.subscription_id,
       period_end = excluded.period_end,
       api_request_count = customer_usage.api_request_count + 1,
+      image_delivery_count = customer_usage.image_delivery_count + excluded.image_delivery_count,
       updated_at = excluded.updated_at
     WHERE customer_usage.api_request_count < ?`)
     .bind(client.ownerId, getRazorpayMode(env), client.subscriptionId, periodStart, periodEnd,
-      new Date().toISOString(), client.monthlyRequestsLimit).run();
+      imageDeliveryCount, new Date().toISOString(), client.monthlyRequestsLimit).run();
   return result.meta.changes === 1;
 }
 
@@ -241,7 +243,7 @@ async function authenticate(request: Request, env: Env): Promise<AuthenticatedCl
   return row ? customerClient(row, env) : null;
 }
 
-async function enforceCustomerLimit(client: AuthenticatedClient, env: Env): Promise<Response | null> {
+async function enforceCustomerLimit(client: AuthenticatedClient, env: Env, usageKind: 'api' | 'image-delivery' = 'api'): Promise<Response | null> {
   if (client.owner) return null;
   if (!client.subscriptionActive) {
     return json({ error: 'An active Acropin subscription is required to use the Food Image Library API.', code: 'SUBSCRIPTION_REQUIRED' }, 402);
@@ -282,7 +284,7 @@ async function enforceCustomerLimit(client: AuthenticatedClient, env: Env): Prom
     );
   }
 
-  if (!(await reserveMonthlyApiRequest(env, client))) {
+  if (!(await reserveMonthlyApiRequest(env, client, usageKind))) {
     return json({
       error: 'Monthly API request allowance reached. Requests reset at the next subscription billing cycle.',
       code: 'MONTHLY_QUOTA_REACHED',
@@ -436,7 +438,7 @@ async function handleSignedDashboardAsset(request: Request, env: Env, url: URL, 
     const host = requestHost(request);
     // Some customer sites deliberately use Referrer-Policy: no-referrer, and
     // server-side image proxies have neither Origin nor Referer. The signed URL
-    // already binds this verified domain, client key, asset and five-minute TTL.
+    // already binds this verified domain, client key, asset and one-hour TTL.
     // When the browser supplies an origin/referrer, enforce an exact host match.
     if (host !== undefined && host !== normalized) {
       return json({ error: 'Image delivery is restricted to the registered customer website.' }, 403);
@@ -453,7 +455,7 @@ async function handleSignedDashboardAsset(request: Request, env: Env, url: URL, 
   if (!isPublic && !isOwnedPrivate) return json({ error: 'This image is not available to this customer.' }, 403);
 
   // Count only image requests that pass subscription, domain and asset checks.
-  const limitResponse = await enforceCustomerLimit(client, env);
+  const limitResponse = await enforceCustomerLimit(client, env, 'image-delivery');
   if (limitResponse) return limitResponse;
 
   const sourceKey = asset.storageKey;
@@ -699,7 +701,7 @@ async function handleSignedImage(request: Request, env: Env, url: URL, context: 
     }
   }
 
-  const limitResponse = await enforceCustomerLimit(client, env);
+  const limitResponse = await enforceCustomerLimit(client, env, 'image-delivery');
   if (limitResponse) return limitResponse;
 
   const image = await env.DB.prepare(

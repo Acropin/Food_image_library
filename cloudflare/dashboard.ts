@@ -135,7 +135,10 @@ function sessionSecret(env: DashboardEnv): string {
   return (env.CONTRIBUTOR_SESSION_SECRET || env.GITHUB_SESSION_SECRET || '').trim();
 }
 
-type StoredContributorProfile = ContributorProfile & { email?: string };
+type StoredContributorProfile = ContributorProfile & {
+  email?: string;
+  accountType?: 'customer' | 'contributor';
+};
 
 function isLibraryOwner(profile: StoredContributorProfile | undefined): boolean {
   if (!profile) return false;
@@ -191,6 +194,7 @@ type AcropinSubscriptionRow = {
   cancel_at_cycle_end: number;
   monthly_requests_limit: number;
   monthly_image_upload_limit: number;
+  quota_source: 'provisional-default' | 'admin-configured';
 };
 
 function ownerIdForAccess(access: { role: 'admin' } | { role: 'contributor'; profile: ContributorProfile }): string {
@@ -290,14 +294,15 @@ async function releaseCustomerImageUpload(db: D1Database, subscription: AcropinS
 
 async function readCustomerUsage(db: D1Database, subscription: AcropinSubscriptionRow) {
   const { start, end } = subscriptionUsageWindow(subscription);
-  const row = await db.prepare(`SELECT api_request_count, custom_image_upload_count
+  const row = await db.prepare(`SELECT api_request_count, image_delivery_count, custom_image_upload_count
     FROM customer_usage WHERE owner_id = ? AND razorpay_mode = ? AND period_start = ? LIMIT 1`)
     .bind(subscription.owner_id, subscription.razorpay_mode, start)
-    .first<{ api_request_count: number; custom_image_upload_count: number }>();
+    .first<{ api_request_count: number; image_delivery_count: number; custom_image_upload_count: number }>();
   return {
     periodStart: start,
     periodEnd: end,
     apiRequestsUsed: row?.api_request_count ?? 0,
+    imageDeliveriesUsed: row?.image_delivery_count ?? 0,
     customImagesUploaded: row?.custom_image_upload_count ?? 0,
     monthlyApiLimit: subscription.monthly_requests_limit,
     monthlyCustomImageLimit: subscription.monthly_image_upload_limit,
@@ -323,6 +328,47 @@ async function readKvJson<T>(env: DashboardEnv, key: string, fallback: T): Promi
     return JSON.parse(row.value_json) as T;
   } catch {
     throw new Error(`Stored JSON value at ${key} is malformed. Refusing to treat it as empty data.`);
+  }
+}
+
+const SUBSCRIPTION_QUOTAS_KV_KEY = 'billing/acropin-food-library/quotas/v1';
+
+type SubscriptionQuotaDefaults = {
+  monthlyRequestsLimit: number;
+  monthlyImageUploadLimit: number;
+  source: 'provisional-default' | 'admin-configured';
+  updatedAt: string | null;
+};
+
+async function getSubscriptionQuotaDefaults(db: D1Database): Promise<SubscriptionQuotaDefaults> {
+  const fallback: SubscriptionQuotaDefaults = {
+    monthlyRequestsLimit: ACROPIN_MONTHLY_REQUEST_LIMIT,
+    monthlyImageUploadLimit: ACROPIN_MONTHLY_IMAGE_UPLOAD_LIMIT,
+    source: 'provisional-default',
+    updatedAt: null,
+  };
+  const row = await db.prepare('SELECT value_json, updated_at FROM app_kv WHERE key = ? LIMIT 1')
+    .bind(SUBSCRIPTION_QUOTAS_KV_KEY)
+    .first<{ value_json: string; updated_at: string }>();
+  if (!row) return fallback;
+  try {
+    const value = JSON.parse(row.value_json) as { monthlyRequestsLimit?: unknown; monthlyImageUploadLimit?: unknown };
+    const requests = value.monthlyRequestsLimit;
+    const uploads = value.monthlyImageUploadLimit;
+    if (!Number.isSafeInteger(requests) || Number(requests) < 1 || Number(requests) > 1_000_000 ||
+        !Number.isSafeInteger(uploads) || Number(uploads) < 0 || Number(uploads) > 10_000) {
+      console.error('Stored Acropin subscription quota settings are invalid; using provisional defaults.');
+      return fallback;
+    }
+    return {
+      monthlyRequestsLimit: Number(requests),
+      monthlyImageUploadLimit: Number(uploads),
+      source: 'admin-configured',
+      updatedAt: row.updated_at || null,
+    };
+  } catch {
+    console.error('Stored Acropin subscription quota settings are malformed; using provisional defaults.');
+    return fallback;
   }
 }
 
@@ -353,6 +399,7 @@ async function upsertContributor(
     email?: string;
     avatarUrl: string;
     profileUrl: string;
+    accountType: 'customer' | 'contributor';
   }
 ): Promise<StoredContributorProfile> {
   const now = new Date().toISOString();
@@ -364,6 +411,7 @@ async function upsertContributor(
     email: input.email,
     avatarUrl: input.avatarUrl,
     profileUrl: input.profileUrl,
+    accountType: input.accountType,
     accessStatus: 'active',
     contributionCount: 0,
     createdAt: now,
@@ -382,7 +430,8 @@ async function upsertContributor(
         email: input.email || existing.email,
         avatarUrl: input.avatarUrl,
         profileUrl: input.profileUrl,
-        // Preserve accessStatus and contributionCount across OAuth logins.
+        accountType: existing.accountType ?? input.accountType,
+        // Preserve accessStatus, contributionCount and an established account type across OAuth logins.
         updatedAt: now,
         lastLoginAt: now,
       };
@@ -401,7 +450,7 @@ function makeSessionToken(profileId: string, secret: string): string {
   return `${payload}.${sig}`;
 }
 
-async function getSessionContributor(request: Request, env: DashboardEnv): Promise<ContributorProfile | undefined> {
+async function getSessionContributor(request: Request, env: DashboardEnv): Promise<StoredContributorProfile | undefined> {
   const token = readCookie(request, SESSION_COOKIE);
   const secret = sessionSecret(env);
   if (!token || !secret) return undefined;
@@ -498,10 +547,47 @@ function isAllowedContributorRequest(request: Request, pathname: string): boolea
   return false;
 }
 
+function isAllowedCustomerRequest(request: Request, pathname: string): boolean {
+  const method = request.method.toUpperCase();
+  if (method === 'GET' && [
+    '/api/restaurant/billing',
+    '/api/restaurant/domains',
+    '/api/images/catalog',
+    '/api/dataset/targets',
+    '/api/menu-tasks',
+    '/api/canonical-dishes',
+  ].includes(pathname)) return true;
+
+  if (method === 'POST' && [
+    '/api/restaurant/subscription/create',
+    '/api/restaurant/subscription/verify',
+    '/api/restaurant/subscription/cancel',
+    '/api/restaurant/subscription/resume',
+    '/api/restaurant/api-key',
+    '/api/restaurant/domains',
+    '/api/images/upload',
+    '/api/images/process-url',
+  ].includes(pathname)) return true;
+
+  if (method === 'POST' && /^\/api\/restaurant\/domains\/[^/]+\/verify$/u.test(pathname)) return true;
+  if (method === 'DELETE' && /^\/api\/restaurant\/domains\/[^/]+$/u.test(pathname)) return true;
+  return false;
+}
+
 async function resolveAccess(request: Request, env: DashboardEnv): Promise<{ role: 'admin' } | { role: 'contributor'; profile: ContributorProfile } | Response> {
   const profile = await getSessionContributor(request, env);
   if (isLibraryOwner(profile)) return { role: 'admin' };
   const pathname = new URL(request.url).pathname;
+  // Google OAuth is the SaaS customer identity path. Legacy Google profiles
+  // without an accountType are also treated as customers; GitHub OAuth is the
+  // contributor path. Customer uploads are still available through their own
+  // narrow route allowlist and remain subscription/owner scoped below.
+  const customerAccount = Boolean(profile?.id.startsWith('google_') &&
+    profile.accountType !== 'contributor');
+  if (profile?.accessStatus === 'active' && customerAccount) {
+    if (isAllowedCustomerRequest(request, pathname)) return { role: 'contributor', profile };
+    return json({ error: 'Customer accounts cannot access contributor or library administration routes.' }, 403);
+  }
   if (profile?.accessStatus === 'active' && isAllowedContributorRequest(request, pathname)) {
     return { role: 'contributor', profile };
   }
@@ -671,6 +757,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         name: typeof user.name === 'string' ? user.name : undefined,
         avatarUrl: user.avatar_url,
         profileUrl: user.html_url,
+        accountType: 'contributor',
       });
       return redirectHtml('/?github=signed-in', [clearCookie, cookieString(SESSION_COOKIE, makeSessionToken(profile.id, cfg.secret), SESSION_TTL_SECONDS, '/')]);
     } catch {
@@ -766,6 +853,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         email,
         avatarUrl: typeof user.picture === 'string' ? user.picture : '',
         profileUrl: '',
+        accountType: 'customer',
       });
       return redirectHtml('/?google=signed-in', [clearCookie, cookieString(SESSION_COOKIE, makeSessionToken(profile.id, cfg.secret), SESSION_TTL_SECONDS, '/')]);
     } catch {
@@ -833,6 +921,10 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       publicUrl: asset.preview480Key ? versionPath(asset) : asset.publicUrl,
     }));
     return json({ assets: responseAssets, count: responseAssets.length }, 200, { 'Cache-Control': 'private, no-store' });
+  }
+
+  if (pathname === '/api/webhooks/razorpay' && method !== 'POST') {
+    return json({ error: 'Razorpay webhooks accept POST requests only.' }, 405, { Allow: 'POST' });
   }
 
   // Razorpay webhooks authenticate with their HMAC signature, not a browser session.
@@ -1620,6 +1712,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const ownerId = ownerIdForAccess(access);
     const subscription = await latestOwnerSubscription(env.DB, ownerId, getRazorpayMode(env));
     const usage = subscription ? await readCustomerUsage(env.DB, subscription) : null;
+    const quotaDefaults = await getSubscriptionQuotaDefaults(env.DB);
     const apiKey = await env.DB.prepare(`SELECT k.id, k.key_prefix, k.label, k.created_at
       FROM api_keys k JOIN acropin_subscriptions s ON s.razorpay_subscription_id = k.subscription_id
       WHERE k.owner_id = ? AND k.revoked_at IS NULL AND s.razorpay_mode = ?
@@ -1631,7 +1724,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       FROM customer_domains WHERE owner_id = ? ORDER BY created_at DESC`)
       .bind(ownerId).all();
     const payments = subscription
-      ? await env.DB.prepare(`SELECT razorpay_payment_id, amount_paise, currency, status, paid_at, created_at
+      ? await env.DB.prepare(`SELECT razorpay_payment_id, amount_paise, amount_refunded_paise, refund_status,
+                 currency, status, paid_at, created_at
           FROM acropin_subscription_payments
           WHERE owner_id = ? AND razorpay_subscription_id = ?
           ORDER BY COALESCE(paid_at, 0) DESC, created_at DESC LIMIT 12`)
@@ -1646,8 +1740,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         recurringPaise: ACROPIN_MONTHLY_AMOUNT_PAISE,
         recurringInr: ACROPIN_MONTHLY_AMOUNT_PAISE / 100,
         period: 'monthly',
-        apiRequestsPerCycle: subscription?.monthly_requests_limit ?? ACROPIN_MONTHLY_REQUEST_LIMIT,
-        customImageUploadsPerCycle: subscription?.monthly_image_upload_limit ?? ACROPIN_MONTHLY_IMAGE_UPLOAD_LIMIT,
+        apiRequestsPerCycle: subscription?.monthly_requests_limit ?? quotaDefaults.monthlyRequestsLimit,
+        customImageUploadsPerCycle: subscription?.monthly_image_upload_limit ?? quotaDefaults.monthlyImageUploadLimit,
+        quotaSource: subscription?.quota_source ?? quotaDefaults.source,
       },
       subscription,
       subscriptionActive: subscriptionIsActive(subscription),
@@ -1660,6 +1755,40 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       } : null,
       domains: domains.results ?? [],
       payments: payments.results ?? [],
+    }, 200, { 'Cache-Control': 'private, no-store' });
+  }
+
+  if (pathname === '/api/admin/subscription-limits' && (method === 'GET' || method === 'PUT')) {
+    if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
+    if (method === 'GET') {
+      return json(await getSubscriptionQuotaDefaults(env.DB), 200, { 'Cache-Control': 'private, no-store' });
+    }
+    const body = await request.json().catch(() => null) as {
+      monthlyRequestsLimit?: unknown;
+      monthlyImageUploadLimit?: unknown;
+    } | null;
+    const requests = body?.monthlyRequestsLimit;
+    const uploads = body?.monthlyImageUploadLimit;
+    if (typeof requests !== 'number' || !Number.isSafeInteger(requests) || requests < 1 || requests > 1_000_000 ||
+        typeof uploads !== 'number' || !Number.isSafeInteger(uploads) || uploads < 0 || uploads > 10_000) {
+      return json({
+        error: 'Monthly API requests must be an integer from 1 to 1,000,000. Monthly custom uploads must be an integer from 0 to 10,000.',
+      }, 400);
+    }
+    const updatedAt = new Date().toISOString();
+    await env.DB.prepare(`INSERT INTO app_kv (key, value_json, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`)
+      .bind(SUBSCRIPTION_QUOTAS_KV_KEY, JSON.stringify({
+        monthlyRequestsLimit: requests,
+        monthlyImageUploadLimit: uploads,
+      }), updatedAt)
+      .run();
+    return json({
+      monthlyRequestsLimit: requests,
+      monthlyImageUploadLimit: uploads,
+      source: 'admin-configured',
+      updatedAt,
+      appliesTo: 'new subscriptions only; existing subscriptions keep their stored limits',
     }, 200, { 'Cache-Control': 'private, no-store' });
   }
 
@@ -1683,6 +1812,10 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
             WHERE u.owner_id = s.owner_id AND u.razorpay_mode = s.razorpay_mode
               AND u.period_start = COALESCE(s.current_start, s.start_at, CAST(strftime('%s', s.created_at) AS INTEGER))
             LIMIT 1) AS api_requests_used,
+          (SELECT u.image_delivery_count FROM customer_usage u
+            WHERE u.owner_id = s.owner_id AND u.razorpay_mode = s.razorpay_mode
+              AND u.period_start = COALESCE(s.current_start, s.start_at, CAST(strftime('%s', s.created_at) AS INTEGER))
+            LIMIT 1) AS image_deliveries_used,
           (SELECT u.custom_image_upload_count FROM customer_usage u
             WHERE u.owner_id = s.owner_id AND u.razorpay_mode = s.razorpay_mode
               AND u.period_start = COALESCE(s.current_start, s.start_at, CAST(strftime('%s', s.created_at) AS INTEGER))
@@ -1770,6 +1903,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       }
 
       const planId = await getOrCreateAcropinMonthlyPlan(env.DB, env);
+      const quotaDefaults = await getSubscriptionQuotaDefaults(env.DB);
       const profile = access.role === 'contributor' ? await getContributorById(env, access.profile.id) : undefined;
       let provider: RazorpaySubscription | null = null;
       try {
@@ -1782,8 +1916,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
           id, owner_id, razorpay_subscription_id, razorpay_plan_id, razorpay_mode, status,
           amount_paise, upfront_amount_paise, currency, current_start, current_end,
           charge_at, start_at, end_at, paid_count, total_count, cancel_at_cycle_end,
-          monthly_requests_limit, monthly_image_upload_limit, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`)
+          monthly_requests_limit, monthly_image_upload_limit, quota_source, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`)
           .bind(
             crypto.randomUUID(), ownerId, provider.id, planId, getRazorpayMode(env),
             provider.status || 'created',
@@ -1791,7 +1925,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
             provider.current_start ?? null, provider.current_end ?? null,
             provider.charge_at ?? null, provider.start_at ?? null, provider.end_at ?? null,
             provider.paid_count ?? 0, provider.total_count ?? ACROPIN_MONTHLY_TOTAL_COUNT,
-            ACROPIN_MONTHLY_REQUEST_LIMIT, ACROPIN_MONTHLY_IMAGE_UPLOAD_LIMIT, now, now,
+            quotaDefaults.monthlyRequestsLimit, quotaDefaults.monthlyImageUploadLimit, quotaDefaults.source, now, now,
           ).run();
       } catch (error) {
         // If Razorpay created a subscription but the local record failed, cancel
@@ -1987,7 +2121,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         }, 409);
       }
 
-      const rawKey = `acropin_live_${randomBytes(24).toString('hex')}`;
+      const keyMode = getRazorpayMode(env);
+      const rawKey = `acropin_${keyMode}_${randomBytes(24).toString('hex')}`;
       const keyId = crypto.randomUUID();
       const keyPrefix = rawKey.slice(0, 20) + '...';
       const expiry = (subscription.current_end ?? subscription.charge_at)
@@ -2121,6 +2256,14 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       payload?: {
         subscription?: { entity?: RazorpaySubscription & { customer_id?: string; ended_at?: number; cancel_at_cycle_end?: boolean } };
         payment?: { entity?: RazorpayPayment };
+        refund?: { entity?: {
+          id?: string;
+          payment_id?: string;
+          amount?: number;
+          currency?: string;
+          status?: string;
+          created_at?: number;
+        } };
       };
     };
     try {
@@ -2128,11 +2271,65 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     } catch {
       return json({ error: 'Invalid webhook JSON.' }, 400);
     }
-    if (!event.event?.startsWith('subscription.')) return json({ received: true, ignored: true });
-
+    const isRefundEvent = /^refund\.(?:created|processed|failed|speed_changed)$/u.test(event.event || '');
+    const isSubscriptionEvent = Boolean(event.event?.startsWith('subscription.'));
     const entity = event.payload?.subscription?.entity;
-    const subscriptionId = String(entity?.id || '');
-    if (!/^sub_[A-Za-z0-9]+$/u.test(subscriptionId)) return json({ error: 'Webhook is missing a valid subscription ID.' }, 400);
+    const refund = event.payload?.refund?.entity;
+    const paymentEntity = event.payload?.payment?.entity;
+    let subscriptionId = '';
+
+    if (isRefundEvent) {
+      const paymentId = String(refund?.payment_id || paymentEntity?.id || '');
+      const refundId = String(refund?.id || '');
+      if (!/^pay_[A-Za-z0-9]+$/u.test(paymentId) || !/^rfnd_[A-Za-z0-9]+$/u.test(refundId)) {
+        return json({ error: 'Refund webhook is missing a valid refund or payment ID.' }, 400);
+      }
+
+      let linkedPayment = await env.DB.prepare(`SELECT razorpay_subscription_id, owner_id
+        FROM acropin_subscription_payments WHERE razorpay_payment_id = ? LIMIT 1`)
+        .bind(paymentId)
+        .first<{ razorpay_subscription_id: string; owner_id: string }>();
+
+      // A refund notification can race the subscription.charged delivery. If
+      // its payment entity carries subscription_id, reconstruct the association
+      // only after verifying that subscription belongs to this Acropin product.
+      if (!linkedPayment && paymentEntity?.subscription_id && paymentEntity.id === paymentId) {
+        const parent = await env.DB.prepare(`SELECT owner_id
+          FROM acropin_subscriptions WHERE razorpay_subscription_id = ? LIMIT 1`)
+          .bind(paymentEntity.subscription_id)
+          .first<{ owner_id: string }>();
+        if (parent) {
+          await env.DB.prepare(`INSERT OR IGNORE INTO acropin_subscription_payments
+            (razorpay_payment_id, razorpay_subscription_id, owner_id, amount_paise, currency, status, paid_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+            .bind(paymentId, paymentEntity.subscription_id, parent.owner_id,
+              Math.max(0, Math.floor(Number(paymentEntity.amount) || 0)),
+              paymentEntity.currency || 'INR',
+              paymentEntity.status || (paymentEntity.captured ? 'captured' : 'authorized'),
+              paymentEntity.created_at ?? null, new Date().toISOString())
+            .run();
+          linkedPayment = await env.DB.prepare(`SELECT razorpay_subscription_id, owner_id
+            FROM acropin_subscription_payments WHERE razorpay_payment_id = ? LIMIT 1`)
+            .bind(paymentId)
+            .first<{ razorpay_subscription_id: string; owner_id: string }>();
+        }
+      }
+
+      // The shared Razorpay webhook may receive refunds for unrelated products.
+      if (!linkedPayment) return json({ received: true, ignored: true });
+      if (paymentEntity?.subscription_id && paymentEntity.subscription_id !== linkedPayment.razorpay_subscription_id) {
+        return json({ error: 'Refund payment does not match its recorded subscription.' }, 400);
+      }
+      subscriptionId = linkedPayment.razorpay_subscription_id;
+    } else if (isSubscriptionEvent) {
+      subscriptionId = String(entity?.id || '');
+      if (!/^sub_[A-Za-z0-9]+$/u.test(subscriptionId)) {
+        return json({ error: 'Webhook is missing a valid subscription ID.' }, 400);
+      }
+    } else {
+      return json({ received: true, ignored: true });
+    }
+
     const eventHeaderId = request.headers.get('X-Razorpay-Event-Id');
     const eventKey = eventHeaderId && /^[A-Za-z0-9_-]{8,160}$/u.test(eventHeaderId)
       ? eventHeaderId
@@ -2162,6 +2359,114 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       const local = await env.DB.prepare('SELECT owner_id, razorpay_plan_id FROM acropin_subscriptions WHERE razorpay_subscription_id = ? LIMIT 1')
         .bind(subscriptionId).first<{ owner_id: string; razorpay_plan_id: string }>();
       if (!local) throw new Error('Webhook subscription does not exist in Acropin billing records.');
+      const now = new Date().toISOString();
+      if (isRefundEvent) {
+        const refundId = String(refund?.id || '');
+        const paymentId = String(refund?.payment_id || paymentEntity?.id || '');
+        const amountPaise = Math.max(0, Math.floor(Number(refund?.amount) || 0));
+        const eventRefundStatus = event.event === 'refund.processed'
+          ? 'processed'
+          : event.event === 'refund.failed'
+            ? 'failed'
+            : String(refund?.status || (event.event === 'refund.created' ? 'created' : 'pending'));
+        const isAutoRefund = paymentEntity?.captured === false;
+        if (!['created', 'pending', 'processed', 'failed'].includes(eventRefundStatus)) {
+          throw new Error('Razorpay returned an unsupported refund state.');
+        }
+        if (amountPaise <= 0) throw new Error('Razorpay refund amount must be positive.');
+
+        const paymentRecord = await env.DB.prepare(`SELECT amount_paise, currency, amount_refunded_paise, status
+          FROM acropin_subscription_payments
+          WHERE razorpay_payment_id = ? AND razorpay_subscription_id = ? LIMIT 1`)
+          .bind(paymentId, subscriptionId)
+          .first<{ amount_paise: number; currency: string; amount_refunded_paise: number; status: string }>();
+        if (!paymentRecord) throw new Error('Refund payment record disappeared during processing.');
+        const refundCurrency = refund?.currency || paymentEntity?.currency || paymentRecord.currency;
+        if (refundCurrency !== paymentRecord.currency || amountPaise > paymentRecord.amount_paise) {
+          throw new Error('Refund amount or currency does not match the recorded payment.');
+        }
+
+        await env.DB.prepare(`INSERT INTO acropin_subscription_refunds
+          (razorpay_refund_id, razorpay_payment_id, razorpay_subscription_id, owner_id,
+           amount_paise, currency, status, is_auto_refund, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(razorpay_refund_id) DO UPDATE SET
+            amount_paise = excluded.amount_paise,
+            currency = excluded.currency,
+            is_auto_refund = MAX(acropin_subscription_refunds.is_auto_refund, excluded.is_auto_refund),
+            status = CASE
+              WHEN acropin_subscription_refunds.status = 'processed' THEN 'processed'
+              WHEN acropin_subscription_refunds.status = 'failed' AND excluded.status IN ('created', 'pending')
+                THEN 'failed'
+              ELSE excluded.status
+            END,
+            updated_at = excluded.updated_at`)
+          .bind(refundId, paymentId, subscriptionId, local.owner_id, amountPaise,
+            refundCurrency, eventRefundStatus, isAutoRefund ? 1 : 0,
+            refund?.created_at ? new Date(refund.created_at * 1000).toISOString() : now, now)
+          .run();
+
+        // Aggregate processed refund rows inside one D1 UPDATE. This avoids a
+        // read-then-write race when Razorpay delivers two refund events together.
+        await env.DB.prepare(`UPDATE acropin_subscription_payments
+          SET amount_refunded_paise = MIN(amount_paise, MAX(amount_refunded_paise,
+                COALESCE((SELECT SUM(r.amount_paise) FROM acropin_subscription_refunds r
+                  WHERE r.razorpay_payment_id = ? AND r.razorpay_subscription_id = ?
+                    AND r.status = 'processed' AND r.is_auto_refund = 0), 0))),
+              refund_status = CASE
+                WHEN MIN(amount_paise, MAX(amount_refunded_paise,
+                  COALESCE((SELECT SUM(r.amount_paise) FROM acropin_subscription_refunds r
+                    WHERE r.razorpay_payment_id = ? AND r.razorpay_subscription_id = ?
+                      AND r.status = 'processed' AND r.is_auto_refund = 0), 0))) >= amount_paise THEN 'full'
+                WHEN MIN(amount_paise, MAX(amount_refunded_paise,
+                  COALESCE((SELECT SUM(r.amount_paise) FROM acropin_subscription_refunds r
+                    WHERE r.razorpay_payment_id = ? AND r.razorpay_subscription_id = ?
+                      AND r.status = 'processed' AND r.is_auto_refund = 0), 0))) > 0 THEN 'partial'
+                ELSE NULL
+              END,
+              status = CASE
+                WHEN MIN(amount_paise, MAX(amount_refunded_paise,
+                  COALESCE((SELECT SUM(r.amount_paise) FROM acropin_subscription_refunds r
+                    WHERE r.razorpay_payment_id = ? AND r.razorpay_subscription_id = ?
+                      AND r.status = 'processed' AND r.is_auto_refund = 0), 0))) >= amount_paise THEN 'refunded'
+                WHEN MIN(amount_paise, MAX(amount_refunded_paise,
+                  COALESCE((SELECT SUM(r.amount_paise) FROM acropin_subscription_refunds r
+                    WHERE r.razorpay_payment_id = ? AND r.razorpay_subscription_id = ?
+                      AND r.status = 'processed' AND r.is_auto_refund = 0), 0))) > 0 THEN 'partially_refunded'
+                ELSE status
+              END
+          WHERE razorpay_payment_id = ? AND razorpay_subscription_id = ?`)
+          .bind(
+            paymentId, subscriptionId,
+            paymentId, subscriptionId,
+            paymentId, subscriptionId,
+            paymentId, subscriptionId,
+            paymentId, subscriptionId,
+            paymentId, subscriptionId,
+          )
+          .run();
+
+        const updatedPayment = await env.DB.prepare(`SELECT amount_refunded_paise, refund_status
+          FROM acropin_subscription_payments
+          WHERE razorpay_payment_id = ? AND razorpay_subscription_id = ? LIMIT 1`)
+          .bind(paymentId, subscriptionId)
+          .first<{ amount_refunded_paise: number; refund_status: 'partial' | 'full' | null }>();
+        if (!updatedPayment) throw new Error('Updated refund payment could not be read.');
+
+
+        await env.DB.prepare(`UPDATE acropin_razorpay_webhook_events
+          SET status = 'processed', processed_at = ? WHERE event_key = ?`)
+          .bind(now, eventKey).run();
+        return json({
+          received: true,
+          processed: true,
+          paymentId,
+          autoRefund: isAutoRefund,
+          refundedAmountPaise: updatedPayment.amount_refunded_paise,
+          refundStatus: updatedPayment.refund_status,
+        });
+      }
+
       // Webhooks can be delayed or arrive out of order. Re-read the provider's
       // current state so an older "pending" event cannot downgrade an active plan.
       const authoritative = await razorpayRequest<RazorpaySubscription>(
@@ -2183,12 +2488,11 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         'subscription.cancelled': 'cancelled',
         'subscription.completed': 'completed',
       };
-      const status = String(authoritative.status || eventStatus[event.event] || entity?.status || 'created');
+      const status = String(authoritative.status || eventStatus[event.event ?? ''] || entity?.status || 'created');
       if (!['created', 'authenticated', 'active', 'pending', 'halted', 'paused', 'cancelled', 'completed', 'expired'].includes(status)) {
         throw new Error('Razorpay returned an unsupported subscription state.');
       }
-      const payment = event.payload?.payment?.entity;
-      const now = new Date().toISOString();
+      const payment = paymentEntity;
       await env.DB.prepare(`UPDATE acropin_subscriptions SET status = ?, current_start = ?,
         current_end = ?, charge_at = ?, start_at = ?, end_at = ?, paid_count = ?,
         total_count = ?,
@@ -2210,8 +2514,12 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
             amount_paise = excluded.amount_paise,
             currency = excluded.currency,
             status = CASE
-              WHEN excluded.status IN ('captured', 'refunded', 'failed') THEN excluded.status
+              WHEN acropin_subscription_payments.status IN ('refunded', 'partially_refunded')
+                THEN acropin_subscription_payments.status
               WHEN acropin_subscription_payments.status = 'captured' THEN 'captured'
+              WHEN excluded.status = 'captured' THEN 'captured'
+              WHEN acropin_subscription_payments.status = 'failed' AND excluded.status = 'authorized'
+                THEN 'failed'
               ELSE excluded.status
             END,
             paid_at = COALESCE(excluded.paid_at, acropin_subscription_payments.paid_at)`)

@@ -68,6 +68,7 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
     '0008_dashboard_upload_limits.sql',
     '0009_dashboard_dish_claims.sql',
     '0010_saas_subscriptions_api.sql',
+    '0011_subscription_refunds.sql',
   ]) {
     sqlite.exec(readFileSync(new URL('./migrations/' + filename, import.meta.url), 'utf8'));
   }
@@ -204,6 +205,69 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
   };
   return { db, env, entries, invalidatedTags, objects, call, transforms: () => transforms };
 }
+
+test('Google SaaS customers are isolated from contributor-only routes', async (t) => {
+  const f = fixture(t, [sample('shared-dal')]);
+  const customerProfile = {
+    ...ownerProfile,
+    id: 'google_customer_fixture',
+    login: 'restaurant-customer',
+    email: 'restaurant@example.com',
+    accountType: 'customer',
+  };
+  const legacyGoogleProfile = {
+    ...ownerProfile,
+    id: 'google_legacy_fixture',
+    login: 'legacy-customer',
+    email: 'legacy@example.com',
+  };
+  const githubContributorProfile = {
+    ...ownerProfile,
+    id: 'github_123456789',
+    githubId: '123456789',
+    login: 'menu-contributor',
+    email: undefined,
+    accountType: 'contributor',
+  };
+  await f.db.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?')
+    .bind(JSON.stringify([ownerProfile, githubOwnerProfile, customerProfile, legacyGoogleProfile, githubContributorProfile]),
+      'app-data/contributors.json').run();
+
+  const customerHeaders = sessionHeader(customerProfile.id);
+  const legacyCustomerHeaders = sessionHeader(legacyGoogleProfile.id);
+  const contributorHeaders = sessionHeader(githubContributorProfile.id);
+
+  assert.equal((await f.call('/api/restaurant/billing', { headers: customerHeaders })).status, 200);
+  assert.equal((await f.call('/api/restaurant/domains', { headers: customerHeaders })).status, 200);
+  assert.equal((await f.call('/api/images/catalog?status=approved', { headers: customerHeaders })).status, 200);
+  assert.equal((await f.call('/api/dataset/targets', { headers: customerHeaders })).status, 200);
+
+  // Upload routes remain on the customer allowlist but still require an active subscription.
+  assert.equal((await f.call('/api/images/upload', { method: 'POST', headers: customerHeaders })).status, 402);
+
+  const customerContributorWrite = await f.call('/api/dataset/targets/add', {
+    method: 'POST',
+    headers: { ...customerHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Customer Must Not Edit Library Targets' }),
+  });
+  assert.equal(customerContributorWrite.status, 403);
+  assert.equal((await f.call('/api/admin/subscriptions', { headers: customerHeaders })).status, 403);
+
+  // Legacy Google sessions without an explicit account type are safely treated as SaaS customers.
+  assert.equal((await f.call('/api/dataset/targets/add', {
+    method: 'POST',
+    headers: { ...legacyCustomerHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Legacy Customer Must Not Edit Targets' }),
+  })).status, 403);
+
+  // An ordinary GitHub contributor keeps the existing contributor workflow.
+  const contributorWrite = await f.call('/api/dataset/targets/add', {
+    method: 'POST',
+    headers: { ...contributorHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'GitHub Contributor Target' }),
+  });
+  assert.equal(contributorWrite.status, 200);
+});
 
 test('only the designated GitHub username and verified Google email receive owner privileges', async (t) => {
   const f = fixture(t);
@@ -972,6 +1036,38 @@ test('D1 JSON mutations preserve concurrent updates and refuse malformed state',
 
 test('Razorpay subscription lifecycle provisions a key only after a signed activation webhook', async (t) => {
   const f = fixture(t, [sample('dal-image', { universalName: 'dal', preview480Key: 'food-assets/dal-image/v1/preview-480.webp' })]);
+
+  const quotaDefaults = await f.call('/api/admin/subscription-limits', { headers: admin });
+  assert.equal(quotaDefaults.status, 200);
+  assert.deepEqual(await quotaDefaults.json(), {
+    monthlyRequestsLimit: 5_000,
+    monthlyImageUploadLimit: 10,
+    source: 'provisional-default',
+    updatedAt: null,
+  });
+
+  const invalidQuotas = await f.call('/api/admin/subscription-limits', {
+    method: 'PUT',
+    headers: { ...admin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ monthlyRequestsLimit: 0, monthlyImageUploadLimit: -1 }),
+  });
+  assert.equal(invalidQuotas.status, 400);
+
+  const savedQuotas = await f.call('/api/admin/subscription-limits', {
+    method: 'PUT',
+    headers: { ...admin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ monthlyRequestsLimit: 1_234, monthlyImageUploadLimit: 7 }),
+  });
+  assert.equal(savedQuotas.status, 200);
+  assert.deepEqual(await savedQuotas.json(), {
+    monthlyRequestsLimit: 1_234,
+    monthlyImageUploadLimit: 7,
+    source: 'admin-configured',
+    updatedAt: (await f.db.prepare('SELECT updated_at FROM app_kv WHERE key = ?')
+      .bind('billing/acropin-food-library/quotas/v1').first<{ updated_at: string }>()).updated_at,
+    appliesTo: 'new subscriptions only; existing subscriptions keep their stored limits',
+  });
+
   f.objects.set('food-assets/dal-image/v1/480.webp', Uint8Array.from(fakeWebp));
   const originalFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = originalFetch; });
@@ -1054,6 +1150,14 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   assert.equal(createBody.firstMonthInr, 199);
   assert.equal(createBody.recurringInr, 99);
   assert.equal(typeof createBody.keyId, 'string');
+
+  const changedFutureDefaults = await f.call('/api/admin/subscription-limits', {
+    method: 'PUT',
+    headers: { ...admin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ monthlyRequestsLimit: 4_321, monthlyImageUploadLimit: 8 }),
+  });
+  assert.equal(changedFutureDefaults.status, 200);
+  // The active subscription must retain the limits and source captured at creation.
   assert.equal((createdPlanBody?.item as { amount: number }).amount, 9_900);
   assert.deepEqual(createdSubscriptionBody?.addons, [{
     item: { name: 'First-month onboarding and image setup fee', amount: 10_000, currency: 'INR' },
@@ -1086,9 +1190,121 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   });
   assert.equal(issued.status, 201);
   const keyBody = await issued.json() as { apiKey: string; keyPrefix: string; monthlyRequestsLimit: number };
-  assert.match(keyBody.apiKey, /^acropin_live_/u);
-  assert.equal(keyBody.monthlyRequestsLimit, 5_000);
+  assert.match(keyBody.apiKey, /^acropin_test_/u,
+    'Test Mode API keys must be visibly distinct from production keys');
+  assert.equal(keyBody.monthlyRequestsLimit, 1_234);
   assert.ok(keyBody.keyPrefix.endsWith('...'));
+
+  const wrongMethod = await f.call('/api/webhooks/razorpay', { method: 'GET' });
+  assert.equal(wrongMethod.status, 405, 'Razorpay webhook endpoint accepts POST only');
+
+  // Refund webhooks are recorded in a separate ledger and update payment status.
+  const refundPaymentId = 'pay_refundfixture';
+  const nowIso = new Date().toISOString();
+  await f.db.prepare(`INSERT INTO acropin_subscription_payments
+    (razorpay_payment_id, razorpay_subscription_id, owner_id, amount_paise, currency, status, paid_at, created_at)
+    VALUES (?, ?, ?, ?, 'INR', 'captured', ?, ?)`)
+    .bind(refundPaymentId, subscriptionId, 'admin_owner', 19_900, cycleStart, nowIso).run();
+
+  const sendRefund = async (refundId: string, refundAmount: number, totalRefunded: number, eventId: string) => {
+    const rawRefund = JSON.stringify({
+      event: 'refund.processed',
+      payload: {
+        refund: { entity: {
+          id: refundId, payment_id: refundPaymentId, amount: refundAmount,
+          currency: 'INR', status: 'processed', created_at: cycleStart,
+        } },
+        payment: { entity: {
+          id: refundPaymentId, subscription_id: subscriptionId, amount: 19_900,
+          amount_refunded: totalRefunded, currency: 'INR', status: 'captured',
+          refund_status: totalRefunded >= 19_900 ? 'full' : 'partial',
+        } },
+      },
+    });
+    const signature = createHmac('sha256', 'fixture-webhook-secret').update(rawRefund).digest('hex');
+    return f.call('/api/webhooks/razorpay', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Razorpay-Signature': signature,
+        'X-Razorpay-Event-Id': eventId,
+      },
+      body: rawRefund,
+    });
+  };
+
+  const partialRefund = await sendRefund('rfnd_partial001', 9_900, 9_900, 'evt_refund_partial_001');
+  assert.equal(partialRefund.status, 200, await partialRefund.clone().text());
+  assert.deepEqual(await partialRefund.json(), {
+    received: true, processed: true, paymentId: refundPaymentId,
+    autoRefund: false, refundedAmountPaise: 9_900, refundStatus: 'partial',
+  });
+  const partialPayment = await f.db.prepare(`SELECT amount_refunded_paise, refund_status, status
+    FROM acropin_subscription_payments WHERE razorpay_payment_id = ?`)
+    .bind(refundPaymentId).first<{ amount_refunded_paise: number; refund_status: string; status: string }>();
+  assert.deepEqual({ ...partialPayment }, {
+    amount_refunded_paise: 9_900, refund_status: 'partial', status: 'partially_refunded',
+  });
+
+  const finalRefund = await sendRefund('rfnd_final001', 10_000, 19_900, 'evt_refund_final_001');
+  assert.equal(finalRefund.status, 200, await finalRefund.clone().text());
+  assert.equal((await finalRefund.json() as { refundStatus: string }).refundStatus, 'full');
+  assert.equal(await f.db.prepare(`SELECT COUNT(*) AS n FROM acropin_subscription_refunds
+    WHERE razorpay_payment_id = ? AND status = 'processed'`)
+    .bind(refundPaymentId).first('n'), 2);
+  const fullyRefundedPayment = await f.db.prepare(`SELECT amount_refunded_paise, refund_status, status
+    FROM acropin_subscription_payments WHERE razorpay_payment_id = ?`)
+    .bind(refundPaymentId).first<{ amount_refunded_paise: number; refund_status: string; status: string }>();
+  assert.deepEqual({ ...fullyRefundedPayment }, {
+    amount_refunded_paise: 19_900, refund_status: 'full', status: 'refunded',
+  });
+
+  // Razorpay also sends refund webhooks for automatic refunds on uncaptured payments.
+  // Preserve the audit event, but do not count it as a refund of a successful charge.
+  const autoPaymentId = 'pay_autorefund001';
+  await f.db.prepare(`INSERT INTO acropin_subscription_payments
+    (razorpay_payment_id, razorpay_subscription_id, owner_id, amount_paise, currency, status, paid_at, created_at)
+    VALUES (?, ?, ?, ?, 'INR', 'failed', ?, ?)`)
+    .bind(autoPaymentId, subscriptionId, 'admin_owner', 19_900, cycleStart, nowIso).run();
+  const autoRefundPayload = JSON.stringify({
+    event: 'refund.processed',
+    payload: {
+      refund: { entity: {
+        id: 'rfnd_autorefund001', payment_id: autoPaymentId, amount: 19_900,
+        currency: 'INR', status: 'processed', created_at: cycleStart,
+      } },
+      payment: { entity: {
+        id: autoPaymentId, subscription_id: subscriptionId, amount: 19_900,
+        amount_refunded: 19_900, currency: 'INR', status: 'failed', captured: false,
+        refund_status: 'full',
+      } },
+    },
+  });
+  const autoRefundSignature = createHmac('sha256', 'fixture-webhook-secret').update(autoRefundPayload).digest('hex');
+  const autoRefundResponse = await f.call('/api/webhooks/razorpay', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Razorpay-Signature': autoRefundSignature,
+      'X-Razorpay-Event-Id': 'evt_auto_refund_001',
+    },
+    body: autoRefundPayload,
+  });
+  assert.equal(autoRefundResponse.status, 200, await autoRefundResponse.clone().text());
+  assert.deepEqual(await autoRefundResponse.json(), {
+    received: true, processed: true, paymentId: autoPaymentId,
+    autoRefund: true, refundedAmountPaise: 0, refundStatus: null,
+  });
+  const autoRefundRow = await f.db.prepare(`SELECT is_auto_refund, status FROM acropin_subscription_refunds
+    WHERE razorpay_refund_id = 'rfnd_autorefund001'`)
+    .first<{ is_auto_refund: number; status: string }>();
+  assert.deepEqual({ ...autoRefundRow }, { is_auto_refund: 1, status: 'processed' });
+  const failedPayment = await f.db.prepare(`SELECT amount_refunded_paise, refund_status, status
+    FROM acropin_subscription_payments WHERE razorpay_payment_id = ?`)
+    .bind(autoPaymentId).first<{ amount_refunded_paise: number; refund_status: string | null; status: string }>();
+  assert.deepEqual({ ...failedPayment }, {
+    amount_refunded_paise: 0, refund_status: null, status: 'failed',
+  });
 
   const domainResponse = await f.call('/api/restaurant/domains', {
     method: 'POST', headers: admin, body: JSON.stringify({ domain: 'menu.example.com' }),
@@ -1154,17 +1370,33 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   assert.equal(billing.status, 200);
   const billingBody = await billing.json() as {
     subscriptionActive: boolean;
-    usage: { apiRequestsUsed: number; monthlyApiLimit: number };
+    usage: { apiRequestsUsed: number; imageDeliveriesUsed: number; monthlyApiLimit: number };
+    pricing: { apiRequestsPerCycle: number; customImageUploadsPerCycle: number; quotaSource: string };
     apiKey: { prefix: string };
     domains: { hostname: string; verified_at: string | null }[];
   };
   assert.equal(billingBody.subscriptionActive, true);
   assert.equal(billingBody.usage.apiRequestsUsed, 2,
     'both the catalog lookup and successful image delivery count toward monthly usage');
-  assert.equal(billingBody.usage.monthlyApiLimit, 5_000);
+  assert.equal(billingBody.usage.imageDeliveriesUsed, 1,
+    'successful signed image responses are visible in the separate delivery counter');
+  assert.equal(billingBody.usage.monthlyApiLimit, 1_234);
+  assert.equal(billingBody.pricing.apiRequestsPerCycle, 1_234);
+  assert.equal(billingBody.pricing.customImageUploadsPerCycle, 7);
+  assert.equal(billingBody.pricing.quotaSource, 'admin-configured');
   assert.equal(billingBody.apiKey.prefix, keyBody.keyPrefix);
   assert.equal(billingBody.domains[0].hostname, 'menu.example.com');
   assert.ok(billingBody.domains[0].verified_at);
+
+  const adminSubscriptionsResponse = await f.call('/api/admin/subscriptions?mode=test', { headers: admin });
+  assert.equal(adminSubscriptionsResponse.status, 200);
+  const adminSubscriptionsBody = await adminSubscriptionsResponse.json() as {
+    subscriptions: Array<{ razorpay_subscription_id: string; image_deliveries_used: number | null }>;
+  };
+  const adminSubscription = adminSubscriptionsBody.subscriptions.find((item) =>
+    item.razorpay_subscription_id === subscriptionId);
+  assert.equal(adminSubscription?.image_deliveries_used, 1,
+    'admin billing view exposes the same successful image delivery count');
 
   // The two successful calls above have consumed the full adjusted fixture quota.
   await f.db.prepare('UPDATE acropin_subscriptions SET monthly_requests_limit = 2 WHERE razorpay_subscription_id = ?')
@@ -1231,6 +1463,10 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   const quotaFourth = await authorizedLookup();
   assert.equal(quotaFourth.status, 429, 'the next request is rejected after the monthly allowance is exhausted');
   assert.equal((await quotaFourth.json() as { code: string }).code, 'MONTHLY_QUOTA_REACHED');
+  assert.equal(await f.db.prepare('SELECT image_delivery_count FROM customer_usage WHERE owner_id = ? AND razorpay_mode = ?')
+    .bind('admin_owner', 'test').first('image_delivery_count'), 1,
+    'the image counter includes the successful signed image response');
+
   const usageAfterLimit = await f.db.prepare('SELECT api_request_count FROM customer_usage WHERE owner_id = ? AND razorpay_mode = ? AND period_start = ?')
     .bind('admin_owner', 'test', cycleStart).first<{ api_request_count: number }>();
   assert.equal(usageAfterLimit?.api_request_count, 4, 'rejected requests do not increment monthly usage');

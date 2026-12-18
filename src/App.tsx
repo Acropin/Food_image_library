@@ -129,6 +129,8 @@ interface CustomerSubscriptionView {
 interface CustomerPaymentView {
   razorpay_payment_id: string;
   amount_paise: number;
+  amount_refunded_paise: number;
+  refund_status: 'partial' | 'full' | null;
   currency: string;
   status: string;
   paid_at: number | null;
@@ -142,11 +144,13 @@ interface CustomerBillingInfo {
     recurringInr: number;
     apiRequestsPerCycle: number;
     customImageUploadsPerCycle: number;
+    quotaSource: 'subscription' | 'provisional-default' | 'admin-configured';
   };
   subscription: CustomerSubscriptionView | null;
   subscriptionActive: boolean;
   usage: {
     apiRequestsUsed: number;
+    imageDeliveriesUsed: number;
     customImagesUploaded: number;
     monthlyApiLimit: number;
     monthlyCustomImageLimit: number;
@@ -178,6 +182,7 @@ interface AdminSubscriptionView {
   api_key_prefix: string | null;
   verified_domain_count: number;
   api_requests_used: number | null;
+  image_deliveries_used: number | null;
   custom_images_uploaded: number | null;
   payment_count: number;
   customer: {
@@ -257,6 +262,15 @@ export default function App() {
   const [adminSubscriptionsMode, setAdminSubscriptionsMode] = useState<'test' | 'live'>('test');
   const [adminSubscriptionsLoading, setAdminSubscriptionsLoading] = useState(false);
   const [adminSubscriptionsError, setAdminSubscriptionsError] = useState<string | null>(null);
+  const [adminQuotaSettings, setAdminQuotaSettings] = useState({
+    monthlyRequestsLimit: 5_000,
+    monthlyImageUploadLimit: 10,
+    source: 'provisional-default' as 'provisional-default' | 'admin-configured',
+    updatedAt: null as string | null,
+  });
+  const [adminQuotaDraft, setAdminQuotaDraft] = useState({ monthlyRequestsLimit: 5_000, monthlyImageUploadLimit: 10 });
+  const [adminQuotaSaving, setAdminQuotaSaving] = useState(false);
+  const [adminQuotaMessage, setAdminQuotaMessage] = useState<string | null>(null);
 
   // Review Queue state
   const [pendingAssets, setPendingAssets] = useState<ImageAsset[]>([]);
@@ -764,7 +778,10 @@ export default function App() {
     setAdminSubscriptionsLoading(true);
     setAdminSubscriptionsError(null);
     try {
-      const response = await apiFetch('/api/admin/subscriptions', { cache: 'no-store' });
+      const [response, quotaResponse] = await Promise.all([
+        apiFetch('/api/admin/subscriptions', { cache: 'no-store' }),
+        apiFetch('/api/admin/subscription-limits', { cache: 'no-store' }),
+      ]);
       const result = await response.json().catch(() => ({})) as {
         mode?: 'test' | 'live';
         subscriptions?: AdminSubscriptionView[];
@@ -773,12 +790,68 @@ export default function App() {
       if (!response.ok) throw new Error(result.error || 'Could not load subscription records.');
       setAdminSubscriptions(result.subscriptions || []);
       setAdminSubscriptionsMode(result.mode || 'test');
+
+      const quotaResult = await quotaResponse.json().catch(() => ({})) as {
+        monthlyRequestsLimit?: number;
+        monthlyImageUploadLimit?: number;
+        source?: 'provisional-default' | 'admin-configured';
+        updatedAt?: string | null;
+        error?: string;
+      };
+      if (!quotaResponse.ok) throw new Error(quotaResult.error || 'Could not load subscription quota settings.');
+      const quotaSettings = {
+        monthlyRequestsLimit: quotaResult.monthlyRequestsLimit ?? 5_000,
+        monthlyImageUploadLimit: quotaResult.monthlyImageUploadLimit ?? 10,
+        source: quotaResult.source ?? 'provisional-default',
+        updatedAt: quotaResult.updatedAt ?? null,
+      };
+      setAdminQuotaSettings(quotaSettings);
+      setAdminQuotaDraft({
+        monthlyRequestsLimit: quotaSettings.monthlyRequestsLimit,
+        monthlyImageUploadLimit: quotaSettings.monthlyImageUploadLimit,
+      });
     } catch (error) {
       setAdminSubscriptionsError(error instanceof Error ? error.message : 'Could not load subscription records.');
     } finally {
       setAdminSubscriptionsLoading(false);
     }
   }, [isAdmin]);
+
+  const handleSaveAdminQuotaSettings = async () => {
+    setAdminQuotaSaving(true);
+    setAdminQuotaMessage(null);
+    try {
+      const response = await apiFetch('/api/admin/subscription-limits', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(adminQuotaDraft),
+      });
+      const result = await response.json().catch(() => ({})) as {
+        monthlyRequestsLimit?: number;
+        monthlyImageUploadLimit?: number;
+        source?: 'provisional-default' | 'admin-configured';
+        updatedAt?: string | null;
+        error?: string;
+      };
+      if (!response.ok) throw new Error(result.error || 'Could not save quota settings.');
+      const nextSettings = {
+        monthlyRequestsLimit: result.monthlyRequestsLimit ?? adminQuotaDraft.monthlyRequestsLimit,
+        monthlyImageUploadLimit: result.monthlyImageUploadLimit ?? adminQuotaDraft.monthlyImageUploadLimit,
+        source: result.source ?? 'admin-configured',
+        updatedAt: result.updatedAt ?? null,
+      };
+      setAdminQuotaSettings(nextSettings);
+      setAdminQuotaDraft({
+        monthlyRequestsLimit: nextSettings.monthlyRequestsLimit,
+        monthlyImageUploadLimit: nextSettings.monthlyImageUploadLimit,
+      });
+      setAdminQuotaMessage('Default quotas saved. They apply to new subscriptions; existing subscriptions are unchanged.');
+    } catch (error) {
+      setAdminQuotaMessage(error instanceof Error ? error.message : 'Could not save quota settings.');
+    } finally {
+      setAdminQuotaSaving(false);
+    }
+  };
 
   useEffect(() => {
     if (activeTab === 'admin_subscriptions' && isAdmin) void fetchAdminSubscriptions();
@@ -1414,12 +1487,21 @@ export default function App() {
                 </div>
               </div>
               <div className="mt-5 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
-                <span className="rounded-full bg-slate-800 px-3 py-1.5">5,000 API requests / cycle</span>
-                <span className="rounded-full bg-slate-800 px-3 py-1.5">10 custom image uploads / cycle</span>
+                {billingInfo && (
+                  <>
+                    <span className="rounded-full bg-slate-800 px-3 py-1.5">{billingInfo.pricing.apiRequestsPerCycle.toLocaleString()} API requests / cycle</span>
+                    <span className="rounded-full bg-slate-800 px-3 py-1.5">{billingInfo.pricing.customImageUploadsPerCycle.toLocaleString()} custom image uploads / cycle</span>
+                  </>
+                )}
                 <span className="rounded-full bg-slate-800 px-3 py-1.5">Team image review</span>
                 <span className="rounded-full bg-slate-800 px-3 py-1.5">Private customer images</span>
                 <span className="rounded-full bg-slate-800 px-3 py-1.5">Verified-domain delivery</span>
               </div>
+              {billingInfo?.pricing.quotaSource === 'provisional-default' && (
+                <p className="mt-3 text-[11px] leading-relaxed text-amber-200/80">
+                  Usage allowances currently use provisional defaults. Acropin has not finalized these quota amounts as a permanent plan commitment.
+                </p>
+              )}
             </section>
 
             {checkoutNotice && (
@@ -1556,7 +1638,7 @@ export default function App() {
                     <h3 className="text-base font-semibold text-white">Monthly usage</h3>
                     <p className="mt-1 text-xs text-slate-400">Usage resets with the Razorpay subscription billing cycle.</p>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                     <div className="rounded-xl bg-slate-950 p-4">
                       <div className="flex items-center justify-between gap-3">
                         <span className="text-xs text-slate-400">API requests</span>
@@ -1567,6 +1649,15 @@ export default function App() {
                       <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-800">
                         <div className="h-full rounded-full bg-amber-400" style={{ width: Math.min(100, ((billingInfo.usage?.apiRequestsUsed ?? 0) / Math.max(1, billingInfo.usage?.monthlyApiLimit ?? billingInfo.pricing.apiRequestsPerCycle)) * 100) + '%' }} />
                       </div>
+                    </div>
+                    <div className="rounded-xl bg-slate-950 p-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-xs text-slate-400">Image deliveries</span>
+                        <span className="text-sm font-semibold text-white tabular-nums">
+                          {(billingInfo.usage?.imageDeliveriesUsed ?? 0).toLocaleString()}
+                        </span>
+                      </div>
+                      <p className="mt-3 text-[11px] leading-relaxed text-slate-500">Successful signed image loads, included in API request usage.</p>
                     </div>
                     <div className="rounded-xl bg-slate-950 p-4">
                       <div className="flex items-center justify-between gap-3">
@@ -1689,12 +1780,13 @@ const data = await response.json();`}</pre>
                                   <p className="rounded-lg bg-slate-950 p-4 text-xs text-slate-500">No subscription payment has been recorded yet.</p>
                                 ) : (
                                   <div className="overflow-x-auto rounded-xl border border-slate-800">
-                                    <table className="w-full min-w-[520px] text-left text-xs">
+                                    <table className="w-full min-w-[680px] text-left text-xs">
                                       <thead className="bg-slate-950 text-slate-400">
                                         <tr>
                                           <th className="px-3 py-2.5 font-medium">Date</th>
                                           <th className="px-3 py-2.5 font-medium">Payment</th>
                                           <th className="px-3 py-2.5 font-medium">Amount</th>
+                                          <th className="px-3 py-2.5 font-medium">Refunded</th>
                                           <th className="px-3 py-2.5 font-medium">Status</th>
                                         </tr>
                                       </thead>
@@ -1704,7 +1796,13 @@ const data = await response.json();`}</pre>
                                             <td className="px-3 py-2.5">{new Date((payment.paid_at || Math.floor(Date.parse(payment.created_at) / 1000)) * 1000).toLocaleDateString()}</td>
                                             <td className="px-3 py-2.5 font-mono">{payment.razorpay_payment_id}</td>
                                             <td className="px-3 py-2.5 tabular-nums">₹{(payment.amount_paise / 100).toFixed(2)}</td>
-                                            <td className="px-3 py-2.5">{payment.status}</td>
+                                            <td className="px-3 py-2.5 tabular-nums">
+                                              {payment.amount_refunded_paise > 0 ? `₹${(payment.amount_refunded_paise / 100).toFixed(2)}` : '—'}
+                                            </td>
+                                            <td className="px-3 py-2.5">
+                                              {payment.refund_status === 'full' ? 'Refunded' :
+                                                payment.refund_status === 'partial' ? 'Partially refunded' : payment.status}
+                                            </td>
                                           </tr>
                                         ))}
                                       </tbody>
@@ -1736,6 +1834,42 @@ const data = await response.json();`}</pre>
               <div className="rounded-xl border border-slate-800 bg-slate-900 p-4"><p className="text-[11px] text-slate-400">Pending / Halted</p><p className="mt-1 text-2xl font-bold text-amber-300">{adminSubscriptions.filter((item) => ['created', 'authenticated', 'pending', 'halted'].includes(item.status)).length}</p></div>
               <div className="rounded-xl border border-slate-800 bg-slate-900 p-4"><p className="text-[11px] text-slate-400">Recorded payments</p><p className="mt-1 text-2xl font-bold text-white">{adminSubscriptions.reduce((total, item) => total + Number(item.payment_count || 0), 0)}</p></div>
             </div>
+            <section className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+              <div>
+                <h3 className="text-base font-semibold text-white">Default quotas for new subscriptions</h3>
+                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  These allowances remain provisional until the customer package is finalized. Changes apply to new subscriptions only; existing subscriptions retain their saved limits.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="space-y-1 text-xs text-slate-300">
+                  Monthly API requests
+                  <input type="number" min={1} max={1000000} step={1}
+                    value={adminQuotaDraft.monthlyRequestsLimit}
+                    onChange={(event) => setAdminQuotaDraft((current) => ({ ...current, monthlyRequestsLimit: Number(event.target.value) }))}
+                    className="min-h-10 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 text-sm text-white" />
+                </label>
+                <label className="space-y-1 text-xs text-slate-300">
+                  Custom image uploads per cycle
+                  <input type="number" min={0} max={10000} step={1}
+                    value={adminQuotaDraft.monthlyImageUploadLimit}
+                    onChange={(event) => setAdminQuotaDraft((current) => ({ ...current, monthlyImageUploadLimit: Number(event.target.value) }))}
+                    className="min-h-10 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 text-sm text-white" />
+                </label>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <button type="button" disabled={adminQuotaSaving}
+                  onClick={() => void handleSaveAdminQuotaSettings()}
+                  className="min-h-10 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50">
+                  {adminQuotaSaving ? 'Saving…' : 'Save defaults'}
+                </button>
+                <span className="text-[11px] text-slate-400">
+                  Current setting: {adminQuotaSettings.source === 'admin-configured' ? 'Admin configured' : 'Provisional default'}
+                  {adminQuotaSettings.updatedAt ? ` · Updated ${new Date(adminQuotaSettings.updatedAt).toLocaleString()}` : ''}
+                </span>
+              </div>
+              {adminQuotaMessage && <p role="status" className="text-xs text-slate-300">{adminQuotaMessage}</p>}
+            </section>
             <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-900">
               <table className="w-full min-w-[980px] text-left text-xs">
                 <thead className="bg-slate-950 text-slate-400">
@@ -1762,6 +1896,7 @@ const data = await response.json();`}</pre>
                       </td>
                       <td className="px-4 py-3 tabular-nums">
                         {(item.api_requests_used || 0).toLocaleString()} / {item.monthly_requests_limit.toLocaleString()} requests
+                        <p className="mt-1 text-[11px] text-slate-400">{(item.image_deliveries_used || 0).toLocaleString()} image deliveries</p>
                         <p className="mt-1 text-[11px] text-slate-400">{item.custom_images_uploaded || 0} / {item.monthly_image_upload_limit} custom uploads</p>
                       </td>
                       <td className="px-4 py-3">{item.verified_domain_count}</td>
