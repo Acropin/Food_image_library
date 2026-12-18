@@ -1388,6 +1388,16 @@ test('Razorpay subscription lifecycle provisions a key only after a signed activ
   assert.equal(billingBody.domains[0].hostname, 'menu.example.com');
   assert.ok(billingBody.domains[0].verified_at);
 
+  const adminSubscriptionsResponse = await f.call('/api/admin/subscriptions?mode=test', { headers: admin });
+  assert.equal(adminSubscriptionsResponse.status, 200);
+  const adminSubscriptionsBody = await adminSubscriptionsResponse.json() as {
+    subscriptions: Array<{ razorpay_subscription_id: string; image_deliveries_used: number | null }>;
+  };
+  const adminSubscription = adminSubscriptionsBody.subscriptions.find((item) =>
+    item.razorpay_subscription_id === subscriptionId);
+  assert.equal(adminSubscription?.image_deliveries_used, 1,
+    'admin billing view exposes the same successful image delivery count');
+
   // The two successful calls above have consumed the full adjusted fixture quota.
   await f.db.prepare('UPDATE acropin_subscriptions SET monthly_requests_limit = 2 WHERE razorpay_subscription_id = ?')
     .bind(subscriptionId).run();
