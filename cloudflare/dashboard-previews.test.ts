@@ -246,8 +246,9 @@ test('Google SaaS customers are isolated from contributor-only routes', async (t
   assert.equal((await f.call('/api/images/catalog?status=approved', { headers: customerHeaders })).status, 200);
   assert.equal((await f.call('/api/dataset/targets', { headers: customerHeaders })).status, 200);
 
-  // Upload routes remain on the customer allowlist but still require an active subscription.
-  assert.equal((await f.call('/api/images/upload', { method: 'POST', headers: customerHeaders })).status, 402);
+  // The standalone API still requires a subscription. The connected portal blocks the legacy path entirely.
+  assert.equal((await f.call('/api/images/upload', { method: 'POST', headers: customerHeaders })).status, 403);
+  assert.equal((await f.call('/api/images/upload', { method: 'POST', headers: customerHeaders }, { ...f.env, STANDALONE_CUSTOMER_UPLOADS:'true' })).status, 402);
 
   const customerContributorWrite = await f.call('/api/dataset/targets/add', {
     method: 'POST',
@@ -564,6 +565,8 @@ test('menu picker projects only public CC0 assets without private storage or con
     { ...photo, id: 'licensed', licenseType: 'CC-BY-4.0' }]);
   const path = '/api/images/catalog?status=approved&view=menu';
   const picker = await f.call(path + '&search=FRY');
+  assert.deepEqual(await (await f.call(path + '&assetId=private')).json(), { count: 0, assets: [] });
+  assert.equal((await (await f.call(path + '&assetId=dal')).json() as {count:number}).count, 1);
   assert.equal(picker.headers.get('Cache-Control'), 'private, no-store');
   assert.deepEqual(await picker.json(), { count: 1, assets: [{
     dishName: 'Dal', universalName: 'dal-fry', approvalStatus: 'approved', visibility: 'public',
@@ -698,7 +701,7 @@ test('GitHub and Google sessions submit photos at the size limit for review and 
     form.set('licenseType', 'CC0-1.0');
     globalThis.fetch = async () => { throw new Error('No external processor allowed'); };
     const baseline = f.usage.statements;
-    const res = await f.call('/api/images/upload', { method: 'POST', headers, body: form }, { ...f.env, IMAGES: testBinding(), CONTRIBUTOR_SESSION_SECRET: secret });
+    const res = await f.call('/api/images/upload', { method: 'POST', headers, body: form }, { ...f.env, STANDALONE_CUSTOMER_UPLOADS: 'true', IMAGES: testBinding(), CONTRIBUTOR_SESSION_SECRET: secret });
     if (index === 0) {
       const upload = f.usage.statements - baseline;
       const settings = { ...f.env, CONTRIBUTOR_SESSION_SECRET: secret };
@@ -1010,9 +1013,14 @@ test('subscribed restaurant uploads can stay privately customer-owned without gr
   const settings = {
     ...f.env,
     CONTRIBUTOR_SESSION_SECRET: OWNER_SESSION_SECRET,
+    STANDALONE_CUSTOMER_UPLOADS:'true',
     IMAGES: testBinding(),
   };
   const session = sessionHeader(customer.id);
+  for (const path of ['/api/images/upload','/api/images/process-url']) {
+    const blocked = await f.call(path,{method:'POST',headers:session},{...settings,RESTRO_ORIGIN:'https://backend.example'});
+    assert.equal(blocked.status,403);
+  }
   const privateUpload = await f.call('/api/images/upload', {
     method: 'POST', headers: session, body: await makeForm('#b58a62')(),
   }, settings);
@@ -1759,4 +1767,69 @@ test('daily submissions and latest-first accounts use UTC creation time, indepen
   assert.equal(reset.get(second.id)?.todayCount, 0);
   assert.equal(reset.get(second.id)?.contributionCount, 2);
   assert.equal((await f.call('/api/admin/contributors', { headers: sessionHeader(second.id) })).status, 403);
+});
+
+test('restaurant service authenticates, fails closed on AI rejection and returns only a private optimized derivative', async (t) => {
+  const f = fixture(t);
+  const route = '/api/internal/restaurant-photo';
+  const input = await sharp({ create: { width: 960, height: 960, channels: 3, background: '#aa3355' } })
+    .png()
+    .toBuffer();
+  const options = {
+    method: 'POST',
+    headers: { Authorization: 'Bearer processing' },
+    body: new Blob([Uint8Array.from(input)]),
+  };
+  let response = 'reject';
+  const env = {
+    ...f.env,
+    IMAGES: testBinding(),
+    PHOTO_PROCESSOR_SECRET: 'processing',
+    PHOTO_AI: { run: async () => ({ response }) } as unknown as Ai,
+  };
+  assert.equal((await f.call(route, { ...options, headers: {} }, env)).status, 401);
+  assert.equal((await f.call(route, options, env)).status, 422);
+  response = 'dark';
+  const result = await f.call(route, options, env);
+  assert.equal(result.status, 200);
+  assert.equal(result.headers.get('Cache-Control'), 'private, no-store');
+  const bytes = await result.arrayBuffer();
+  assert.ok(bytes.byteLength <= 204800);
+  assert.equal((await sharp(bytes).metadata()).format, 'webp');
+  assert.equal((await f.call('/api/owner/photos')).status, 401);
+});
+
+test('owner portal proxy binds the authenticated subject and rejects cross-origin writes', async (t) => {
+  const { portalProxy } = await import('./restaurant-photos');
+  const f = fixture(t);
+  const env = { ...f.env, RESTRO_ORIGIN: 'https://backend.example', PHOTO_PORTAL_SECRET: 'service' };
+  const url = 'https://food-img.acropin.com/api/owner/photos/green/requests';
+  const post = (origin: string) =>
+    new Request(url, {
+      method: 'POST',
+      headers: {
+        origin,
+        Authorization: 'Bearer untrusted',
+        'X-Portal-Subject': 'other',
+        Cookie: 'untrusted=true',
+      },
+      body: '{"name":"Dal"}',
+    });
+  const original = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = original;
+  });
+  let calls = 0;
+  globalThis.fetch = async (input, init) => {
+    calls++;
+    assert.equal(String(input), 'https://backend.example/api/owner/photos/green/requests');
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get('Authorization'), 'Bearer service');
+    assert.equal(headers.get('X-Portal-Subject'), 'verified');
+    assert.equal(headers.get('Cookie'), null);
+    return Response.json({ ok: true });
+  };
+  assert.equal((await portalProxy(post('https://other.example'), env, 'verified')).status, 403);
+  assert.equal((await portalProxy(post(new URL(url).origin), env, 'verified')).status, 200);
+  assert.equal(calls, 1);
 });

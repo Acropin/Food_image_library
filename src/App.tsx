@@ -1,3 +1,4 @@
+import { RestaurantPhotos } from './RestaurantPhotos';
 /// <reference types="vite/client" />
 
 /**
@@ -301,7 +302,7 @@ export default function App() {
         hasAutoRoutedRef.current = true;
         if (status.contributor.provider === 'google') {
           setRoleView('restaurant_owner');
-          setActiveTab('restaurant_plan');
+          setActiveTab('processor');
         } else {
           setRoleView('contributor');
         }
@@ -1522,7 +1523,7 @@ export default function App() {
                   </span>
                   <h2 className="text-2xl font-bold text-white">Your restaurant image API</h2>
                   <p className="text-sm leading-relaxed text-slate-300">
-                    Use approved food images in your menu software, upload your own dish photos for our team to review and optimize, and deliver approved images through short-lived, domain-restricted URLs.
+                    This Web API subscription covers catalog delivery. Restaurant photo processing uses your linked restaurant plan and costs ₹1 per successful photo.
                   </p>
                 </div>
                 <div className="min-w-56 rounded-2xl border border-amber-500/30 bg-slate-950/80 p-5">
@@ -1544,7 +1545,6 @@ export default function App() {
                 {billingInfo && (
                   <>
                     <span className="rounded-full bg-slate-800 px-3 py-1.5">{billingInfo.pricing.apiRequestsPerCycle.toLocaleString()} API requests / cycle</span>
-                    <span className="rounded-full bg-slate-800 px-3 py-1.5">{billingInfo.pricing.customImageUploadsPerCycle.toLocaleString()} custom image uploads / cycle</span>
                   </>
                 )}
                 <span className="rounded-full bg-slate-800 px-3 py-1.5">Team image review</span>
@@ -1715,7 +1715,7 @@ export default function App() {
                     </div>
                     <div className="rounded-xl bg-slate-950 p-4">
                       <div className="flex items-center justify-between gap-3">
-                        <span className="text-xs text-slate-400">Custom image uploads</span>
+                        <span className="text-xs text-slate-400">Legacy uploads</span>
                         <span className="text-sm font-semibold text-white tabular-nums">
                           {(billingInfo.usage?.customImagesUploaded ?? 0)} / {(billingInfo.usage?.monthlyCustomImageLimit ?? billingInfo.pricing.customImageUploadsPerCycle)}
                         </span>
@@ -1726,7 +1726,7 @@ export default function App() {
                     </div>
                   </div>
                   <p className="text-[11px] leading-relaxed text-slate-500">
-                    Custom image uploads enter the Acropin review queue. Approved private images are visible to your account only; shared-library publication requires the appropriate rights and approval.
+                    Restaurant photos stay private until you assign a processed photo to a menu. They never enter the public library.
                   </p>
                   <button type="button" onClick={() => { setRoleView('restaurant_owner'); setActiveTab('processor'); }}
                     className="rounded-lg bg-slate-800 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-700">
@@ -1994,7 +1994,8 @@ const data = await response.json();`}</pre>
         {activeTab === 'leaderboard' && <ContributorLeaderboard />}
 
         {/* TAB 2: IMAGE PROCESSOR & CONTRIBUTOR DROP ZONE */}
-        {activeTab === 'processor' && (
+        {activeTab === 'processor' && currentContributor?.provider === 'google' && !isAdmin && <RestaurantPhotos key={currentContributor.id} />}
+        {activeTab === 'processor' && (currentContributor?.provider !== 'google' || isAdmin) && (
           <div className="max-w-4xl mx-auto space-y-6">
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-6">
               <div className="mb-4 space-y-3">

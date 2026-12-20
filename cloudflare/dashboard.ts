@@ -1,3 +1,4 @@
+import { portalProxy, processRestaurantPhoto } from './restaurant-photos';
 import { PHOTO_LIMIT_BYTES, PHOTO_LIMIT_MESSAGE } from '../src/lib/images/photo-limit';
 import { reserveUpload, releaseUploadReservation } from './dashboard-catalog';
 import {
@@ -57,6 +58,12 @@ import { canReadImage, isAnonymousImageRequest, isPublicImage, previewHeaders, p
 import { approvedMissingMetadata, isPrebuiltOnly, previewExists, recordPreviewCheck, setDeliveryMode } from './dashboard-rollout';
 
 export interface DashboardEnv extends ImageCacheEnv {
+  RESTRO_ORIGIN?: string;
+  // Legacy standalone API installations only. A linked Owner portal always takes precedence.
+  STANDALONE_CUSTOMER_UPLOADS?: string;
+  PHOTO_PORTAL_SECRET?: string;
+  PHOTO_PROCESSOR_SECRET?: string;
+  PHOTO_AI?: Ai;
   DB: D1Database;
   FOOD_ASSETS: R2Bucket;
   IMAGES: ImagesBinding;
@@ -665,6 +672,22 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   const pathname = url.pathname;
   const method = request.method.toUpperCase();
 
+  if (pathname === '/api/internal/restaurant-photo') {
+    if (method !== 'POST' || !env.PHOTO_PROCESSOR_SECRET ||
+        !safeEqual(request.headers.get('Authorization') || '', 'Bearer ' + env.PHOTO_PROCESSOR_SECRET)) {
+      return json({ error: 'Unauthorized.' }, 401);
+    }
+    return processRestaurantPhoto(request, env);
+  }
+  if (pathname === '/api/owner/photos' || pathname.startsWith('/api/owner/photos/')) {
+    const profile = await getSessionContributor(request, env);
+    const subject = readCookie(request, 'owner_subject');
+    if (!subject || profile?.accessStatus !== 'active' ||
+        profile.id !== 'google_' + createHash('sha256').update(subject).digest('hex')) {
+      return json({ error: 'Sign in again with your verified Google Owner account.' }, 401);
+    }
+    return portalProxy(request, env, subject);
+  }
   // Auth status
   if (pathname === '/api/auth/status' && method === 'GET') {
     const contributor = await getSessionContributor(request, env);
@@ -696,6 +719,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   if ((pathname === '/api/auth/logout' || pathname === '/api/auth/github/logout') && method === 'POST') {
     const headers = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
     headers.append('Set-Cookie', cookieString(SESSION_COOKIE, '', 0, '/'));
+    headers.append('Set-Cookie', cookieString('owner_subject', '', 0, '/api/owner/photos'));
     return new Response(JSON.stringify({ success: true }), { status: 200, headers });
   }
 
@@ -861,7 +885,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         profileUrl: '',
         accountType: 'customer',
       });
-      return redirectHtml('/?google=signed-in', [clearCookie, cookieString(SESSION_COOKIE, makeSessionToken(profile.id, cfg.secret), SESSION_TTL_SECONDS, '/')]);
+      return redirectHtml('/?google=signed-in', [clearCookie, cookieString('owner_subject', email ? user.sub : '', SESSION_TTL_SECONDS, '/api/owner/photos'), cookieString(SESSION_COOKIE, makeSessionToken(profile.id, cfg.secret), SESSION_TTL_SECONDS, '/')]);
     } catch {
       return redirectHtml('/?google=sign-in-failed', [clearCookie]);
     }
@@ -894,7 +918,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     // metadata, storage keys, session details or subscription credentials.
     if (url.searchParams.get('view') === 'menu') {
       const search = (url.searchParams.get('search') || '').trim().slice(0, 120).toLowerCase();
-      const assets = await menuPhotos(env.DB, search);
+      const assetId = url.searchParams.get('assetId') || '';
+      if (assetId && !/^[A-Za-z0-9_-]{1,200}$/.test(assetId)) return json({error:'Invalid photo ID.'},400);
+      const assets = await menuPhotos(env.DB, search, assetId);
       const publicAssets = assets.map((asset) => ({
         dishName: asset.dishName,
         universalName: asset.universalName,
@@ -1184,6 +1210,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     let customerUsageCommitted = false;
     try {
       if (access.role === 'contributor' && access.profile.id.startsWith('google_')) {
+        if (env.RESTRO_ORIGIN || env.STANDALONE_CUSTOMER_UPLOADS !== 'true') {
+          return json({ error: 'Select a verified restaurant in Dish Photos.' }, 403);
+        }
         customerSubscription = await latestOwnerSubscription(env.DB, access.profile.id, getRazorpayMode(env));
         if (!subscriptionIsActive(customerSubscription)) {
           return json({ error: 'An active Acropin subscription is required before uploading custom restaurant images.', code: 'SUBSCRIPTION_REQUIRED' }, 402);
