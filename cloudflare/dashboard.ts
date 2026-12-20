@@ -46,7 +46,7 @@ import type {
 import { downloadDashboardImage, ImageInputError, MAX_UPLOAD_BYTES, readLimited } from './dashboard-image-input';
 import { requestImageProcessing } from './dashboard-processor';
 
-import { assetById, changeAssetStatus, claimAssetDeletion, countContributionsByProfile, expiredAssets, findAsset, finishAssetDeletion,
+import { assetById, changeAssetStatus, claimAssetDeletion, contributionStats, expiredAssets, findAsset, finishAssetDeletion,
   listAssets, listAssetsByStatus, saveAsset, setAssetPreview, type DashboardAsset } from './dashboard-assets';
 
 import { normalizeMenuInput } from '../src/lib/import/menu-input';
@@ -669,10 +669,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   if (pathname === '/api/auth/status' && method === 'GET') {
     const contributor = await getSessionContributor(request, env);
     const adminAuthenticated = isLibraryOwner(contributor);
-    const contributionCounts = contributor && !adminAuthenticated
-      ? await countContributionsByProfile(env.DB, [contributor])
-      : new Map<string, number>();
-    const contributionCount = contributor ? (contributionCounts.get(contributor.id) ?? 0) : 0;
+    const activity = contributor && !adminAuthenticated
+      ? (await contributionStats(env.DB, [contributor])).get(contributor.id) : undefined;
+    const contributionCount = activity?.contributionCount ?? 0;
     const github = getGitHubConfig(env, url);
     const google = getGoogleConfig(env, url);
     return json(
@@ -686,7 +685,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         githubSignInUrl: github.configured ? new URL('/api/auth/github', github.callbackUrl).href : null,
         googleSignInUrl: google.configured ? new URL('/api/auth/google', google.callbackUrl).href : null,
         dailyContributionLimit: contributorDailyLimit(env),
-        contributor: contributor ? { ...publicContributor(contributor), contributionCount } : null,
+        contributor: contributor ? { ...publicContributor(contributor), ...activity, contributionCount } : null,
       },
       200,
       { 'Cache-Control': 'private, no-store' }
@@ -947,11 +946,12 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   if (pathname === '/api/admin/contributors' && method === 'GET') {
     if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
     const allContributors = await listContributors(env);
-    const contributionCounts = await countContributionsByProfile(env.DB, allContributors);
+    const contributionCounts = await contributionStats(env.DB, allContributors);
     const actualContributors = allContributors
-      .map((c) => ({ ...publicContributor(c), contributionCount: contributionCounts.get(c.id) ?? 0 }))
-      .filter((c) => c.contributionCount > 0);
-    return json({ contributors: actualContributors });
+      .map(c => ({ ...publicContributor(c), ...contributionCounts.get(c.id), role: isLibraryOwner(c) ? 'owner' : 'contributor' }))
+      .filter(c => c.contributionCount > 0)
+      .sort((a, b) => (b.lastSubmissionAt ?? '').localeCompare(a.lastSubmissionAt ?? '') || a.id.localeCompare(b.id));
+    return json({ contributors: actualContributors }, 200, { 'Cache-Control': 'private, no-store' });
   }
   const contributorAccessMatch = /^\/api\/admin\/contributors\/([^/]+)\/access$/u.exec(pathname);
   if (contributorAccessMatch && method === 'PATCH') {

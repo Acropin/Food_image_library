@@ -34,7 +34,7 @@ async function readPhoto(file: File): Promise<File> {
     if (bytes.byteLength !== file.size) throw new Error();
     return new File([bytes], file.name, { type: file.type, lastModified: file.lastModified });
   } catch {
-    throw new Error('Could not read this photo. Save it on your device and select it again.');
+    throw new Error('Could not read this photo. Move it from Downloads to Pictures, then select it again.');
   }
 }
 

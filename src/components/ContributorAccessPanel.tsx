@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Check, RefreshCw, ShieldOff, Users } from 'lucide-react';
+import { useUtcDay } from '../lib/client/use-utc-day';
 import { apiFetch } from '../lib/client/api';
 
 interface ContributorAccount {
@@ -13,7 +14,9 @@ interface ContributorAccount {
   accessStatus: 'active' | 'blocked';
   contributionCount: number;
   createdAt: string;
-  lastLoginAt: string;
+  todayCount?: number;
+  contributionDay?: string;
+  lastSubmissionAt?: string | null;
 }
 
 const statusStyles: Record<ContributorAccount['accessStatus'], string> = {
@@ -22,6 +25,7 @@ const statusStyles: Record<ContributorAccount['accessStatus'], string> = {
 };
 
 export function ContributorAccessPanel() {
+  const today = useUtcDay();
   const [accounts, setAccounts] = useState<ContributorAccount[]>([]);
   const [loading, setLoading] = useState(true);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
@@ -31,7 +35,7 @@ export function ContributorAccessPanel() {
     setLoading(true);
     setError(null);
     try {
-      const response = await apiFetch('/api/admin/contributors');
+      const response = await apiFetch('/api/admin/contributors', { cache: 'no-store' });
       const body = await response.json().catch(() => ({})) as { contributors?: ContributorAccount[]; error?: string };
       if (!response.ok) throw new Error(body.error || 'Could not load contributor accounts.');
       setAccounts(body.contributors || []);
@@ -70,7 +74,7 @@ export function ContributorAccessPanel() {
           <Users className="h-5 w-5 text-sky-400" />
           <div>
             <h2 className="text-sm font-semibold text-slate-100">Contributor accounts</h2>
-            <p className="text-xs text-slate-400">Google and GitHub sign-in create contributor accounts. Submissions are counted when an image is submitted.</p>
+            <p className="text-xs text-slate-400">Latest submissions first. Today starts at 00:00 UTC and includes photos awaiting review.</p>
           </div>
         </div>
         <div className="flex items-center gap-3">
@@ -82,25 +86,25 @@ export function ContributorAccessPanel() {
 
       {error && <p role="alert" className="rounded-lg border border-rose-900 bg-rose-950/50 p-3 text-xs text-rose-300">{error}</p>}
       <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900">
-        <table className="w-full min-w-[720px] text-left text-xs">
-          <thead className="border-b border-slate-800 bg-slate-950/70 text-slate-400">
+        <table className="block w-full text-left text-xs md:table">
+          <thead className="hidden md:table-header-group border-b border-slate-800 bg-slate-950/70 text-slate-400">
             <tr>
               <th className="px-4 py-3 font-medium">Account</th>
               <th className="px-4 py-3 font-medium">Role</th>
               <th className="px-4 py-3 font-medium">Access</th>
-              <th className="px-4 py-3 font-medium">Submissions</th>
-              <th className="px-4 py-3 font-medium">Last sign-in</th>
+              <th className="px-4 py-3 font-medium">Today / Total</th>
+              <th className="px-4 py-3 font-medium">Latest submission (UTC)</th>
               <th className="px-4 py-3 text-right font-medium">Action</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-800">
+          <tbody className="block md:table-row-group divide-y divide-slate-800">
             {loading && accounts.length === 0 ? (
               <tr><td colSpan={6} className="px-4 py-8 text-center text-slate-400">Loading contributor accounts…</td></tr>
             ) : accounts.length === 0 ? (
               <tr><td colSpan={6} className="px-4 py-8 text-center text-slate-400">No contributors have signed in yet.</td></tr>
             ) : accounts.map((account) => (
-              <tr key={account.id}>
-                <td className="px-4 py-3">
+              <tr key={account.id} className="grid grid-cols-2 items-center md:table-row">
+                <td className="col-span-2 break-all px-4 py-3">
                   <div className="flex items-center gap-2.5">
                     {account.avatarUrl && <img src={account.avatarUrl} alt="" className="h-8 w-8 rounded-full bg-slate-800" />}
                     <span>
@@ -113,9 +117,15 @@ export function ContributorAccessPanel() {
                 </td>
                 <td className="px-4 py-3 capitalize text-slate-300">{account.role}</td>
                 <td className="px-4 py-3"><span className={`rounded-full border px-2 py-1 text-[10px] capitalize ${statusStyles[account.role === 'owner' ? 'active' : account.accessStatus]}`}>{account.role === 'owner' ? 'active' : account.accessStatus}</span></td>
-                <td className="px-4 py-3 text-slate-300">{account.contributionCount}</td>
-                <td className="px-4 py-3 text-slate-400">{new Date(account.lastLoginAt).toLocaleDateString()}</td>
-                <td className="px-4 py-3">
+                <td className="px-4 py-3 text-slate-300">
+                  <span className="mb-1 block text-slate-400 md:hidden">Today / Total</span>
+                  <strong className="text-sky-300">{account.todayCount === undefined ? '—' : account.contributionDay === today ? account.todayCount : 0}</strong> / {account.contributionCount}
+                </td>
+                <td className="px-4 py-3 text-slate-300">
+                  <span className="mb-1 block text-slate-400 md:hidden">Latest (UTC)</span>
+                  {account.lastSubmissionAt?.slice(0, 16).replace('T', ' ') ?? '—'}
+                </td>
+                <td className="col-span-2 px-4 py-3">
                   <div className="flex justify-end gap-2">
                     {account.role === 'contributor' && account.accessStatus === 'blocked' && (
                       <button onClick={() => void changeAccess(account, 'active')} disabled={updatingId === account.id} className="flex min-h-8 items-center gap-1 rounded-md bg-emerald-700 px-2.5 text-[11px] font-medium text-white hover:bg-emerald-600 disabled:opacity-50">
