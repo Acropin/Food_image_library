@@ -138,6 +138,14 @@ function cookieString(name: string, value: string, maxAge: number, path = '/'): 
   return `${name}=${encodeURIComponent(value)}; Path=${path}; Max-Age=${maxAge}; HttpOnly; SameSite=Lax; Secure`;
 }
 
+function startAccountSwitch(authorize: URL, stateCookie: string): Response {
+  const headers = new Headers({ Location: authorize.href, 'Cache-Control': 'private, no-store' });
+  headers.append('Set-Cookie', stateCookie);
+  headers.append('Set-Cookie', cookieString(SESSION_COOKIE, '', 0));
+  headers.append('Set-Cookie', cookieString('owner_subject', '', 0, '/api/owner/photos'));
+  return new Response(null, { status: 302, headers });
+}
+
 function sessionSecret(env: DashboardEnv): string {
   return (env.CONTRIBUTOR_SESSION_SECRET || env.GITHUB_SESSION_SECRET || '').trim();
 }
@@ -416,7 +424,7 @@ async function upsertContributor(
         githubId: input.githubId ?? existing.githubId,
         login: input.login,
         name: input.name ?? existing.name,
-        email: input.email || existing.email,
+        email: input.email, // Never carry an old verification across OAuth sign-ins.
         avatarUrl: input.avatarUrl,
         profileUrl: input.profileUrl,
         accountType: existing.accountType ?? input.accountType,
@@ -432,14 +440,18 @@ async function upsertContributor(
   });
 }
 
-function makeSessionToken(profileId: string, secret: string): string {
-  const payload = Buffer.from(JSON.stringify({ id: profileId, exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS }))
+function isOwnerSession(profile?: StoredContributorProfile & { ownerVerified?: boolean }): boolean {
+  return profile?.accessStatus === 'active' && profile.ownerVerified === true && isLibraryOwner(profile);
+}
+
+function makeSessionToken(profile: StoredContributorProfile, secret: string): string {
+  const payload = Buffer.from(JSON.stringify({ id: profile.id, ownerVerified: profile.accessStatus === 'active' && isLibraryOwner(profile), exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS }))
     .toString('base64url');
   const sig = createHmac('sha256', secret).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
-async function getSessionContributor(request: Request, env: DashboardEnv): Promise<StoredContributorProfile | undefined> {
+async function getSessionContributor(request: Request, env: DashboardEnv): Promise<(StoredContributorProfile & { ownerVerified: boolean }) | undefined> {
   const token = readCookie(request, SESSION_COOKIE);
   const secret = sessionSecret(env);
   if (!token || !secret) return undefined;
@@ -448,11 +460,13 @@ async function getSessionContributor(request: Request, env: DashboardEnv): Promi
   const expected = createHmac('sha256', secret).update(payload).digest('base64url');
   if (!safeEqual(signature, expected)) return undefined;
   try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { id?: unknown; exp?: unknown };
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { id?: unknown; ownerVerified?: unknown; exp?: unknown };
     if (typeof parsed.id !== 'string' || typeof parsed.exp !== 'number' || parsed.exp <= Date.now() / 1000) {
       return undefined;
     }
-    return await getContributorById(env, parsed.id);
+    const profile = await getContributorById(env, parsed.id);
+    // Never infer admin rights from a stored profile or a pre-upgrade session alone.
+    return profile && { ...profile, ownerVerified: parsed.ownerVerified === true };
   } catch {
     return undefined;
   }
@@ -590,7 +604,7 @@ function isAllowedCustomerRequest(request: Request, pathname: string): boolean {
 
 async function resolveAccess(request: Request, env: DashboardEnv): Promise<{ role: 'admin' } | { role: 'contributor'; profile: ContributorProfile } | Response> {
   const profile = await getSessionContributor(request, env);
-  if (isLibraryOwner(profile)) return { role: 'admin' };
+  if (isOwnerSession(profile)) return { role: 'admin' };
   const pathname = new URL(request.url).pathname;
   // Google OAuth is the SaaS customer identity path. Legacy Google profiles
   // without an accountType are also treated as customers; GitHub OAuth is the
@@ -691,7 +705,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   // Auth status
   if (pathname === '/api/auth/status' && method === 'GET') {
     const contributor = await getSessionContributor(request, env);
-    const adminAuthenticated = isLibraryOwner(contributor);
+    const adminAuthenticated = isOwnerSession(contributor);
     const activity = contributor && !adminAuthenticated
       ? (await contributionStats(env.DB, [contributor])).get(contributor.id) : undefined;
     const contributionCount = activity?.contributionCount ?? 0;
@@ -732,15 +746,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     authorize.searchParams.set('client_id', cfg.clientId);
     authorize.searchParams.set('redirect_uri', cfg.callbackUrl);
     authorize.searchParams.set('scope', 'read:user');
+    authorize.searchParams.set('prompt', 'select_account');
     authorize.searchParams.set('state', state);
-    return new Response(null, {
-      status: 302,
-      headers: {
-        Location: authorize.toString(),
-        'Cache-Control': 'private, no-store',
-        'Set-Cookie': cookieString(OAUTH_STATE_COOKIE, state, 600, '/api/auth/github'),
-      },
-    });
+    return startAccountSwitch(authorize, cookieString(OAUTH_STATE_COOKIE, state, 600, '/api/auth/github'));
   }
 
   // GitHub OAuth callback
@@ -789,7 +797,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         profileUrl: user.html_url,
         accountType: 'contributor',
       });
-      return redirectHtml('/?github=signed-in', [clearCookie, cookieString(SESSION_COOKIE, makeSessionToken(profile.id, cfg.secret), SESSION_TTL_SECONDS, '/')]);
+      return redirectHtml('/?github=signed-in', [clearCookie, cookieString(SESSION_COOKIE, makeSessionToken(profile, cfg.secret), SESSION_TTL_SECONDS, '/')]);
     } catch {
       return redirectHtml('/?github=sign-in-failed', [clearCookie]);
     }
@@ -815,14 +823,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       code_challenge: challenge,
       code_challenge_method: 'S256',
     }).toString();
-    return new Response(null, {
-      status: 302,
-      headers: {
-        Location: authorize.toString(),
-        'Cache-Control': 'private, no-store',
-        'Set-Cookie': cookieString(GOOGLE_OAUTH_STATE_COOKIE, `${payload}.${sig}`, 600, '/api/auth/google'),
-      },
-    });
+    return startAccountSwitch(authorize, cookieString(GOOGLE_OAUTH_STATE_COOKIE, `${payload}.${sig}`, 600, '/api/auth/google'));
   }
 
   // Google OAuth PKCE callback
@@ -885,7 +886,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         profileUrl: '',
         accountType: 'customer',
       });
-      return redirectHtml('/?google=signed-in', [clearCookie, cookieString('owner_subject', email ? user.sub : '', SESSION_TTL_SECONDS, '/api/owner/photos'), cookieString(SESSION_COOKIE, makeSessionToken(profile.id, cfg.secret), SESSION_TTL_SECONDS, '/')]);
+      return redirectHtml('/?google=signed-in', [clearCookie, cookieString('owner_subject', email ? user.sub : '', SESSION_TTL_SECONDS, '/api/owner/photos'), cookieString(SESSION_COOKIE, makeSessionToken(profile, cfg.secret), SESSION_TTL_SECONDS, '/')]);
     } catch {
       return redirectHtml('/?google=sign-in-failed', [clearCookie]);
     }
@@ -897,7 +898,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     // Versioned routes never grant access to a master or private photo.
     if (pathname.startsWith('/api/images/preview/')) return handleImageDelivery(request, env, url);
     const profile = await getSessionContributor(request, env);
-    if (isLibraryOwner(profile)) access = { role: 'admin' };
+    if (isOwnerSession(profile)) access = { role: 'admin' };
     else if (profile?.accessStatus === 'active') access = { role: 'contributor', profile };
     return await handleImageDelivery(request, env, url, access);
   }
@@ -933,7 +934,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     }
     let readAccess: ImageRequestAccess | undefined;
     const profile = await getSessionContributor(request, env);
-    if (isLibraryOwner(profile)) readAccess = { role: 'admin' };
+    if (isOwnerSession(profile)) readAccess = { role: 'admin' };
     else if (profile?.accessStatus === 'active') readAccess = { role: 'contributor', profile };
     const status = url.searchParams.get('status') as AssetApprovalStatus | null;
     const category = url.searchParams.get('category');

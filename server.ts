@@ -152,7 +152,7 @@ const DEFAULT_GITHUB_OWNER_ID = '116822525';
 function isGitHubOwner(profile: ContributorProfile | undefined): boolean {
   if (!profile) return false;
   const ownerId = process.env.GITHUB_OWNER_ID?.trim() || DEFAULT_GITHUB_OWNER_ID;
-  return profile.githubId === ownerId;
+  return profile.accessStatus === 'active' && profile.id === `github_${ownerId}` && profile.githubId === ownerId;
 }
 
 function getGitHubOAuthConfig() {
@@ -584,9 +584,7 @@ app.use('/api', async (req, res, next) => {
 
   const expected = process.env.ADMIN_API_TOKEN;
   const supplied = req.get('authorization')?.replace(/^Bearer\s+/i, '') || '';
-  const adminAuthenticated = expected
-    ? safeEqual(supplied, expected)
-    : process.env.VERCEL !== '1';
+  const adminAuthenticated = Boolean(expected && safeEqual(supplied, expected));
   if (adminAuthenticated) {
     requestAccess.set(req, { role: 'admin' });
     next();
@@ -622,11 +620,11 @@ app.use('/api', async (req, res, next) => {
 app.get('/api/auth/status', async (req, res, next) => {
   try {
   const expected = process.env.ADMIN_API_TOKEN;
-  const required = Boolean(expected) || process.env.VERCEL === '1';
+  const required = true;
   const supplied = req.get('authorization')?.replace(/^Bearer\s+/i, '') || '';
   const validToken = Boolean(expected) && safeEqual(supplied, expected || '');
   const contributor = await getSessionContributor(req);
-  const adminAuthenticated = validToken || isGitHubOwner(contributor) || !required;
+  const adminAuthenticated = validToken || isGitHubOwner(contributor);
   const github = getGitHubOAuthConfig();
   const google = getGoogleOAuthConfig();
   const googleConfigured = Boolean(google && (process.env.VERCEL !== '1' || isBlobStorageConfigured()));

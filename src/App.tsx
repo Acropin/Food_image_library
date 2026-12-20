@@ -279,10 +279,25 @@ export default function App() {
   // Drag and drop
   const [isDragOver, setIsDragOver] = useState(false);
 
+  const authRevision = useRef(0);
   const refreshAuthStatus = useCallback(async (): Promise<AuthStatusResponse> => {
-    const response = await apiFetch('/api/auth/status', { cache: 'no-store' });
-    if (!response.ok) throw new Error('Could not check dashboard access.');
-    const status = await response.json() as AuthStatusResponse;
+    const revision = ++authRevision.current;
+    let status: AuthStatusResponse;
+    try {
+      const response = await apiFetch('/api/auth/status', { cache: 'no-store' });
+      if (!response.ok) throw new Error('Could not check dashboard access.');
+      status = await response.json() as AuthStatusResponse;
+      status.administrator = status.authenticated === true && status.administrator === true &&
+        status.contributor?.accessStatus === 'active';
+    } catch (error) {
+      if (revision === authRevision.current) {
+        setIsAdmin(false);
+        setCurrentContributor(null);
+        setAccessState('unavailable');
+      }
+      throw error;
+    }
+    if (revision !== authRevision.current) throw new Error('Session changed.');
     setGithubConfigured(Boolean(status.githubConfigured));
     setGithubSignInUrl(status.githubSignInUrl || '/api/auth/github');
     setGoogleSignInUrl(status.googleSignInUrl || null);
@@ -324,11 +339,16 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    refreshAuthStatus().catch(() => {
-        if (!cancelled) setAccessState('unavailable');
-      });
-    return () => { cancelled = true; };
+    const refresh = () => { void refreshAuthStatus().catch(() => {}); };
+    const restore = (event: PageTransitionEvent) => { if (event.persisted) refresh(); };
+    refresh();
+    window.addEventListener('focus', refresh);
+    window.addEventListener('pageshow', restore);
+    return () => {
+      ++authRevision.current;
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('pageshow', restore);
+    };
   }, [refreshAuthStatus]);
 
   useEffect(() => {
@@ -337,6 +357,7 @@ export default function App() {
       const message = data as { type?: unknown; result?: unknown; message?: unknown };
       if (message.type !== 'acropin-github-oauth' && message.type !== 'acropin-google-oauth') return;
       if (message.result === 'sign-in-failed') {
+        void refreshAuthStatus().catch(() => {});
         setSignInModalMessage(typeof message.message === 'string'
           ? message.message
           : 'Sign-in could not be completed. Try again.');
@@ -654,7 +675,7 @@ export default function App() {
         formData.append('dishName', dishTitle);
         formData.append('universalName', universalSlug);
         formData.append('contributorGitHub', contributorGitHub);
-        formData.append('submitDirect', String(submitDirect));
+        if (isAdmin && submitDirect) formData.append('submitDirect', 'true');
         formData.append('licenseType', effectiveContributionLicense);
         formData.append('requiredAttribution', requiredAttribution);
         formData.append('rightsAttested', String(rightsAttested));
@@ -673,7 +694,7 @@ export default function App() {
             dishName: dishTitle,
             universalName: universalSlug,
             contributorGitHub,
-            submitDirect,
+            submitDirect: isAdmin && submitDirect,
             licenseType: effectiveContributionLicense,
             requiredAttribution,
             rightsAttested,
@@ -785,6 +806,7 @@ export default function App() {
     try {
       const response = await apiFetch('/api/auth/logout', { method: 'POST', cache: 'no-store' });
       if (!response.ok) throw new Error('Sign-out failed.');
+      ++authRevision.current;
       setCurrentContributor(null);
       setIsAdmin(false);
       setBillingInfo(null);
