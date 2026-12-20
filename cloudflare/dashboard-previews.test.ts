@@ -1,3 +1,4 @@
+import { loadPreview, publicPreviewPath } from '../src/lib/client/gallery-preview';
 import { inventoryData } from '../src/lib/client/inventory';
 import { hasWatermark } from '../scripts/check-watermark';
 import { photoError, submitPhoto, uploadRights, PhotoSignInRequired } from '../src/lib/client/photo-upload';
@@ -78,15 +79,17 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
     JSON.stringify([ownerProfile, githubOwnerProfile]),
     new Date().toISOString()
   );
+  const usage = { statements: 0, gets: 0, puts: 0 };
   const db = { prepare(sql: string) {
     const statement = sqlite.prepare(sql);
     const bind = (...args: (string | number | null)[]) => ({
       async first<T>(column?: string): Promise<T> {
+        usage.statements++;
         const row = statement.get(...args);
         return (column ? row?.[column] : row ?? null) as T;
       },
-      async all() { return { results: statement.all(...args) }; },
-      async run() { return { meta: statement.run(...args) }; },
+      async all() { usage.statements++; return { results: statement.all(...args) }; },
+      async run() { usage.statements++; return { meta: statement.run(...args) }; },
       bind,
     });
     return bind();
@@ -106,12 +109,12 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
   const objects = new Map<string, Uint8Array>();
   let transforms = 0;
   const bucket = {
-    async put(key: string, bytes: Uint8Array) { objects.set(key, bytes); },
+    async put(key: string, bytes: Uint8Array) { usage.puts++; objects.set(key, bytes); },
     async head(key: string) {
       const bytes = objects.get(key);
       return bytes ? { size: bytes.length, httpMetadata: { contentType: 'image/webp' } } : null;
     },
-    async get(key: string) { return objects.has(key) ? { body: new Blob([Uint8Array.from(objects.get(key)!)]).stream() } : null; },
+    async get(key: string) { usage.gets++; return objects.has(key) ? { body: new Blob([Uint8Array.from(objects.get(key)!)]).stream() } : null; },
     async delete(keys: string | string[]) { for (const key of [keys].flat()) objects.delete(key); },
   } as unknown as R2Bucket;
   const apiRateLimiter = {
@@ -204,7 +207,7 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
     await Promise.all(pending.splice(0));
     return res;
   };
-  return { db, env, entries, invalidatedTags, objects, call, transforms: () => transforms };
+  return { usage, db, env, entries, invalidatedTags, objects, call, transforms: () => transforms };
 }
 
 test('Google SaaS customers are isolated from contributor-only routes', async (t) => {
@@ -692,7 +695,20 @@ test('GitHub and Google sessions submit photos at the size limit for review and 
     form.set('rightsAttested', 'true');
     form.set('licenseType', 'CC0-1.0');
     globalThis.fetch = async () => { throw new Error('No external processor allowed'); };
+    const baseline = f.usage.statements;
     const res = await f.call('/api/images/upload', { method: 'POST', headers, body: form }, { ...f.env, IMAGES: testBinding(), CONTRIBUTOR_SESSION_SECRET: secret });
+    if (index === 0) {
+      const upload = f.usage.statements - baseline;
+      const settings = { ...f.env, CONTRIBUTOR_SESSION_SECRET: secret };
+      const reads = async (path: string) => {
+        const before = f.usage.statements;
+        assert.equal((await f.call(path, { headers }, settings)).status, 200);
+        return f.usage.statements - before;
+      };
+      const inventory = await reads('/api/dataset/targets');
+      const catalog = await reads('/api/images/catalog?status=approved');
+      t.diagnostic('GitHub fixture SQL statements: ' + JSON.stringify({ upload, inventory, catalog, r2Puts: f.usage.puts }));
+    }
     assert.equal(res.status, 200);
     const { asset } = await res.json() as { asset: DashboardAsset };
     assert.equal(asset.approvalStatus, 'pending_review');
@@ -1656,4 +1672,63 @@ test('approved gallery photos appear once in contributor inventory after review'
   assert.equal(after.pendingCount, 0);
   assert.equal(after.missingCount, 1);
   assert.deepEqual(inventoryData(after), after);
+});
+
+test('grid and modal share one anonymous request and cached preview without database or storage rereads', async t => {
+  const item = sample('grid', { preview480Key: 'previews/grid.webp' });
+  const f = fixture(t, [item]);
+  f.objects.set(item.preview480Key!, fakeWebp);
+  const path = versionPath(item);
+  assert.equal(publicPreviewPath(path + '?width=480&format=webp'), path);
+  assert.equal(publicPreviewPath(item.publicUrl), undefined);
+  assert.equal(publicPreviewPath('https://example.com' + path), undefined);
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    calls++;
+    assert.equal(init.credentials, 'omit');
+    return f.call(url, init);
+  });
+  const [grid, modal] = await Promise.all([loadPreview(path), loadPreview(path)]);
+  assert.equal(grid, modal);
+  assert.equal(calls, 1);
+  assert.deepEqual(f.usage, { statements: 1, gets: 1, puts: 0 });
+  await loadPreview(path);
+  assert.equal(calls, 2);
+  assert.deepEqual(f.usage, { statements: 1, gets: 1, puts: 0 });
+  assert.equal(f.transforms(), 0);
+  assert.equal((await f.call(path, { headers: admin })).headers.get('Cache-Control'), 'private, no-store');
+  assert.equal(f.usage.statements, 2, 'versioned reads need no contributor lookup');
+});
+
+test('missing or unwatermarked previews never fall back to masters or poison retry', async t => {
+  const path = versionPath(sample('retry'));
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    assert.equal(url, path);
+    calls++;
+    return new Response(fakeWebp, { status: calls === 1 ? 404 : 200, headers: {
+      'Content-Type': 'image/webp', 'X-Acropin-Watermarked': calls === 3 ? '1' : '0',
+    } });
+  });
+  await assert.rejects(loadPreview(path));
+  await assert.rejects(loadPreview(path));
+  assert.equal((await loadPreview(path)).size, fakeWebp.length);
+});
+
+test('private and pending photos retain authenticated paths and cannot enter the public preview cache', async t => {
+  const privateItem = sample('private-gallery', { visibility: 'private', preview480Key: 'private.webp' });
+  const pendingItem = sample('pending-gallery', { approvalStatus: 'pending_review', preview480Key: 'pending.webp' });
+  const f = fixture(t, [privateItem, pendingItem]);
+  for (const item of [privateItem, pendingItem]) {
+    f.objects.set(item.storageKey, fakeWebp);
+    const list = await f.call('/api/images/catalog?status=' + item.approvalStatus, { headers: admin });
+    const { assets } = await list.json() as { assets: DashboardAsset[] };
+    assert.equal(assets[0].publicUrl, item.publicUrl);
+    const photo = await f.call(item.publicUrl, { headers: admin });
+    assert.equal(photo.status, 200);
+    assert.equal(photo.headers.get('Cache-Control'), 'private, no-store');
+    assert.equal((await f.call(item.publicUrl)).status, 403);
+    assert.equal((await f.call(versionPath(item))).status, 403);
+  }
+  assert.equal(f.entries.size, 0);
 });

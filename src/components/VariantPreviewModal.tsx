@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { publicPreviewPath } from '../lib/client/gallery-preview';
+import { LibraryImage } from './LibraryImage';
 import { useState } from 'react';
 import { X, Download, Copy, Check, Layers } from 'lucide-react';
 import type { ImageAsset } from '../lib/images/types';
@@ -18,6 +20,8 @@ export function VariantPreviewModal({ asset, onClose }: VariantPreviewModalProps
   const [selectedFormat, setSelectedFormat] = useState<'webp' | 'avif' | 'jpeg' | 'png'>('webp');
 
   const urlForVariant = (url: string, maxEdge: number): string => {
+    const preview = publicPreviewPath(url);
+    if (preview) return preview;
     if (asset.processingVersion !== 'v3-on-demand') return url;
     const parsed = new URL(url, 'https://acropin.invalid');
     parsed.searchParams.set('width', String(maxEdge));
@@ -101,8 +105,8 @@ export function VariantPreviewModal({ asset, onClose }: VariantPreviewModalProps
         <div className="p-6 grid grid-cols-1 md:grid-cols-2 gap-6">
           {/* Left: Active Variant Image Preview */}
           <div className="flex flex-col items-center justify-center bg-slate-950 rounded-xl p-4 border border-slate-800 min-h-[300px]">
-            <img
-              src={currentUrl}
+            <LibraryImage
+              loading="eager" src={currentUrl}
               alt={`${asset.dishName} ${current.width}×${current.height}`}
               className="max-h-[260px] max-w-full object-contain rounded-lg shadow-lg"
             />
@@ -119,7 +123,7 @@ export function VariantPreviewModal({ asset, onClose }: VariantPreviewModalProps
               Available full-frame variants (maximum edge)
             </div>
 
-            {asset.processingVersion === 'v3-on-demand' && (
+            {asset.processingVersion === 'v3-on-demand' && !publicPreviewPath(currentUrl) && (
               <label className="block text-xs text-slate-400">
                 Download format
                 <select

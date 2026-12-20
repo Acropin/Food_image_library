@@ -871,6 +871,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   // Public image delivery & leaderboard
   if ((method === 'GET' || method === 'HEAD') && (pathname.startsWith('/api/images/food-assets/') || pathname.startsWith('/api/images/preview/'))) {
     let access: ImageRequestAccess | undefined;
+    // Versioned routes never grant access to a master or private photo.
+    if (pathname.startsWith('/api/images/preview/')) return handleImageDelivery(request, env, url);
     const profile = await getSessionContributor(request, env);
     if (isLibraryOwner(profile)) access = { role: 'admin' };
     else if (profile?.accessStatus === 'active') access = { role: 'contributor', profile };
@@ -925,7 +927,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const visible = status === 'approved' ? uniqueAssetsByDish(filtered) : filtered;
     const responseAssets = visible.map((asset) => ({
       ...asset,
-      publicUrl: asset.preview480Key ? versionPath(asset) : asset.publicUrl,
+      publicUrl: asset.preview480Key && isPublicImage(asset) ? versionPath(asset) : asset.publicUrl,
     }));
     return json({ assets: responseAssets, count: responseAssets.length }, 200, { 'Cache-Control': 'private, no-store' });
   }
@@ -1116,7 +1118,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     }
     return json({
       success: true,
-      asset,
+      asset: asset.preview480Key && isPublicImage(asset) ? { ...asset, publicUrl: versionPath(asset) } : asset,
       message: body.decision === 'approve' ? 'Approved and committed to live database.' : 'Submission rejected.',
     });
   }
@@ -1399,7 +1401,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       const sourceAsset = approved ?? pending;
       const asset = sourceAsset ? {
         ...sourceAsset,
-        publicUrl: sourceAsset.preview480Key ? versionPath(sourceAsset) : sourceAsset.publicUrl,
+        publicUrl: sourceAsset.preview480Key && isPublicImage(sourceAsset) ? versionPath(sourceAsset) : sourceAsset.publicUrl,
       } : undefined;
       const status = approved ? 'approved' : pending ? 'pending_review' : 'missing';
       return {
