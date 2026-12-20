@@ -230,6 +230,7 @@ test('Google SaaS customers are isolated from contributor-only routes', async (t
     id: 'github_123456789',
     githubId: '123456789',
     login: 'menu-contributor',
+    ownerApproved: true,
     email: undefined,
     accountType: 'contributor',
   };
@@ -265,13 +266,81 @@ test('Google SaaS customers are isolated from contributor-only routes', async (t
     body: JSON.stringify({ name: 'Legacy Customer Must Not Edit Targets' }),
   })).status, 403);
 
-  // An ordinary GitHub contributor keeps the existing contributor workflow.
+  // Contributor approval grants submission rights only.
   const contributorWrite = await f.call('/api/dataset/targets/add', {
     method: 'POST',
     headers: { ...contributorHeaders, 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: 'GitHub Contributor Target' }),
   });
-  assert.equal(contributorWrite.status, 200);
+  assert.equal(contributorWrite.status, 403);
+  assert.equal((await f.call('/api/dataset/targets/import', { method: 'POST', headers: contributorHeaders })).status, 403);
+  assert.equal((await f.call('/api/dataset/targets/add', {
+    method: 'POST', headers: { ...admin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Owner Target' }),
+  })).status, 200);
+});
+
+test('GitHub OAuth does not grant access on first login or undo a subsequent block', async t => {
+  const f = fixture(t);
+  const env = { ...f.env, GITHUB_OAUTH_CLIENT_ID: 'fixture', GITHUB_OAUTH_CLIENT_SECRET: 'fixture' };
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async input => String(input) === 'https://api.github.com/user'
+    ? Response.json({ id: 555, login: 'new-member', avatar_url: 'https://example.com/a', html_url: 'https://github.com/new-member' })
+    : Response.json({ access_token: 'fixture' });
+  const login = async () => {
+    const start = await f.call('/api/auth/github', {}, env);
+    const state = new URL(start.headers.get('location')!).searchParams.get('state');
+    const callback = await f.call('/api/auth/github/callback?code=fixture&state=' + state, {
+      headers: { Cookie: 'acropin_github_oauth_state=' + state },
+    }, env);
+    const cookie = callback.headers.get('set-cookie')?.match(/acropin_github_session=[^;]+/)?.[0];
+    assert.ok(cookie);
+    const status = await f.call('/api/auth/status', { headers: { Cookie: cookie } }, env);
+    return (await status.json() as { contributor: { accessStatus: string } }).contributor.accessStatus;
+  };
+  assert.equal(await login(), 'pending');
+  for (const status of ['active', 'blocked']) {
+    const result = await f.call('/api/admin/contributors/github_555/access', {
+      method: 'PATCH', headers: admin, body: JSON.stringify({ status }),
+    });
+    assert.equal(result.status, 200);
+    assert.equal(await login(), status);
+  }
+});
+
+test('new and legacy GitHub members require an owner decision before uploads, including existing sessions', async t => {
+  const f = fixture(t);
+  const legacy = { ...githubOwnerProfile, id: 'github_222', githubId: '222', login: 'legacy' };
+  const applicant = { ...legacy, id: 'github_333', githubId: '333', login: 'applicant', accessStatus: 'pending' };
+  await f.db.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?')
+    .bind(JSON.stringify([ownerProfile, legacy, applicant]), 'app-data/contributors.json').run();
+  const list = await f.call('/api/admin/contributors', { headers: admin });
+  const { contributors } = await list.json() as { contributors: Array<{id:string;accessStatus:string}> };
+  assert.deepEqual(contributors.map(c => [c.id, c.accessStatus]), [[legacy.id, 'pending'], [applicant.id, 'pending']]);
+  for (const profile of [legacy, applicant]) {
+    const headers = sessionHeader(profile.id);
+    const auth = async () => (await f.call('/api/auth/status', { headers })).json() as Promise<{
+      authenticated: boolean; administrator: boolean; contributor: { accessStatus: string }
+    }>;
+    const change = (who: typeof headers, status: string) => f.call('/api/admin/contributors/' + profile.id + '/access', {
+      method: 'PATCH', headers: { ...who, 'Content-Type': 'application/json' }, body: JSON.stringify({ status }),
+    });
+    assert.equal((await auth()).authenticated, false);
+    assert.equal((await auth()).contributor.accessStatus, 'pending');
+    assert.equal((await change(headers, 'active')).status, 403);
+    for (const path of ['/api/images/upload', '/api/images/process-url', '/api/ml/inspect', '/api/dataset/targets/add']) {
+      assert.equal((await f.call(path, { method: 'POST', headers })).status, 403);
+    }
+    assert.equal((await change(admin, 'active')).status, 200);
+    assert.equal((await auth()).authenticated, true);
+    assert.equal((await auth()).administrator, false);
+    assert.equal((await f.call('/api/dataset/targets', { headers })).status, 200);
+    assert.equal((await f.call('/api/images/review-queue', { headers })).status, 403);
+    assert.equal((await change(admin, 'blocked')).status, 200);
+    assert.equal((await auth()).contributor.accessStatus, 'blocked');
+    assert.equal((await f.call('/api/images/upload', { method: 'POST', headers })).status, 403);
+  }
 });
 
 test('switching OAuth accounts expires both the previous session and restaurant identity', async (t) => {
@@ -700,7 +769,7 @@ test('GitHub and Google sessions submit photos at the size limit for review and 
   const secret = 'test-session-signature-for-contributors';
   const ids = ['github_1', 'google_2'];
   await f.db.prepare('UPDATE app_kv SET value_json = ?, updated_at = ? WHERE key = ?')
-    .bind(JSON.stringify(ids.map(id => ({ id, login: id, accessStatus: 'active' }))), new Date().toISOString(), 'app-data/contributors.json').run();
+    .bind(JSON.stringify(ids.map(id => ({ id, login: id, ownerApproved: true, accessStatus: 'active' }))), new Date().toISOString(), 'app-data/contributors.json').run();
   // A valid PNG with trailing padding exercises the exact 2.2 MB boundary without a large fixture in Git.
   for (const [index, id] of ids.entries()) {
     if (id.startsWith('google_')) {
@@ -753,7 +822,7 @@ test('GitHub and Google sessions submit photos at the size limit for review and 
 
 test('library owner and first-time contributor submit public photos through browser multipart requests', async (t) => {
   const f = fixture(t);
-  const contributor = { id: 'github_new', login: 'new', accessStatus: 'active', contributionCount: 0 };
+  const contributor = { id: 'github_new', login: 'new', ownerApproved: true, accessStatus: 'active', contributionCount: 0 };
   await f.db.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?')
     .bind(JSON.stringify([ownerProfile, contributor]), 'app-data/contributors.json').run();
   assert.equal(uploadRights(true, 'google', false, 'CUSTOMER_PRIVATE').license, '');
@@ -1668,7 +1737,7 @@ test('concurrent dataset target additions do not overwrite one another or create
 });
 
 test('approved gallery photos appear once in contributor inventory after review', async (t) => {
-  const reader = { ...githubOwnerProfile, id: 'github_12345', githubId: '12345', login: 'reader', accountType: 'contributor' };
+  const reader = { ...githubOwnerProfile, id: 'github_12345', githubId: '12345', login: 'reader', ownerApproved: true, accountType: 'contributor' };
   const f = fixture(t, [
     sample('momos', { universalName: 'veg-momos', dishName: 'Veg Momos', byteSize: 32768,
       approvalStatus: 'pending_review', contributorId: reader.id }),

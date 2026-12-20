@@ -378,7 +378,11 @@ async function getSubscriptionQuotaDefaults(db: D1Database): Promise<Subscriptio
 }
 
 async function listContributors(env: DashboardEnv): Promise<StoredContributorProfile[]> {
-  return await readKvJson<StoredContributorProfile[]>(env, CONTRIBUTORS_KV_KEY, []);
+  const profiles = await readKvJson<StoredContributorProfile[]>(env, CONTRIBUTORS_KV_KEY, []);
+  // Legacy "active" was automatic. Only an explicit owner decision grants uploads.
+  return profiles.map(profile => profile.id.startsWith('github_') && !isLibraryOwner(profile)
+    && profile.accessStatus === 'active' && profile.ownerApproved !== true
+    ? { ...profile, accessStatus: 'pending' } : profile);
 }
 
 async function getContributorById(env: DashboardEnv, id: string): Promise<StoredContributorProfile | undefined> {
@@ -415,6 +419,7 @@ async function upsertContributor(
     updatedAt: now,
     lastLoginAt: now,
   };
+  if (input.accountType === 'contributor' && !isLibraryOwner(created)) created.accessStatus = 'pending';
   return mutateKvJson<StoredContributorProfile[], StoredContributorProfile>(env.DB, CONTRIBUTORS_KV_KEY, [], (all) => {
     const index = all.findIndex((profile) => profile.id === input.id);
     if (index >= 0) {
@@ -559,7 +564,7 @@ function isAllowedContributorRequest(request: Request, pathname: string): boolea
   if (
     method === 'POST' &&
     (
-      ['/api/images/upload', '/api/images/process-url', '/api/ml/inspect', '/api/dataset/targets/import', '/api/dataset/targets/add',
+      ['/api/images/upload', '/api/images/process-url', '/api/ml/inspect',
         '/api/restaurant/subscription/create', '/api/restaurant/subscription/verify', '/api/restaurant/subscription/cancel', '/api/restaurant/subscription/resume',
         '/api/restaurant/api-key', '/api/restaurant/domains', '/api/restaurants'].includes(pathname) ||
       /^\/api\/restaurant\/domains\/[^/]+\/verify$/u.test(pathname) ||
@@ -606,18 +611,17 @@ async function resolveAccess(request: Request, env: DashboardEnv): Promise<{ rol
   const profile = await getSessionContributor(request, env);
   if (isOwnerSession(profile)) return { role: 'admin' };
   const pathname = new URL(request.url).pathname;
-  // Google OAuth is the SaaS customer identity path. Legacy Google profiles
-  // without an accountType are also treated as customers; GitHub OAuth is the
-  // contributor path. Customer uploads are still available through their own
-  // narrow route allowlist and remain subscription/owner scoped below.
-  const customerAccount = Boolean(profile?.id.startsWith('google_') &&
-    profile.accountType !== 'contributor');
+  // Google accounts use the subscription-scoped customer routes, including legacy profiles.
+  const customerAccount = profile?.id.startsWith('google_');
   if (profile?.accessStatus === 'active' && customerAccount) {
     if (isAllowedCustomerRequest(request, pathname)) return { role: 'contributor', profile };
     return json({ error: 'Customer accounts cannot access contributor or library administration routes.' }, 403);
   }
   if (profile?.accessStatus === 'active' && isAllowedContributorRequest(request, pathname)) {
     return { role: 'contributor', profile };
+  }
+  if (profile?.accessStatus === 'pending') {
+    return json({ error: 'Contributor access is awaiting library owner approval.' }, 403);
   }
   if (profile?.accessStatus === 'blocked') {
     return json({ error: 'Contributor access for this account is disabled. Contact the library owner.' }, 403);
@@ -969,15 +973,15 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   if (accessOrResponse instanceof Response) return accessOrResponse;
   const access = accessOrResponse ?? { role: 'admin' as const };
 
-  // Admin contributors (only users who have actually made at least 1 contribution)
+  // Include first-time applicants before they have permission to submit.
   if (pathname === '/api/admin/contributors' && method === 'GET') {
     if (access.role !== 'admin') return json({ error: 'Administrator access required.' }, 403);
     const allContributors = await listContributors(env);
     const contributionCounts = await contributionStats(env.DB, allContributors);
     const actualContributors = allContributors
       .map(c => ({ ...publicContributor(c), ...contributionCounts.get(c.id), role: isLibraryOwner(c) ? 'owner' : 'contributor' }))
-      .filter(c => c.contributionCount > 0)
-      .sort((a, b) => (b.lastSubmissionAt ?? '').localeCompare(a.lastSubmissionAt ?? '') || a.id.localeCompare(b.id));
+      .filter(c => c.contributionCount > 0 || (c.provider === 'github' && c.role !== 'owner'))
+      .sort((a, b) => Number(b.accessStatus === 'pending') - Number(a.accessStatus === 'pending') || (b.lastSubmissionAt ?? '').localeCompare(a.lastSubmissionAt ?? '') || a.id.localeCompare(b.id));
     return json({ contributors: actualContributors }, 200, { 'Cache-Control': 'private, no-store' });
   }
   const contributorAccessMatch = /^\/api\/admin\/contributors\/([^/]+)\/access$/u.exec(pathname);
@@ -994,7 +998,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       if (isLibraryOwner(current)) {
         return { value: all, result: { ownerManaged: true as const } };
       }
-      const updated = { ...current, accessStatus: body.status!, updatedAt: new Date().toISOString() };
+      const updated = { ...current, accessStatus: body.status!, ownerApproved: body.status === 'active', updatedAt: new Date().toISOString() };
       const next = [...all];
       next[index] = updated;
       return { value: next, result: { contributor: updated } };

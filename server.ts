@@ -152,7 +152,13 @@ const DEFAULT_GITHUB_OWNER_ID = '116822525';
 function isGitHubOwner(profile: ContributorProfile | undefined): boolean {
   if (!profile) return false;
   const ownerId = process.env.GITHUB_OWNER_ID?.trim() || DEFAULT_GITHUB_OWNER_ID;
-  return profile.accessStatus === 'active' && profile.id === `github_${ownerId}` && profile.githubId === ownerId;
+  return profile.accessStatus !== 'blocked' && profile.id === `github_${ownerId}` && profile.githubId === ownerId;
+}
+
+function effectiveAccess(profile: ContributorProfile): ContributorProfile {
+  if (isGitHubOwner(profile)) return { ...profile, accessStatus: 'active' };
+  return profile.accessStatus === 'active' && profile.ownerApproved !== true
+    ? { ...profile, accessStatus: 'pending' } : profile;
 }
 
 function getGitHubOAuthConfig() {
@@ -253,7 +259,8 @@ async function getSessionContributor(req: express.Request): Promise<ContributorP
     if (typeof session.id !== 'string' || typeof session.exp !== 'number' || session.exp <= Date.now() / 1000) {
       return undefined;
     }
-    return await getContributorById(session.id);
+    const profile = await getContributorById(session.id);
+    return profile && effectiveAccess(profile);
   } catch {
     return undefined;
   }
@@ -603,6 +610,10 @@ app.use('/api', async (req, res, next) => {
     return;
   }
 
+  if (profile?.accessStatus === 'pending') {
+    res.status(403).json({ error: 'Contributor access is awaiting library owner approval.' });
+    return;
+  }
   if (profile?.accessStatus === 'blocked') {
     res.status(403).json({ error: 'Contributor access for this account is disabled. Contact the library owner.' });
     return;
@@ -648,7 +659,7 @@ app.get('/api/auth/status', async (req, res, next) => {
 
 app.get('/api/admin/contributors', async (_req, res, next) => {
   try {
-    res.json({ contributors: (await listContributors()).map(publicContributor) });
+    res.json({ contributors: (await listContributors()).map(effectiveAccess).map(publicContributor) });
   } catch (error) {
     next(error);
   }
@@ -771,8 +782,7 @@ app.get('/api/auth/github/callback', async (req, res) => {
     await flushContributors();
     cookies.push(cookieOptions(SESSION_COOKIE, makeSessionToken(profile.id), SESSION_TTL_SECONDS));
     res.setHeader('Set-Cookie', cookies);
-    // OAuth sign-in establishes contributor access immediately. Accounts that
-    // were explicitly blocked remain blocked and the client displays that state.
+    // Sign-in identifies the applicant. Only an owner can grant contributor access.
     sendOAuthPopupResult(res, config.callbackUrl, 'signed-in');
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : 'unknown error';

@@ -13,6 +13,7 @@ export interface ContributorProfile {
   avatarUrl: string;
   profileUrl: string;
   accessStatus: ContributorAccessStatus;
+  ownerApproved?: boolean;
   contributionCount: number;
   createdAt: string;
   updatedAt: string;
@@ -39,7 +40,7 @@ function isProfile(value: unknown): value is ContributorProfile {
     typeof profile.updatedAt === 'string' && typeof profile.lastLoginAt === 'string';
 }
 
-function isAccessRecord(value: unknown): value is { status: ContributorAccessStatus; updatedAt: string } {
+function isAccessRecord(value: unknown): value is { status: ContributorAccessStatus; updatedAt: string; ownerApproved?: boolean } {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const access = value as { status?: unknown; updatedAt?: unknown };
   return ['pending', 'active', 'blocked'].includes(String(access.status)) && typeof access.updatedAt === 'string';
@@ -73,15 +74,6 @@ export async function initializeContributors(): Promise<void> {
           throw new Error('Contributor profile storage is invalid. Fix it before accepting sign-ins.');
         }
         profiles = (stored ?? []) as ContributorProfile[];
-        let migrated = false;
-        profiles = profiles.map((profile) => {
-          if (profile.accessStatus !== 'pending') return profile;
-          migrated = true;
-          return { ...profile, accessStatus: 'active', updatedAt: new Date().toISOString() };
-        });
-        if (migrated) {
-          await writePersistentJson('app-data/contributors.json', dataFile(), profiles);
-        }
       } else {
         const legacy = await readPersistentJson<unknown>('app-data/contributors.json', dataFile());
         if (legacy !== null && (!Array.isArray(legacy) || !legacy.every(isProfile))) {
@@ -140,13 +132,6 @@ export async function getContributorById(id: string): Promise<ContributorProfile
   if (!isBlobStorageConfigured()) {
     const profile = profiles.find((candidate) => candidate.id === id);
     if (!profile) return undefined;
-    // Profiles created before automatic access was enabled were stored as
-    // pending. A valid session now grants contributor access directly.
-    if (profile.accessStatus === 'pending') {
-      profile.accessStatus = 'active';
-      profile.updatedAt = new Date().toISOString();
-      persist(profile);
-    }
     return { ...profile };
   }
   const stored = await readPersistentJson<unknown>(
@@ -165,18 +150,9 @@ export async function getContributorById(id: string): Promise<ContributorProfile
     throw new Error('A stored contributor access record is invalid.');
   }
   const accessStatus = isAccessRecord(storedAccess) ? storedAccess.status : stored.accessStatus;
-  const profile = { ...stored, accessStatus: accessStatus === 'pending' ? 'active' : accessStatus };
+  const profile = { ...stored, accessStatus, ownerApproved: isAccessRecord(storedAccess)
+    ? storedAccess.ownerApproved === true : stored.ownerApproved };
   cacheProfile(profile);
-  if (accessStatus === 'pending') {
-    // Migrate legacy pending profile/access records so subsequent requests
-    // continue to see the automatic access decision.
-    await writePersistentJson(
-      `app-data/contributor-access/${id}.json`,
-      accessFile(id),
-      { status: 'active', updatedAt: new Date().toISOString() }
-    );
-    if (stored.accessStatus === 'pending') persist(profile);
-  }
   return { ...profile };
 }
 
@@ -196,7 +172,8 @@ export async function upsertContributor(input: Pick<ContributorProfile, 'id' | '
   const profile: ContributorProfile = {
     ...input,
     name: input.name || undefined,
-    accessStatus: existing?.accessStatus ?? 'active',
+    accessStatus: existing?.accessStatus ?? 'pending',
+    ownerApproved: existing?.ownerApproved === true,
     contributionCount: existing?.contributionCount ?? 0,
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
@@ -224,16 +201,8 @@ export async function listContributors(): Promise<ContributorProfile[]> {
           const access = await readPersistentJson<unknown>(`app-data/contributor-access/${record.id}.json`, accessFile(record.id));
           if (access !== null && !isAccessRecord(access)) throw new Error('A stored contributor access record is invalid.');
           const accessStatus = isAccessRecord(access) ? access.status : record.accessStatus;
-          const profile = { ...record, accessStatus: accessStatus === 'pending' ? 'active' : accessStatus };
-          cacheProfile(profile);
-          if (accessStatus === 'pending') {
-            await writePersistentJson(
-              `app-data/contributor-access/${record.id}.json`,
-              accessFile(record.id),
-              { status: 'active', updatedAt: new Date().toISOString() }
-            );
-            if (record.accessStatus === 'pending') persist(profile);
-          }
+          cacheProfile({ ...record, accessStatus, ownerApproved: isAccessRecord(access)
+            ? access.ownerApproved === true : record.ownerApproved });
         }
       }
       hasMore = page.hasMore;
@@ -247,13 +216,14 @@ export async function updateContributorAccess(id: string, status: ContributorAcc
   const profile = await getContributorById(id);
   if (!profile) return undefined;
   profile.accessStatus = status;
+  profile.ownerApproved = status === 'active';
   profile.updatedAt = new Date().toISOString();
   cacheProfile(profile);
   if (isBlobStorageConfigured()) {
     pendingSave = pendingSave.catch(() => undefined).then(() => writePersistentJson(
       `app-data/contributor-access/${profile.id}.json`,
       accessFile(profile.id),
-      { status, updatedAt: profile.updatedAt }
+      { status, ownerApproved: status === 'active', updatedAt: profile.updatedAt }
     ));
   } else {
     persist(profile);

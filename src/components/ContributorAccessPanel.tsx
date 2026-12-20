@@ -11,7 +11,7 @@ interface ContributorAccount {
   profileUrl: string;
   provider: 'github' | 'google';
   role: 'owner' | 'contributor';
-  accessStatus: 'active' | 'blocked';
+  accessStatus: 'active' | 'blocked' | 'pending';
   contributionCount: number;
   createdAt: string;
   todayCount?: number;
@@ -20,6 +20,7 @@ interface ContributorAccount {
 }
 
 const statusStyles: Record<ContributorAccount['accessStatus'], string> = {
+  pending: 'border-amber-800 bg-amber-950/50 text-amber-300',
   active: 'border-emerald-800 bg-emerald-950/50 text-emerald-300',
   blocked: 'border-rose-800 bg-rose-950/50 text-rose-300',
 };
@@ -74,7 +75,7 @@ export function ContributorAccessPanel() {
           <Users className="h-5 w-5 text-sky-400" />
           <div>
             <h2 className="text-sm font-semibold text-slate-100">Contributor accounts</h2>
-            <p className="text-xs text-slate-400">Latest submissions first. Today starts at 00:00 UTC and includes photos awaiting review.</p>
+            <p className="text-xs text-slate-400">Approve access to allow submissions. Each photo still needs review. Daily counts reset at 00:00 UTC.</p>
           </div>
         </div>
         <div className="flex items-center gap-3">
@@ -127,10 +128,10 @@ export function ContributorAccessPanel() {
                 </td>
                 <td className="col-span-2 px-4 py-3">
                   <div className="flex justify-end gap-2">
-                    {account.role === 'contributor' && account.accessStatus === 'blocked' && (
+                    {account.role === 'contributor' && account.accessStatus !== 'active' && (
                       <button onClick={() => void changeAccess(account, 'active')} disabled={updatingId === account.id} className="flex min-h-8 items-center gap-1 rounded-md bg-emerald-700 px-2.5 text-[11px] font-medium text-white hover:bg-emerald-600 disabled:opacity-50">
                         {updatingId === account.id ? <RefreshCw className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
-                        Reactivate
+                        {account.accessStatus === 'pending' ? 'Approve access' : 'Reactivate'}
                       </button>
                     )}
                     {account.role === 'contributor' && account.accessStatus !== 'blocked' && (
