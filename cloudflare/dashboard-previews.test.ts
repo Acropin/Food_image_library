@@ -1,5 +1,5 @@
 import { hasWatermark } from '../scripts/check-watermark';
-import { photoError, submitPhoto } from '../src/lib/client/photo-upload';
+import { photoError, submitPhoto, uploadRights, PhotoSignInRequired } from '../src/lib/client/photo-upload';
 import worker from './worker';
 import { reserveUpload } from './dashboard-catalog';
 import { claimDish, commitDishClaim, releaseDishClaim } from './dashboard-dish-claims';
@@ -702,6 +702,79 @@ test('GitHub and Google sessions submit photos at the size limit for review and 
     assert.ok(f.objects.has(asset.preview480Key!));
   }
   assert.ok(photoError({ size: 2_200_001, type: 'image/jpeg' } as File));
+});
+
+test('library owner and first-time contributor submit public photos through browser multipart requests', async (t) => {
+  const f = fixture(t);
+  const contributor = { id: 'github_new', login: 'new', accessStatus: 'active', contributionCount: 0 };
+  await f.db.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?')
+    .bind(JSON.stringify([ownerProfile, contributor]), 'app-data/contributors.json').run();
+  assert.equal(uploadRights(true, 'google', false, 'CUSTOMER_PRIVATE').license, '');
+  assert.deepEqual(uploadRights(false, 'google', false, 'CC0'), { customer: true, privatePhoto: true, license: 'CUSTOMER_PRIVATE' });
+  assert.deepEqual(uploadRights(false, 'google', true, 'CC0'), { customer: true, privatePhoto: false, license: 'CC0' });
+  for (const [index, profile] of [ownerProfile, contributor].entries()) {
+    const rights = uploadRights(index === 0, index ? 'github' : 'google', false, 'CC0');
+    const bytes = await sharp({ create: { width: 500, height: 500, channels: 3,
+      background: index ? 'green' : 'orange' } }).jpeg().toBuffer();
+    const form = new FormData();
+    form.set('image', new File([Uint8Array.from(bytes)], 'पनीर.jpg', { type: 'image/jpeg' }));
+    form.set('dishName', index ? 'Dal Fry' : 'Chole');
+    form.set('licenseType', rights.license);
+    form.set('allowPublicUse', String(!rights.privatePhoto));
+    form.set('rightsAttested', 'true');
+    let calls = 0;
+    t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+      calls++;
+      assert.equal(init.credentials, 'same-origin');
+      const req = new Request(new URL(path, origin), init);
+      const encoded = await req.arrayBuffer();
+      assert.match(req.headers.get('Content-Type')!, /^multipart\/form-data; boundary=/);
+      return f.call(path, { method: 'POST', body: encoded, headers: {
+        ...sessionHeader(profile.id), 'Content-Type': req.headers.get('Content-Type')!,
+        'Content-Length': String(encoded.byteLength),
+      } }, { ...f.env, IMAGES: testBinding() });
+    });
+    const result = await submitPhoto('/api/images/upload', {
+      method: 'POST', body: form, headers: { 'Content-Type': 'multipart/form-data' },
+    });
+    assert.equal(calls, 1);
+    assert.equal(result.asset.visibility, 'public');
+    assert.equal(result.asset.approvalStatus, 'pending_review');
+    if (index) assert.equal(result.asset.contributorId, contributor.id);
+  }
+  assert.equal(f.objects.size, 4);
+});
+
+test('unreadable photos are stopped locally and failed uploads never replay automatically', async (t) => {
+  const file = new File(['jpeg'], 'photo.jpg', { type: 'image/jpeg' });
+  const form = new FormData();
+  form.set('image', file);
+  const upload = () => submitPhoto('/api/images/upload', { method: 'POST', body: form });
+  const send = t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('Failed to fetch'); });
+  const read = t.mock.method(file, 'arrayBuffer', async () => { throw new Error('file changed'); });
+  await assert.rejects(upload(), /select it again/);
+  assert.equal(send.mock.callCount(), 0);
+  read.mock.restore();
+  await assert.rejects(upload(), /connection was interrupted/);
+  assert.equal(send.mock.callCount(), 1);
+  send.mock.mockImplementation(async () => new Response('', { status: 401 }));
+  await assert.rejects(upload(), PhotoSignInRequired);
+  assert.equal(send.mock.callCount(), 2);
+});
+
+test('malformed file and URL submissions return actionable validation errors before storage', async (t) => {
+  const f = fixture(t);
+  for (const [path, type, message] of [
+    ['upload', 'multipart/form-data', /select your photo again/i],
+    ['process-url', 'application/json', /image URL submission/i],
+  ] as const) {
+    const res = await f.call('/api/images/' + path, {
+      method: 'POST', headers: { ...admin, 'Content-Type': type }, body: 'broken',
+    });
+    assert.equal(res.status, 400);
+    assert.match(await res.text(), message);
+  }
+  assert.equal(f.objects.size, 0);
 });
 
 test('one byte over 2.2 MB causes no client fetch, processor call, quota charge or storage write', async (t) => {

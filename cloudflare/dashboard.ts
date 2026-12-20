@@ -1168,7 +1168,14 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       if (length > limit) return json({ error: PHOTO_LIMIT_MESSAGE }, 413);
       // Cloudflare supplies the framing length. Avoid buffering a second copy of large multipart bodies.
       const payload = length > 0 ? request : new Response(await readLimited(request.body, limit), { headers: { 'Content-Type': request.headers.get('Content-Type') || '' } });
-      const body = remote ? await payload.json() as Record<string, unknown> : Object.fromEntries(await payload.formData());
+      let body: Record<string, unknown>;
+      try {
+        body = remote ? await payload.json() as Record<string, unknown> : Object.fromEntries(await payload.formData());
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw new SyntaxError();
+      } catch (error) {
+        if (!(error instanceof TypeError || error instanceof SyntaxError)) throw error;
+        return json({ error: remote ? 'Invalid image URL submission.' : 'Could not read the upload. Select your photo again.' }, 400);
+      }
       const dishTitle = String(body.dishTitle || body.dishName || '').trim();
       if (!dishTitle) return json({ error: 'Dish name is required.' }, 400);
       const rawUrl = String(body.imageUrl || '').trim();
@@ -1334,7 +1341,6 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       return json({ success: true, asset: record });
     } catch (error) {
       if (error instanceof ImageInputError) return json({ error: error.message }, error.status);
-      if (error instanceof SyntaxError || error instanceof TypeError) return json({ error: 'Invalid image submission.' }, 400);
       throw error;
     } finally {
       if (customerUsageReserved && !customerUsageCommitted && customerSubscription) {

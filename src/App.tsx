@@ -31,7 +31,7 @@ import {
 } from 'lucide-react';
 import type { ImageAsset, MlInspectionResult } from './lib/images/types';
 import type { InventoryTableRow } from './lib/server/dataset-target-store';
-import { photoError, submitPhoto } from './lib/client/photo-upload';
+import { photoError, submitPhoto, uploadRights, PhotoSignInRequired, type ContributionLicense } from './lib/client/photo-upload';
 import { apiFetch } from './lib/client/api';
 import { InventoryExcelTable } from './components/InventoryExcelTable';
 import { ReviewQueueView } from './components/ReviewQueueView';
@@ -56,7 +56,6 @@ interface DatasetResponse {
   rows: InventoryTableRow[];
 }
 
-type ContributionLicense = '' | 'CC0' | 'CC-BY-4.0' | 'CUSTOMER_PRIVATE';
 
 type AccessState = 'checking' | 'required' | 'unconfigured' | 'authenticated' | 'blocked' | 'unavailable';
 type UserRoleView = 'landing' | 'viewer' | 'contributor' | 'restaurant_owner';
@@ -233,10 +232,15 @@ export default function App() {
   const selectedTarget = (datasetData?.rows ?? []).find((row) => row.id === selectedTargetId);
   const dishTitle = selectedTarget?.name ?? customDishName.trim();
   const universalSlug = selectedTarget?.universalSlug ?? (dishTitle ? dishTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') : '');
-  const isPrivateCustomerUpload = roleView === 'restaurant_owner' && !allowPublicUse;
-  const effectiveContributionLicense: ContributionLicense = isPrivateCustomerUpload
-    ? 'CUSTOMER_PRIVATE'
-    : licenseType === 'CUSTOMER_PRIVATE' ? '' : licenseType;
+  const { customer: customerUpload, privatePhoto: isPrivateCustomerUpload, license: effectiveContributionLicense } =
+    uploadRights(isAdmin, currentContributor?.provider, allowPublicUse, licenseType);
+
+  useEffect(() => {
+    setAllowPublicUse(false);
+    setRightsAttested(false);
+    setLicenseType('');
+    setSubmitDirect(false);
+  }, [currentContributor?.id, isAdmin]);
 
   // Acropin SaaS subscription, API key and verified domain state
   const [billingInfo, setBillingInfo] = useState<CustomerBillingInfo | null>(null);
@@ -501,7 +505,7 @@ export default function App() {
     setFilePreview(URL.createObjectURL(selected));
     setInputMode('upload');
     if (accessState === 'required' || accessState === 'unconfigured') {
-      setSignInModalMessage('Sign in before submitting. Your selected image will stay on this page.');
+      setSignInModalMessage('Sign in before submitting. Select your photo again after sign-in.');
       setShowSignInModal(true);
     }
   };
@@ -527,7 +531,7 @@ export default function App() {
     e.preventDefault();
     if (accessState !== 'authenticated') {
       if (accessState === 'required' || accessState === 'unconfigured') {
-        setSignInModalMessage('Sign in before submitting. Your selected image and form details will stay on this page.');
+        setSignInModalMessage('Sign in before submitting. Select your photo again after sign-in.');
         setShowSignInModal(true);
       } else if (accessState === 'blocked') {
         setErrorMessage('This account cannot submit images. Contact the library owner for help.');
@@ -579,10 +583,15 @@ export default function App() {
             fd.append('licenseType', effectiveContributionLicense);
             fd.append('rightsAttested', 'true');
             fd.append('requiredAttribution', requiredAttribution);
-            fd.append('allowPublicUse', String(roleView !== 'restaurant_owner' || allowPublicUse));
+            fd.append('allowPublicUse', String(!isPrivateCustomerUpload));
             await submitPhoto('/api/images/upload', { method: 'POST', body: fd });
             saved++;
           } catch (error) {
+            if (error instanceof PhotoSignInRequired) {
+              setBulkFiles([...failed, ...bulkFiles.slice(index)]);
+              setBulkProgress(saved + ' submitted before sign-in expired.');
+              throw error;
+            }
             failed.push(item);
             errors.push(item.name + ' — ' + (error instanceof Error ? error.message : 'Upload failed'));
           }
@@ -608,7 +617,7 @@ export default function App() {
         formData.append('licenseType', effectiveContributionLicense);
         formData.append('requiredAttribution', requiredAttribution);
         formData.append('rightsAttested', String(rightsAttested));
-        formData.append('allowPublicUse', String(roleView === 'restaurant_owner' ? allowPublicUse : true));
+        formData.append('allowPublicUse', String(!isPrivateCustomerUpload));
 
         data = await submitPhoto('/api/images/upload', {
           method: 'POST',
@@ -627,7 +636,7 @@ export default function App() {
             licenseType: effectiveContributionLicense,
             requiredAttribution,
             rightsAttested,
-            allowPublicUse: roleView === 'restaurant_owner' ? allowPublicUse : true,
+            allowPublicUse: !isPrivateCustomerUpload,
           }),
         });
       }
@@ -638,6 +647,11 @@ export default function App() {
       if (isAdmin) fetchReviewQueue();
       fetchCatalog();
     } catch (err: unknown) {
+      if (err instanceof PhotoSignInRequired) {
+        setAccessState('required');
+        setSignInModalMessage(err.message);
+        setShowSignInModal(true);
+      }
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
       setIsProcessing(false);
@@ -2224,7 +2238,7 @@ const data = await response.json();`}</pre>
                     </div>
                   )}
 
-                  {roleView === 'restaurant_owner' && (
+                  {customerUpload && (
                     <label className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 p-3 text-xs text-slate-200 cursor-pointer">
                       <input
                         type="checkbox"
@@ -2292,7 +2306,7 @@ const data = await response.json();`}</pre>
                     onClick={(event) => {
                       if (accessState === 'required' || accessState === 'unconfigured') {
                         event.preventDefault();
-                        setSignInModalMessage('Sign in to submit this contribution. Your image and form details are saved in this page.');
+                        setSignInModalMessage('Sign in to submit this contribution. Select your photo again after sign-in.');
                         setShowSignInModal(true);
                       }
                     }}
