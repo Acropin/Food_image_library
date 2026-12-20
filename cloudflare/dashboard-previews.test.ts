@@ -1,3 +1,4 @@
+import { inventoryData } from '../src/lib/client/inventory';
 import { hasWatermark } from '../scripts/check-watermark';
 import { photoError, submitPhoto, uploadRights, PhotoSignInRequired } from '../src/lib/client/photo-upload';
 import worker from './worker';
@@ -1613,4 +1614,46 @@ test('concurrent dataset target additions do not overwrite one another or create
   const final = await f.db.prepare("SELECT value_json FROM app_kv WHERE key = 'app-data/dataset-targets.json'").first<{ value_json: string }>();
   const slugs = (JSON.parse(final!.value_json) as { universalSlug: string }[]).map((target) => target.universalSlug);
   assert.equal(slugs.filter((slug) => slug === 'masala-dosa').length, 1);
+});
+
+test('approved gallery photos appear once in contributor inventory after review', async (t) => {
+  const reader = { ...githubOwnerProfile, id: 'github_12345', githubId: '12345', login: 'reader', accountType: 'contributor' };
+  const f = fixture(t, [
+    sample('momos', { universalName: 'veg-momos', dishName: 'Veg Momos', byteSize: 32768,
+      approvalStatus: 'pending_review', contributorId: reader.id }),
+    sample('chole', { universalName: 'chole-masala', dishName: 'Chole Masala' }),
+    sample('private', { universalName: 'raita', dishName: 'Raita', visibility: 'private' }),
+    sample('rejected', { universalName: 'rajma', approvalStatus: 'rejected' }),
+    sample('revoked', { universalName: 'roti', approvalStatus: 'revoked' }),
+  ]);
+  await f.db.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?')
+    .bind(JSON.stringify([ownerProfile, reader]), 'app-data/contributors.json').run();
+  await f.db.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').bind('app-data/dataset-targets.json', JSON.stringify([
+    { id: 'one', name: 'Momos', universalSlug: 'Veg_Momos', category: 'Snacks', dietary: 'veg' },
+    { id: 'two', name: 'Raita', universalSlug: 'raita', category: 'Sides', dietary: 'veg' },
+  ]), '').run();
+  const inventory = async () => {
+    const res = await f.call('/api/dataset/targets', { headers: sessionHeader(reader.id) });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), 'private, no-store');
+    return inventoryData(await res.json() as Parameters<typeof inventoryData>[0]);
+  };
+  const before = await inventory();
+  assert.deepEqual(before.rows.map(r => r.status), ['in_review', 'missing', 'available']);
+  assert.equal(before.pendingCount, 1);
+  assert.equal(before.rows[1].asset, undefined);
+  assert.equal(before.rows[2].id, 'catalog:chole');
+  const decision = await f.call('/api/images/review-queue/momos/decision', {
+    method: 'POST', headers: { ...admin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ decision: 'approve' }),
+  });
+  assert.equal(decision.status, 200);
+  const after = await inventory();
+  assert.deepEqual(after.rows.map(r => r.status), ['available', 'missing', 'available']);
+  assert.equal(after.rows[0].asset?.id, 'momos');
+  assert.equal(after.rows[0].fileSizeKb, 32);
+  assert.equal(after.completedCount, 2);
+  assert.equal(after.pendingCount, 0);
+  assert.equal(after.missingCount, 1);
+  assert.deepEqual(inventoryData(after), after);
 });
