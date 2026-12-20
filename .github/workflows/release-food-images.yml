@@ -25,23 +25,39 @@ jobs:
     needs: release-please
     env:
       HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
-    if: needs.release-please.outputs.release_created == 'true'
+    if: github.ref == 'refs/heads/main' && needs.release-please.outputs.release_created == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # registry-url writes a token-based npmrc. Keep that configuration
+      # out of the trusted publisher path, including empty NODE_AUTH_TOKEN.
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
-          registry-url: 'https://registry.npmjs.org'
           cache: npm
-      - run: npm install --global npm@12
-      - run: npm install --allow-remote=root
+      - run: npm ci
       - run: npm run build:food-images
-      - name: Publish to npm
-        if: ${{ env.HAS_NPM_TOKEN == 'true' || vars.NPM_TRUSTED_PUBLISHER == 'true' }}
+      - name: Publish with npm trusted publishing
+        if: env.HAS_NPM_TOKEN != 'true' && vars.NPM_TRUSTED_PUBLISHER == 'true'
+        run: |
+          if ! npm publish --workspace packages/food-images --access public --provenance; then
+            echo "::error::Check the acropin-food-images trusted publisher on npmjs.com for $GITHUB_REPOSITORY and release-food-images.yml. No npm token was supplied."
+            exit 1
+          fi
+      - name: Configure registry for token authentication
+        if: env.HAS_NPM_TOKEN == 'true'
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Publish with npm token
+        if: env.HAS_NPM_TOKEN == 'true'
         run: npm publish --workspace packages/food-images --access public --provenance
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
