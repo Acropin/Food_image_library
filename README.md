@@ -38,13 +38,17 @@ Approved images earn points. Pending, rejected, revoked, or duplicate submission
 
 > Dashboard uploads are reviewed separately. They do not automatically publish an image to the npm package or API; the shared-library publishing flow uses a reviewed GitHub pull request.
 
-## Google contributor sign-in
+## Google restaurant sign-in
 
 Create a **Web application** OAuth client in [Google Auth Platform](https://console.cloud.google.com/auth/clients). Register `https://food-img.acropin.com/api/auth/google/callback` as the authorized redirect URI. For local testing, register `http://localhost:3000/api/auth/google/callback` on the development client.
 
 Add `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, and `GOOGLE_OAUTH_CALLBACK_URL` as Cloudflare Worker secrets (`wrangler secret put`) and redeploy. The website uses Cloudflare D1, R2 (`FOOD_ASSETS`), and a session signing secret (`CONTRIBUTOR_SESSION_SECRET` or `GITHUB_SESSION_SECRET`). Keep the OAuth secret in server-side settings.
 
 Contributors sign in with GitHub, restaurant owners sign in with Google, and visitors can browse the public approved catalog without signing in.
+
+### Contributor approval
+
+GitHub sign-in creates a pending application. The library owner opens **Contributors** and selects **Approve access** or **Block**. Existing GitHub contributors who received automatic access must be approved once after rollout. Their submission history remains intact. Contributors can check their access without signing in again. Each submission still requires owner review. Only library owners can change the shared inventory.
 
 ### Restaurant catalog and customer API
 

@@ -41,7 +41,12 @@ test('verified Google identity stays distinct from GitHub and preserves blocks',
   await initializeContributors();
   const github = await upsertGitHubContributor({ githubId: '123', login: 'fixture', avatarUrl: '', profileUrl: '' });
   assert.notEqual(google.id, github.id);
-  assert.equal((await upsertContributor(google)).accessStatus, 'active');
+  assert.equal(github.accessStatus, 'pending');
+  assert.equal((await upsertContributor(google)).accessStatus, 'pending');
+  await updateContributorAccess(github.id, 'active');
+  const approved = await upsertGitHubContributor({ githubId: '123', login: 'fixture', avatarUrl: '', profileUrl: '' });
+  assert.equal(approved.accessStatus, 'active');
+  assert.equal(approved.ownerApproved, true);
   await updateContributorAccess(google.id, 'blocked');
   assert.equal((await upsertContributor(google)).accessStatus, 'blocked');
   await flushContributors();

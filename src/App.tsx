@@ -52,7 +52,7 @@ interface ProcessResponse {
   mlInspection?: MlInspectionResult;
 }
 
-type AccessState = 'checking' | 'required' | 'unconfigured' | 'authenticated' | 'blocked' | 'unavailable';
+type AccessState = 'checking' | 'required' | 'unconfigured' | 'authenticated' | 'pending' | 'blocked' | 'unavailable';
 type UserRoleView = 'landing' | 'viewer' | 'contributor' | 'restaurant_owner';
 
 function readContributorGitHub(): string {
@@ -81,7 +81,7 @@ interface SignedInContributor {
   name?: string;
   avatarUrl: string;
   profileUrl: string;
-  accessStatus: 'active' | 'blocked';
+  accessStatus: 'active' | 'pending' | 'blocked';
   contributionCount: number;
   todayCount?: number;
   contributionDay?: string;
@@ -336,9 +336,22 @@ export default function App() {
           setRoleView('contributor');
         }
       }
+    } else if (status.contributor?.accessStatus === 'pending') {
+      setIsAdmin(false);
+      setAccessState('pending');
+      if (!hasAutoRoutedRef.current) {
+        hasAutoRoutedRef.current = true;
+        setRoleView('contributor');
+        setActiveTab('assets');
+      }
     } else if (status.contributor?.accessStatus === 'blocked') {
       setIsAdmin(false);
       setAccessState('blocked');
+      if (!hasAutoRoutedRef.current) {
+        hasAutoRoutedRef.current = true;
+        setRoleView('viewer');
+        setActiveTab('assets');
+      }
     } else if (status.required && !status.githubConfigured && !status.googleSignInUrl) {
       setIsAdmin(false);
       setAccessState('unconfigured');
@@ -383,22 +396,13 @@ export default function App() {
         setSignInModalMessage(null);
         if (status.contributor?.accessStatus === 'active' || status.administrator) {
           const account = status.contributor;
-          const isActualContributor = (account?.contributionCount ?? 0) > 0;
           const role = status.administrator
             ? 'library owner'
             : account?.provider === 'google'
               ? 'restaurant owner'
-              : isActualContributor
-                ? 'contributor'
-                : 'GitHub member';
+              : 'contributor';
           const name = account?.provider === 'github' ? `@${account.login}` : account?.name;
-          setAuthNotice(
-            `Signed in as ${role}${name ? ` · ${name}` : ''}.${
-              !status.administrator && account?.provider !== 'google' && !isActualContributor
-                ? ' Submit your first dish photo to become a Contributor.'
-                : ''
-            }`
-          );
+          setAuthNotice(`Signed in as ${role}${name ? ` · ${name}` : ''}.`);
         } else if (status.contributor?.accessStatus === 'blocked') {
           setAuthNotice('This account is blocked from submitting images. Contact the library owner for help.');
         }
@@ -1264,7 +1268,7 @@ export default function App() {
                 </div>
                 <div className="space-y-1.5">
                   <h2 className="text-lg font-semibold text-white">Contributor</h2>
-                  <p className="text-sm text-slate-400">Upload dish photos from mobile or desktop to the shared library.</p>
+                  <p className="text-sm text-slate-400">Sign in with GitHub to request access. Once approved, you can submit dish photos for review.</p>
                 </div>
               </div>
               <div className="pt-6">
@@ -1273,7 +1277,7 @@ export default function App() {
                   onClick={() => {
                     if (isAdmin || currentContributor?.provider === 'github') {
                       setRoleView('contributor');
-                      setActiveTab('processor');
+                      setActiveTab(accessState === 'authenticated' ? 'processor' : 'assets');
                     } else if (githubConfigured) {
                       beginSignIn('github', githubSignInUrl);
                     }
@@ -1359,7 +1363,7 @@ export default function App() {
                     : roleView === 'restaurant_owner'
                       ? 'Restaurant Owner'
                       : roleView === 'contributor'
-                        ? ((currentContributor?.contributionCount ?? 0) > 0 ? 'Contributor' : 'GitHub Member')
+                        ? (accessState === 'authenticated' ? 'Contributor' : 'GitHub Member')
                         : 'Visitor'}
                 </span>
               </div>
@@ -1391,7 +1395,7 @@ export default function App() {
                 <span className="hidden lg:inline">Plans &amp; Web API</span>
               </button>
             )}
-            {roleView === 'contributor' && (
+            {accessState === 'authenticated' && roleView === 'contributor' && (
               <button
                 type="button"
                 aria-label="Inventory"
@@ -1414,7 +1418,7 @@ export default function App() {
               </button>
             )}
 
-            {(roleView === 'contributor' || roleView === 'restaurant_owner') && (
+            {accessState === 'authenticated' && (roleView === 'contributor' || roleView === 'restaurant_owner') && (
               <button
                 type="button"
                 aria-label={roleView === 'restaurant_owner' ? 'Upload dish photos' : 'Process and contribute'}
@@ -1542,6 +1546,12 @@ export default function App() {
           <div role="status" className="mb-4 flex items-start justify-between gap-3 rounded-lg border border-emerald-800 bg-emerald-950/40 px-4 py-3 text-sm text-emerald-200">
             <span>{authNotice}</span>
             <button aria-label="Dismiss message" onClick={() => setAuthNotice(null)} className="shrink-0 text-emerald-200/80 hover:text-white"><X className="h-4 w-4" /></button>
+          </div>
+        )}
+        {accessState === 'pending' && (
+          <div role="status" className="mb-4 rounded-lg border border-amber-800 bg-amber-950/40 px-4 py-3 text-sm text-amber-200">
+            Your request is waiting for the library owner’s approval. You can browse public photos while you wait.
+            <button className="ml-3 underline" onClick={() => void refreshAuthStatus().catch(() => {})}>Check access</button>
           </div>
         )}
         {accessState === 'blocked' && (
@@ -2031,8 +2041,8 @@ const data = await response.json();`}</pre>
         {activeTab === 'leaderboard' && <ContributorLeaderboard />}
 
         {/* TAB 2: IMAGE PROCESSOR & CONTRIBUTOR DROP ZONE */}
-        {activeTab === 'processor' && currentContributor?.provider === 'google' && !isAdmin && <RestaurantPhotos key={currentContributor.id} />}
-        {activeTab === 'processor' && (currentContributor?.provider !== 'google' || isAdmin) && (
+        {accessState === 'authenticated' && activeTab === 'processor' && currentContributor?.provider === 'google' && !isAdmin && <RestaurantPhotos key={currentContributor.id} />}
+        {accessState === 'authenticated' && activeTab === 'processor' && (currentContributor?.provider !== 'google' || isAdmin) && (
           <div className="max-w-4xl mx-auto space-y-6">
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-6">
               <div className="mb-4 space-y-3">
@@ -2370,13 +2380,6 @@ const data = await response.json();`}</pre>
                 <div className="flex items-center justify-end gap-3 pt-2">
                   <button
                     type="submit"
-                    onClick={(event) => {
-                      if (accessState === 'required' || accessState === 'unconfigured') {
-                        event.preventDefault();
-                        setSignInModalMessage('Sign in to submit this contribution. Select your photo again after sign-in.');
-                        setShowSignInModal(true);
-                      }
-                    }}
                     disabled={isProcessing || (inputMode === 'upload' && !file) || (inputMode === 'bulk' && !bulkFiles.length)}
                     className="min-h-11 w-full sm:w-auto justify-center px-6 py-2.5 bg-gradient-to-r from-emerald-600 to-sky-600 hover:from-emerald-500 hover:to-sky-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-sky-950/50 flex items-center gap-2 transition-all cursor-pointer disabled:opacity-50"
                   >
