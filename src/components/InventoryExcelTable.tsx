@@ -106,7 +106,11 @@ export function InventoryExcelTable({
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [rows, statusFilter, categoryFilter, dietaryFilter, searchTerm]);
+  }, [statusFilter, categoryFilter, dietaryFilter, searchTerm]);
+
+  useEffect(() => {
+    if (!pendingCount && statusFilter === 'in_review') setStatusFilter('all');
+  }, [pendingCount, statusFilter]);
 
   const handleImportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -418,10 +422,11 @@ export function InventoryExcelTable({
                         {row.asset?.thumbnailUrl || row.asset?.publicUrl ? (
                           <button
                             onClick={() => row.asset && onViewVariants(row.asset)}
-                            title="Click to view all 4 resolution variants"
+                            title="View available image sizes"
                             className="inline-block relative group"
                           >
                             <img
+                              loading="lazy" decoding="async"
                               src={row.asset.thumbnailUrl || row.asset.publicUrl}
                               alt={row.name}
                               className="w-9 h-9 rounded object-contain border border-slate-700 group-hover:border-sky-400 transition-colors shadow-xs"
@@ -430,7 +435,7 @@ export function InventoryExcelTable({
                               <Eye className="w-3.5 h-3.5" />
                             </div>
                           </button>
-                        ) : (
+                        ) : isMissing ? (
                           <div
                             onClick={() => onSelectForContribution(row)}
                             title="Click to drop image for this dish"
@@ -438,7 +443,7 @@ export function InventoryExcelTable({
                           >
                             <Plus className="w-3.5 h-3.5" />
                           </div>
-                        )}
+                        ) : null}
                       </td>
 
                       {/* Dish Name & Universal Slug */}
@@ -539,7 +544,7 @@ export function InventoryExcelTable({
                             </button>
                           )}
 
-                          {!readOnly && <button
+                          {!readOnly && !row.id.startsWith('catalog:') && <button
                             onClick={() => onDeleteTarget(row.id)}
                             title="Delete this target dish"
                             className="p-1 text-slate-500 hover:text-red-400 hover:bg-slate-800 rounded transition-colors"

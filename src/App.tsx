@@ -33,6 +33,7 @@ import type { ImageAsset, MlInspectionResult } from './lib/images/types';
 import type { InventoryTableRow } from './lib/server/dataset-target-store';
 import { photoError, submitPhoto, uploadRights, PhotoSignInRequired, type ContributionLicense } from './lib/client/photo-upload';
 import { apiFetch } from './lib/client/api';
+import { inventoryData, type DatasetResponse } from './lib/client/inventory';
 import { InventoryExcelTable } from './components/InventoryExcelTable';
 import { ReviewQueueView } from './components/ReviewQueueView';
 import { MetadataInspectorModal } from './components/MetadataInspectorModal';
@@ -46,16 +47,6 @@ interface ProcessResponse {
   sourceDimensions?: { width: number; height: number };
   mlInspection?: MlInspectionResult;
 }
-
-interface DatasetResponse {
-  totalTargetDishes: number;
-  completedCount: number;
-  missingCount: number;
-  pendingCount: number;
-  coveragePercent: number;
-  rows: InventoryTableRow[];
-}
-
 
 type AccessState = 'checking' | 'required' | 'unconfigured' | 'authenticated' | 'blocked' | 'unavailable';
 type UserRoleView = 'landing' | 'viewer' | 'contributor' | 'restaurant_owner';
@@ -402,23 +393,40 @@ export default function App() {
     saveContributorGitHub(contributorGitHub);
   }, [contributorGitHub]);
 
-  // Load Inventory Dataset
+  const inventoryRequest = useRef<AbortController | null>(null);
   const fetchDataset = useCallback(async () => {
+    inventoryRequest.current?.abort();
+    const request = new AbortController();
+    inventoryRequest.current = request;
     setIsLoadingDataset(true);
     try {
-      const res = await apiFetch('/api/dataset/targets', { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        setDatasetData(data);
-      } else {
-        console.error('Failed to load dataset targets:', await res.text());
-      }
+      const res = await apiFetch('/api/dataset/targets', { cache: 'no-store', signal: request.signal });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (request.signal.aborted) return;
+      setDatasetData(inventoryData(data));
+      lastDatasetFocusRefresh.current = Date.now();
     } catch (err) {
-      console.error('Failed to load dataset targets:', err);
+      if (!request.signal.aborted) console.error('Failed to load dataset targets:', err);
     } finally {
-      setIsLoadingDataset(false);
+      if (inventoryRequest.current === request) {
+        inventoryRequest.current = null;
+        setIsLoadingDataset(false);
+      }
     }
   }, []);
+
+  useEffect(() => {
+    if (accessState !== 'authenticated') return;
+    void fetchDataset();
+    return () => {
+      inventoryRequest.current?.abort();
+      inventoryRequest.current = null;
+      lastDatasetFocusRefresh.current = 0;
+      setDatasetData(null);
+      setSelectedTargetId('');
+    };
+  }, [accessState, currentContributor?.id, fetchDataset]);
 
   // No periodic polling: refresh only when the user returns to the inventory.
   // Focus + visibility can fire together, so throttle them into one request.
@@ -428,10 +436,10 @@ export default function App() {
     const refreshWhenVisible = () => {
       if (document.visibilityState !== 'visible') return;
       const now = Date.now();
-      if (now - lastDatasetFocusRefresh.current < 2_000) return;
-      lastDatasetFocusRefresh.current = now;
+      if (inventoryRequest.current || now - lastDatasetFocusRefresh.current < 2_000) return;
       void fetchDataset();
     };
+    refreshWhenVisible();
     window.addEventListener('focus', refreshWhenVisible);
     document.addEventListener('visibilitychange', refreshWhenVisible);
 
@@ -474,14 +482,13 @@ export default function App() {
     if (accessState === 'checking' || accessState === 'unavailable') return;
     fetchCatalog();
     if (accessState === 'authenticated') {
-      fetchDataset();
       if (isAdmin) fetchReviewQueue();
       else setPendingAssets([]);
     } else {
       setDatasetData(null);
       setPendingAssets([]);
     }
-  }, [accessState, isAdmin, fetchDataset, fetchReviewQueue, fetchCatalog]);
+  }, [accessState, isAdmin, fetchReviewQueue, fetchCatalog]);
 
   // A CSV/menu row is the single source of dish name and slug.
   const handleSelectForContribution = (row: InventoryTableRow) => {
@@ -538,6 +545,10 @@ export default function App() {
       } else {
         setErrorMessage('The sign-in service is unavailable. Try again in a moment.');
       }
+      return;
+    }
+    if (inputMode !== 'bulk' && selectedTargetId && selectedTarget?.status !== 'missing') {
+      setErrorMessage('This dish is no longer missing a photo. Choose another dish from inventory.');
       return;
     }
     if (inputMode === 'upload' && !file) {
@@ -643,7 +654,7 @@ export default function App() {
 
       setLastResult(data);
       // Refresh inventory and queue
-      fetchDataset();
+      void fetchDataset();
       if (isAdmin) fetchReviewQueue();
       fetchCatalog();
     } catch (err: unknown) {
@@ -672,6 +683,10 @@ export default function App() {
     setPendingAssets((current) => current.filter((asset) => asset.id !== id));
     if (decision === 'approve' && payload?.asset) {
       const approved = payload.asset;
+      setDatasetData((data) => data && inventoryData({
+        rows: data.rows.map((row) => row.asset?.id === approved.id
+          ? { ...row, asset: approved, status: 'available' as const } : row),
+      }));
       const slug = approved.universalName?.trim().toLowerCase();
       setCatalog((current) => [
         approved,
@@ -710,7 +725,7 @@ export default function App() {
       throw new Error(body.error || `Import failed with status ${res.status}.`);
     }
     const body = await res.json() as { datasetStatus?: DatasetResponse };
-    if (body.datasetStatus) setDatasetData(body.datasetStatus);
+    if (body.datasetStatus) setDatasetData(inventoryData(body.datasetStatus));
     else await fetchDataset();
   };
 

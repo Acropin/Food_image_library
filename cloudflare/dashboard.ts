@@ -489,6 +489,31 @@ function redirectHtml(fallbackPath: string, cookies: string[] = []): Response {
   return new Response(null, { status: 302, headers });
 }
 
+// Legacy CSV slugs may use spaces or underscores. Avoid fuzzy matches
+// here: a similar dish still needs its own photo.
+function inventoryKey(value?: string) {
+  return value?.trim().toLowerCase().replace(/[ _-]+/g, '-') ?? '';
+}
+
+function indexInventoryAssets(assets: DashboardAsset[], ambiguousNames: Set<string>) {
+  const slugs = new Map<string, DashboardAsset>();
+  const names = new Map<string, DashboardAsset | undefined>();
+  const ids = new Map<string, DashboardAsset>();
+  for (const asset of assets) {
+    const slug = inventoryKey(asset.universalName || asset.dishName);
+    if (!slug || slugs.has(slug)) continue; // newest first
+    slugs.set(slug, asset);
+    const name = inventoryKey(asset.dishName);
+    if (name && !ambiguousNames.has(name)) names.set(name, names.has(name) ? undefined : asset);
+    if (asset.canonicalDishId && !ids.has(asset.canonicalDishId)) ids.set(asset.canonicalDishId, asset);
+  }
+  return {
+    slugs,
+    find: (target: DatasetTargetItem) => slugs.get(inventoryKey(target.universalSlug))
+      ?? ids.get(target.id) ?? names.get(inventoryKey(target.name)),
+  };
+}
+
 function uniqueAssetsByDish(assets: ImageAsset[]): ImageAsset[] {
   const unique = new Map<string, ImageAsset>();
   for (const asset of assets) {
@@ -1353,26 +1378,24 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
 
   // Dataset targets & menu tasks
   if (pathname === '/api/dataset/targets' && method === 'GET') {
-    const targets = await readKvJson<DatasetTargetItem[]>(env, TARGETS_KV_KEY, []);
-    const [approvedAssets, pendingAssets] = await Promise.all([
+    const [targets, approvedAssets, pendingAssets] = await Promise.all([
+      readKvJson<DatasetTargetItem[]>(env, TARGETS_KV_KEY, []),
       listAssetsByStatus(env.DB, 'approved'),
       listAssetsByStatus(env.DB, 'pending_review'),
     ]);
     const visibleApproved = approvedAssets.filter((asset) => canReadImage(asset, access));
     const visiblePending = pendingAssets.filter((asset) => canReadImage(asset, access));
-    // The D1 status query is already ordered newest-first. One Map pass avoids
-    // repeated O(targets × images) Array.find scans during inventory refresh.
-    const approvedBySlug = new Map<string, DashboardAsset>();
-    for (const asset of visibleApproved) {
-      if (!approvedBySlug.has(asset.universalName)) approvedBySlug.set(asset.universalName, asset);
+    const seenNames = new Set<string>();
+    const ambiguousNames = new Set<string>();
+    for (const target of targets) {
+      const name = inventoryKey(target.name);
+      if (seenNames.has(name)) ambiguousNames.add(name);
+      seenNames.add(name);
     }
-    const pendingBySlug = new Map<string, DashboardAsset>();
-    for (const asset of visiblePending) {
-      if (!pendingBySlug.has(asset.universalName)) pendingBySlug.set(asset.universalName, asset);
-    }
-    const rows = targets.map((t) => {
-      const approved = approvedBySlug.get(t.universalSlug);
-      const pending = pendingBySlug.get(t.universalSlug);
+    const approvedIndex = indexInventoryAssets(visibleApproved, ambiguousNames);
+    const pendingIndex = indexInventoryAssets(visiblePending, ambiguousNames);
+    const represented = new Set<string>();
+    const makeRow = (t: DatasetTargetItem, approved?: DashboardAsset, pending?: DashboardAsset) => {
       const sourceAsset = approved ?? pending;
       const asset = sourceAsset ? {
         ...sourceAsset,
@@ -1390,12 +1413,30 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         cleanExif: asset?.acropinMetadata?.cleanExif ?? false,
         mlVerified: asset?.acropinMetadata?.mlVerified ?? false,
       };
+    };
+    const rows = targets.map((target) => {
+      const approved = approvedIndex.find(target);
+      if (approved) represented.add(approved.id);
+      return makeRow(target, approved, approved ? undefined : pendingIndex.find(target));
     });
+    // Direct contributions can be approved without a CSV target. Project
+    // them at read time so revocation never leaves a stale inventory entry.
+    for (const [slug, asset] of approvedIndex.slugs) {
+      if (represented.has(asset.id) || !isPublicImage(asset)) continue;
+      const dietary = asset.tags?.[1];
+      rows.push(makeRow({
+        id: 'catalog:' + asset.id, name: asset.dishName || slug, universalSlug: slug,
+        category: asset.tags?.[0] || 'Uncategorized',
+        dietary: dietary === 'veg' || dietary === 'vegan' || dietary === 'non-veg' ||
+          dietary === 'egg' || dietary === 'mixed' ? dietary : 'unknown',
+        createdAt: asset.createdAt,
+      }, asset));
+    }
     const completedCount = rows.filter((r) => r.status === 'approved').length;
     const pendingCount = rows.filter((r) => r.status === 'pending_review').length;
     const missingCount = rows.filter((r) => r.status === 'missing').length;
     const totalTargetDishes = rows.length;
-    const coveragePercent = totalTargetDishes > 0 ? Math.round((completedCount / totalTargetDishes) * 100) : 0;
+    const coveragePercent = totalTargetDishes > 0 ? Math.round(completedCount * 1000 / totalTargetDishes) / 10 : 0;
     return json({
       rows,
       total: totalTargetDishes,
@@ -1406,7 +1447,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       coveragePercent,
       approvedImages: visibleApproved.length,
       pendingImages: visiblePending.length,
-    });
+    }, 200, { 'Cache-Control': 'private, no-store' });
   }
 
   if (pathname === '/api/menu-tasks' && method === 'GET') {
