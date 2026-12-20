@@ -34,6 +34,7 @@ import type { InventoryTableRow } from './lib/server/dataset-target-store';
 import { photoError, submitPhoto, uploadRights, PhotoSignInRequired, type ContributionLicense } from './lib/client/photo-upload';
 import { apiFetch } from './lib/client/api';
 import { inventoryData, type DatasetResponse } from './lib/client/inventory';
+import { LibraryImage } from './components/LibraryImage';
 import { InventoryExcelTable } from './components/InventoryExcelTable';
 import { ReviewQueueView } from './components/ReviewQueueView';
 import { MetadataInspectorModal } from './components/MetadataInspectorModal';
@@ -611,7 +612,7 @@ export default function App() {
         setBulkProgress(saved + ' submitted for review, ' + failed.length + ' remaining.');
         if (errors.length) setErrorMessage(errors.slice(0, 3).join(' · '));
         if (saved) {
-          void fetchCatalog();
+          // Bulk submissions always enter review. The approved list is unchanged.
           void fetchDataset();
           if (isAdmin) void fetchReviewQueue();
         }
@@ -655,8 +656,8 @@ export default function App() {
       setLastResult(data);
       // Refresh inventory and queue
       void fetchDataset();
-      if (isAdmin) fetchReviewQueue();
-      fetchCatalog();
+      if (data.asset.approvalStatus === 'approved') void fetchCatalog();
+      else if (isAdmin) void fetchReviewQueue();
     } catch (err: unknown) {
       if (err instanceof PhotoSignInRequired) {
         setAccessState('required');
@@ -2458,7 +2459,7 @@ const data = await response.json();`}</pre>
                     className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden hover:border-slate-700 transition-all group"
                   >
                     <div className="relative aspect-square bg-slate-950 overflow-hidden">
-                      <img
+                      <LibraryImage
                         src={asset.thumbnailUrl || asset.publicUrl}
                         alt={asset.dishName}
                         className="w-full h-full object-contain transition-transform duration-300"

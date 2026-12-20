@@ -4,6 +4,7 @@
  */
 
 import React, { useState, useMemo, useEffect } from 'react';
+import { LibraryImage } from './LibraryImage';
 import {
   Search,
   Download,
@@ -425,7 +426,7 @@ export function InventoryExcelTable({
                             title="View available image sizes"
                             className="inline-block relative group"
                           >
-                            <img
+                            <LibraryImage
                               loading="lazy" decoding="async"
                               src={row.asset.thumbnailUrl || row.asset.publicUrl}
                               alt={row.name}
