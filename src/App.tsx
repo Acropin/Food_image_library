@@ -32,6 +32,8 @@ import {
 } from 'lucide-react';
 import type { ImageAsset, MlInspectionResult } from './lib/images/types';
 import type { InventoryTableRow } from './lib/server/dataset-target-store';
+import { batchForm, batchPhotos, resolveBatch, type BatchPhoto } from './lib/client/batch-dishes';
+import { dishNameError } from './lib/images/submission-name';
 import { photoError, submitPhoto, uploadRights, PhotoSignInRequired, type ContributionLicense } from './lib/client/photo-upload';
 import { apiFetch } from './lib/client/api';
 import { inventoryData, type DatasetResponse } from './lib/client/inventory';
@@ -199,7 +201,7 @@ export default function App() {
   const [inputMode, setInputMode] = useState<'upload' | 'bulk' | 'url'>('upload');
   const [selectionError, setSelectionError] = useState<string | null>(null);
   const [bulkWarning, setBulkWarning] = useState<string | null>(null);
-  const [bulkFiles, setBulkFiles] = useState<File[]>([]);
+  const [bulkFiles, setBulkFiles] = useState<BatchPhoto[]>([]);
   const [bulkProgress, setBulkProgress] = useState<string | null>(null);
 
   // File & URL state
@@ -542,6 +544,7 @@ export default function App() {
   const handleSelectForContribution = (row: InventoryTableRow) => {
     setInputMode('upload');
     setSelectedTargetId(row.id);
+    setCustomDishName('');
     setLastResult(null);
     setErrorMessage(null);
     setActiveTab('processor');
@@ -626,8 +629,9 @@ export default function App() {
       setErrorMessage('Please enter an image URL.');
       return;
     }
-    if (inputMode !== 'bulk' && !dishTitle) {
-      setErrorMessage('Select a dish from the menu list or enter a dish name.');
+    const nameError = dishNameError(dishTitle);
+    if (inputMode !== 'bulk' && nameError) {
+      setErrorMessage(nameError);
       return;
     }
     if (!effectiveContributionLicense || !rightsAttested) {
@@ -647,17 +651,17 @@ export default function App() {
       if (inputMode === 'bulk') {
         if (!bulkFiles.length) throw new Error('Select photos first.');
         setBulkProgress(null);
-        const failed: File[] = [];
+        const batch = resolveBatch(bulkFiles, datasetData?.rows ?? []);
+        const failed: BatchPhoto[] = [];
         const errors: string[] = [];
         let saved = 0;
-        for (const [index, item] of bulkFiles.entries()) {
+        for (const [index, photo] of batch.entries()) {
+          const item = photo.file;
           setBulkProgress('Uploading ' + (index + 1) + ' of ' + bulkFiles.length);
           try {
             const invalid = photoError(item);
             if (invalid) throw new Error(invalid);
-            const fd = new FormData();
-            fd.append('image', item);
-            fd.append('dishTitle', item.name.replace(/\.[^.]+$/u, '').replace(/[-_]+/g, ' ').trim() || 'Food Dish');
+            const fd = batchForm(photo);
             fd.append('licenseType', effectiveContributionLicense);
             fd.append('rightsAttested', 'true');
             fd.append('requiredAttribution', requiredAttribution);
@@ -671,8 +675,8 @@ export default function App() {
               setBulkProgress(saved + ' submitted before sign-in expired.');
               throw error;
             }
-            failed.push(item);
-            errors.push(item.name + ' — ' + (error instanceof Error ? error.message : 'Upload failed'));
+            failed.push(photo);
+            errors.push(photo.name + ' — ' + (error instanceof Error ? error.message : 'Upload failed'));
           }
         }
         setBulkFiles(failed);
@@ -681,6 +685,8 @@ export default function App() {
         if (saved) {
           // Bulk submissions always enter review. The approved list is unchanged.
           if (!failed.length) setRightsAttested(false);
+          setSelectedTargetId('');
+          setCustomDishName('');
           void fetchDataset();
           if (isAdmin) void fetchReviewQueue();
         }
@@ -2057,7 +2063,7 @@ const data = await response.json();`}</pre>
                   )}
                 </div>
                 <p className="text-sm leading-5 text-slate-300">
-                  {inputMode === 'bulk' ? 'Name each file after its dish. ' : inputMode === 'url' ? 'Paste an image link and enter the dish name. ' : 'Choose a photo and enter the dish name. '}
+                  {inputMode === 'bulk' ? 'Choose a dish for each photo. ' : inputMode === 'url' ? 'Paste an image link and enter the dish name. ' : 'Choose a photo and enter the dish name. '}
                   Confirm your rights and submit for review. We remove camera metadata automatically.
                 </p>
                 <div className="grid grid-cols-3 gap-1 rounded-lg border border-slate-800 bg-slate-950 p-1 text-xs">
@@ -2084,6 +2090,9 @@ const data = await response.json();`}</pre>
                   <div className="border-2 border-dashed border-slate-800 bg-slate-950 rounded-xl p-6 text-center space-y-4">
                     <p className="text-sm font-medium text-slate-200">
                       Select multiple dish photos · Max 2.2 MB each
+                      {dishTitle && !bulkFiles.length && <span className="block text-xs text-sky-300 mt-1">
+                        First photo: {dishTitle}. Check each match before submitting.
+                      </span>}
                     </p>
                     <label className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer">
                       <Upload className="w-4 h-4" />
@@ -2097,7 +2106,9 @@ const data = await response.json();`}</pre>
                         onChange={(e) => {
                           const files = Array.from(e.target.files || []);
                           const invalid = files.filter(file => photoError(file));
-                          setBulkFiles(files.filter(file => !photoError(file)));
+                          const valid = files.filter(file => !photoError(file));
+                          // Never shift the selected dish onto another file if the first is invalid.
+                          setBulkFiles(batchPhotos(valid, valid[0] === files[0] ? dishTitle : ''));
                           setBulkWarning(invalid.length ? invalid.length + ' excluded. ' + invalid[0].name + ' — ' + photoError(invalid[0]) : null);
                           setErrorMessage(null);
                           setBulkProgress(null);
@@ -2109,10 +2120,23 @@ const data = await response.json();`}</pre>
                     {bulkFiles.length > 0 && (
                       <div className="space-y-3 text-left max-w-md mx-auto">
                         <p className="text-xs text-slate-300 font-medium">{bulkFiles.length} image(s) selected:</p>
-                        <ul className="max-h-36 overflow-y-auto space-y-1 text-xs text-slate-400 bg-slate-900 rounded-lg p-3 border border-slate-800">
-                          {bulkFiles.map((f, idx) => (
-                            <li key={`${f.name}-${idx}`} className="truncate">
-                              {idx + 1}. {f.name.replace(/\.[^.]+$/u, '').replace(/[-_]+/g, ' ')} ({(f.size / 1024).toFixed(0)} KB)
+                        <BatchInventory rows={datasetData?.rows} />
+                        <ul className="max-h-80 overflow-y-auto space-y-3 text-xs bg-slate-900 rounded-lg p-3 border border-slate-800">
+                          {bulkFiles.map(({ file, name }, idx) => (
+                            <li key={idx} className="flex items-center gap-3">
+                              <BatchThumbnail file={file} />
+                              <label className="min-w-0 flex-1">
+                                <span className="block truncate text-slate-400">{idx + 1}. {file.name}</span>
+                                <input list="batch-inventory" value={name} disabled={isProcessing} required
+                                  placeholder="Select or type a dish name"
+                                  aria-label={`Dish for photo ${idx + 1}`}
+                                  onChange={event => {
+                                    const value = event.target.value;
+                                    setBulkFiles(previous => previous.map((photo, i) => i === idx ? { ...photo, name: value } : photo));
+                                    setErrorMessage(null);
+                                  }}
+                                  className="mt-1 min-h-11 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 text-slate-100" />
+                              </label>
                             </li>
                           ))}
                         </ul>
@@ -2145,7 +2169,8 @@ const data = await response.json();`}</pre>
                           className="w-32 h-32 object-contain rounded-xl shadow-lg border border-slate-700"
                         />
                         <div className="text-xs text-slate-300">
-                          <span className="break-all font-semibold text-emerald-400">{file?.name}</span> (
+                          {dishTitle && <p className="text-sm font-semibold text-emerald-400">{dishTitle}</p>}
+                          <span className="break-all">{file?.name}</span> (
                           {file ? (file.size / 1024).toFixed(1) : 0} KB)
                         </div>
                         <label className="cursor-pointer text-xs text-sky-400 hover:text-sky-300 underline font-medium">
@@ -2560,4 +2585,22 @@ const data = await response.json();`}</pre>
       )}
     </div>
   );
+}
+
+const BatchInventory = React.memo(function BatchInventory({ rows }: { rows?: InventoryTableRow[] }) {
+  return <datalist id="batch-inventory">
+    {rows?.filter(row => row.status === 'missing').map(row => (
+      <option key={row.id} value={row.name}>{row.category}</option>
+    ))}
+  </datalist>;
+});
+
+function BatchThumbnail({ file }: { file: File }) {
+  const [src, setSrc] = useState<string>();
+  useEffect(() => {
+    const url = URL.createObjectURL(file);
+    setSrc(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+  return <img src={src} alt="" loading="lazy" className="h-14 w-14 shrink-0 rounded-lg object-cover" />;
 }

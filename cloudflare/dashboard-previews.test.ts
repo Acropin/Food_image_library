@@ -1,4 +1,5 @@
 import { loadPreview, publicPreviewPath } from '../src/lib/client/gallery-preview';
+import { batchPhotos, resolveBatch, batchForm } from '../src/lib/client/batch-dishes';
 import { inventoryData } from '../src/lib/client/inventory';
 import { hasWatermark } from '../scripts/check-watermark';
 import { photoError, submitPhoto, uploadRights, PhotoSignInRequired } from '../src/lib/client/photo-upload';
@@ -818,6 +819,48 @@ test('GitHub and Google sessions submit photos at the size limit for review and 
     assert.ok(f.objects.has(asset.preview480Key!));
   }
   assert.ok(photoError({ size: 2_200_001, type: 'image/jpeg' } as File));
+});
+
+test('batch assignments keep the inventory dish through multipart upload and owner review', async t => {
+  const f = fixture(t);
+  const bytes = await sharp({ create: { width: 600, height: 600, channels: 3, background: 'orange' } }).jpeg().toBuffer();
+  const file = new File([Uint8Array.from(bytes)], 'file_000000009d7082119f6a4a5611e5cdcd.jpg', { type: 'image/jpeg' });
+  const dish = { name: 'Dal Fry', universalSlug: 'dal-fry', status: 'missing' as const };
+  const batch = batchPhotos([file, file], dish.name);
+  assert.equal(batch[0].name, dish.name);
+  assert.equal(batch[1].name, '');
+  assert.throws(() => resolveBatch(batch, [dish]), /Photo 2/);
+  batch[1].name = 'dal-fry';
+  assert.throws(() => resolveBatch(batch, [dish]), /only one/);
+  batch[1].name = 'Chole';
+  assert.throws(() => resolveBatch(batch, [{ ...dish, status: 'in_review' }]), /in review/);
+  const matched = resolveBatch(batch, [dish]);
+  assert.equal(batchForm(matched[1]).get('dishName'), 'Chole');
+  const form = batchForm(matched[0]);
+  assert.equal(form.get('universalName'), dish.universalSlug);
+  form.set('licenseType', 'CC0');
+  form.set('rightsAttested', 'true');
+  const result = await f.call('/api/images/upload', { method: 'POST', headers: admin, body: form },
+    { ...f.env, IMAGES: testBinding() });
+  assert.equal(result.status, 200);
+  const queue = await f.call('/api/images/review-queue', { headers: admin });
+  const { pending } = await queue.json() as { pending: DashboardAsset[] };
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].dishName, dish.name);
+  assert.equal(pending[0].universalName, dish.universalSlug);
+});
+
+test('legacy export IDs are rejected before processing or storing images', async t => {
+  const f = fixture(t);
+  for (const name of ['file 000000009d7082119f6a4a5611e5cdcd', 'IMG_12345.jpg']) {
+    const form = new FormData();
+    form.set('dishTitle', name);
+    const result = await f.call('/api/images/upload', { method: 'POST', headers: admin, body: form });
+    assert.equal(result.status, 400);
+    assert.match(await result.text(), /filename/);
+  }
+  assert.equal(f.objects.size, 0);
+  assert.equal(f.transforms(), 0);
 });
 
 test('library owner and first-time contributor submit public photos through browser multipart requests', async (t) => {

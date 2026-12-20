@@ -61,6 +61,7 @@ import {
   contributorSessionSecret, createGoogleAuthorization, fetchGoogleContributor,
   getGoogleOAuthConfig, GOOGLE_OAUTH_MAX_AGE, GOOGLE_OAUTH_PATH, readGoogleVerifier,
 } from './src/lib/server/google-oauth.js';
+import { dishNameError } from './src/lib/images/submission-name.js';
 import { toUniversalFoodName } from './src/lib/images/universal-naming.js';
 import {
   initializeRestaurants,
@@ -1045,8 +1046,9 @@ app.post('/api/images/upload', upload.single('image'), async (req, res) => {
       universalName: clientUniversalName,
       canonicalDishId,
     } = req.body;
-    if (typeof dishName !== 'string' || !dishName.trim()) {
-      res.status(400).json({ error: 'Provide the food dish name before processing this image.' });
+    const nameError = dishNameError(dishName);
+    if (nameError) {
+      res.status(400).json({ error: nameError });
       return;
     }
     const universal = resolveFoodName(dishName, clientUniversalName);
@@ -1205,8 +1207,9 @@ app.post('/api/images/process-url', async (req, res) => {
       return;
     }
     const targetName = typeof dishName === 'string' ? dishName.trim() : '';
-    if (!targetName) {
-      res.status(400).json({ error: 'Provide the food dish name before processing this image.' });
+    const nameError = dishNameError(targetName);
+    if (nameError) {
+      res.status(400).json({ error: nameError });
       return;
     }
     const universal = resolveFoodName(targetName, clientUniversalName);
