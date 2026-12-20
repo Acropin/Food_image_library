@@ -80,31 +80,42 @@ export async function menuPhotos(db: D1Database, search: string) {
   }
 }
 
-export async function countContributionsByProfile(
+export async function contributionStats(
   db: D1Database,
-  profiles: Array<{ id: string; login: string; githubId?: string }>
-): Promise<Map<string, number>> {
-  if (!profiles.length) return new Map();
-  // Keep the count in D1 without requiring generated columns or a new migration.
-  // The table is scanned once by SQLite; only the small aggregate is returned
-  // to the Worker instead of deserializing every asset into application memory.
-  const { results } = await db.prepare(`WITH profiles AS (
-    SELECT json_extract(value, '$.id') AS id,
-      json_extract(value, '$.login') AS login,
-      json_extract(value, '$.githubId') AS github_id
-    FROM json_each(?)
+  profiles: Array<{ id: string; login: string; githubId?: string }>,
+  day = new Date().toISOString().slice(0, 10),
+) {
+  const stats = new Map<string, {
+    contributionCount: number; todayCount: number; contributionDay: string; lastSubmissionAt: string | null;
+  }>();
+  if (!profiles.length) return stats;
+  // Group once by stable identity, falling back to login only for legacy GitHub uploads.
+  // A review changes updatedAt, never the day credited for the submission.
+  const { results } = await db.prepare(`WITH uploads AS (
+    SELECT coalesce('id:' || json_extract(data, '$.contributorId'),
+                    'github:' || json_extract(data, '$.contributorGitHub')) AS identity,
+           json_extract(data, '$.createdAt') AS submitted
+    FROM dashboard_assets WHERE deleting = 0
+  ), totals AS (
+    SELECT identity, COUNT(*) AS total, COUNT(CASE WHEN date(submitted) = ? THEN 1 END) AS today,
+           MAX(strftime('%Y-%m-%dT%H:%M:%fZ', submitted)) AS latest
+    FROM uploads WHERE identity IN (SELECT value FROM json_each(?)) GROUP BY identity
   )
-  SELECT profiles.id AS contributor_id, COUNT(dashboard_assets.id) AS contribution_count
-  FROM profiles LEFT JOIN dashboard_assets
-    ON dashboard_assets.deleting = 0
-    AND (
-      json_extract(dashboard_assets.data, '$.contributorId') = profiles.id
-      OR (profiles.github_id IS NOT NULL AND profiles.github_id <> ''
-        AND json_extract(dashboard_assets.data, '$.contributorId') IS NULL
-        AND json_extract(dashboard_assets.data, '$.contributorGitHub') = profiles.login)
-    )
-  GROUP BY profiles.id`).bind(JSON.stringify(profiles)).all<{ contributor_id: string; contribution_count: number }>();
-  return new Map(results.map((row) => [row.contributor_id, Number(row.contribution_count)]));
+  SELECT * FROM totals`).bind(day, JSON.stringify(profiles.flatMap(p =>
+    p.githubId ? ['id:' + p.id, 'github:' + p.login] : ['id:' + p.id]
+  ))).all<{ identity: string; total: number; today: number; latest: string | null }>();
+  const totals = new Map(results.map(row => [row.identity, row]));
+  for (const profile of profiles) {
+    const current = totals.get('id:' + profile.id);
+    const legacy = profile.githubId ? totals.get('github:' + profile.login) : undefined;
+    stats.set(profile.id, {
+      contributionCount: (current?.total ?? 0) + (legacy?.total ?? 0),
+      todayCount: (current?.today ?? 0) + (legacy?.today ?? 0),
+      contributionDay: day,
+      lastSubmissionAt: [current?.latest, legacy?.latest].filter(Boolean).sort().pop() ?? null,
+    });
+  }
+  return stats;
 }
 
 export async function findAsset(db: D1Database, key: string, pathname: string): Promise<DashboardAsset | undefined> {

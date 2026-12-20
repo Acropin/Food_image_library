@@ -34,6 +34,7 @@ import type { InventoryTableRow } from './lib/server/dataset-target-store';
 import { photoError, submitPhoto, uploadRights, PhotoSignInRequired, type ContributionLicense } from './lib/client/photo-upload';
 import { apiFetch } from './lib/client/api';
 import { inventoryData, type DatasetResponse } from './lib/client/inventory';
+import { useUtcDay } from './lib/client/use-utc-day';
 import { DishPrompt } from './components/DishPrompt';
 import { LibraryImage } from './components/LibraryImage';
 import { InventoryExcelTable } from './components/InventoryExcelTable';
@@ -81,6 +82,9 @@ interface SignedInContributor {
   profileUrl: string;
   accessStatus: 'active' | 'blocked';
   contributionCount: number;
+  todayCount?: number;
+  contributionDay?: string;
+  lastSubmissionAt?: string;
 }
 
 interface AuthStatusResponse {
@@ -180,6 +184,7 @@ export default function App() {
   const [githubConfigured, setGithubConfigured] = useState(false);
   const [githubSignInUrl, setGithubSignInUrl] = useState('/api/auth/github');
   const [googleSignInUrl, setGoogleSignInUrl] = useState<string | null>(null);
+  const today = useUtcDay();
   const [contributorDailyLimit, setContributorDailyLimit] = useState(3);
   const [currentContributor, setCurrentContributor] = useState<SignedInContributor | null>(null);
   const [showSignInModal, setShowSignInModal] = useState(false);
@@ -229,6 +234,7 @@ export default function App() {
     uploadRights(isAdmin, currentContributor?.provider, allowPublicUse, licenseType);
 
   useEffect(() => {
+    setLastResult(null);
     setAllowPublicUse(false);
     setRightsAttested(false);
     setLicenseType('');
@@ -494,6 +500,7 @@ export default function App() {
 
   // A CSV/menu row is the single source of dish name and slug.
   const handleSelectForContribution = (row: InventoryTableRow) => {
+    setInputMode('upload');
     setSelectedTargetId(row.id);
     setLastResult(null);
     setErrorMessage(null);
@@ -501,6 +508,7 @@ export default function App() {
   };
 
   const selectImageFile = (selected: File) => {
+    setLastResult(null);
     const error = photoError(selected);
     setErrorMessage(null);
     setSelectionError(error ?? null);
@@ -523,6 +531,7 @@ export default function App() {
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragOver(false);
+    if (isProcessing) return;
     if (e.dataTransfer.files && e.dataTransfer.files[0]) {
       selectImageFile(e.dataTransfer.files[0]);
     }
@@ -534,6 +543,22 @@ export default function App() {
       e.target.value = "";
     }
   };
+
+  // Use the confirmed server timestamp, including for partially successful batches.
+  function recordSubmission(asset: ImageAsset) {
+    if (isAdmin || !asset.createdAt) return;
+    const day = asset.createdAt.slice(0, 10);
+    setCurrentContributor(previous => {
+      if (!previous || previous.id !== currentContributor?.id) return previous;
+      return {
+        ...previous,
+        contributionCount: previous.contributionCount + 1,
+        todayCount: previous.contributionDay === day ? (previous.todayCount ?? 0) + 1 : 1,
+        contributionDay: day,
+        lastSubmissionAt: asset.createdAt,
+      };
+    });
+  }
 
   // Process & Submit Image
   const handleProcessAndSubmit = async (e: React.FormEvent) => {
@@ -597,7 +622,8 @@ export default function App() {
             fd.append('rightsAttested', 'true');
             fd.append('requiredAttribution', requiredAttribution);
             fd.append('allowPublicUse', String(!isPrivateCustomerUpload));
-            await submitPhoto('/api/images/upload', { method: 'POST', body: fd });
+            const uploaded = await submitPhoto('/api/images/upload', { method: 'POST', body: fd });
+            recordSubmission(uploaded.asset);
             saved++;
           } catch (error) {
             if (error instanceof PhotoSignInRequired) {
@@ -614,6 +640,7 @@ export default function App() {
         if (errors.length) setErrorMessage(errors.slice(0, 3).join(' · '));
         if (saved) {
           // Bulk submissions always enter review. The approved list is unchanged.
+          if (!failed.length) setRightsAttested(false);
           void fetchDataset();
           if (isAdmin) void fetchReviewQueue();
         }
@@ -654,7 +681,15 @@ export default function App() {
         });
       }
 
+      recordSubmission(data.asset);
       setLastResult(data);
+      setRightsAttested(false);
+      setSelectedTargetId('');
+      setCustomDishName('');
+      if (inputMode === 'upload') {
+        setFile(null);
+        setFilePreview(null);
+      } else setImageUrl('');
       // Refresh inventory and queue
       void fetchDataset();
       if (data.asset.approvalStatus === 'approved') void fetchCatalog();
@@ -1961,46 +1996,41 @@ const data = await response.json();`}</pre>
         {/* TAB 2: IMAGE PROCESSOR & CONTRIBUTOR DROP ZONE */}
         {activeTab === 'processor' && (
           <div className="max-w-4xl mx-auto space-y-6">
-            <div className="bg-slate-900 border border-slate-800 rounded-xl p-6">
-              <div className="flex items-center justify-between mb-4">
-                <div>
-                  <h2 className="text-base font-semibold text-slate-100 flex items-center gap-2">
-                    <Sparkles className="w-5 h-5 text-sky-400" />
-                    Food Image Processing & Clean Metadata Stamper
+            <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-6">
+              <div className="mb-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="flex items-center gap-2 text-base font-semibold text-slate-100">
+                    <Upload className="h-5 w-5 text-sky-400" /> Submit dish photos
                   </h2>
-                  <p className="text-xs text-slate-400 mt-1">
-                    Stores one untouched source image. WebP, AVIF, JPEG, or PNG sizes are generated from it only when requested, with no crop or upscaling. Common maximum-edge sizes are 128, 480, 960, and 1600 px. Image content and redistribution rights require human review.
+                  {!isAdmin && currentContributor?.todayCount !== undefined && (
+                    <span role="status" className="rounded-full bg-sky-950 px-3 py-1 text-xs font-medium text-sky-200">
+                      Today (UTC) · {currentContributor.contributionDay === today ? currentContributor.todayCount : 0} submitted
+                    </span>
+                  )}
+                </div>
+                <p className="text-sm leading-5 text-slate-300">
+                  {inputMode === 'bulk' ? 'Name each file after its dish. ' : inputMode === 'url' ? 'Paste an image link and enter the dish name. ' : 'Choose a photo and enter the dish name. '}
+                  Confirm your rights and submit for review. We remove camera metadata automatically.
+                </p>
+                <div className="grid grid-cols-3 gap-1 rounded-lg border border-slate-800 bg-slate-950 p-1 text-xs">
+                  {(['upload', 'bulk', 'url'] as const).map(mode => (
+                    <button key={mode} type="button" disabled={isProcessing} aria-pressed={inputMode === mode}
+                      onClick={() => { setInputMode(mode); setLastResult(null); setErrorMessage(null); }}
+                      className={`min-h-11 rounded-md font-medium ${inputMode === mode ? 'bg-sky-950 text-sky-200' : 'text-slate-400 hover:text-white'}`}>
+                      {{ upload: 'One photo', bulk: 'Multiple', url: 'Image URL' }[mode]}
+                    </button>
+                  ))}
+                </div>
+                {inputMode !== 'url' && (
+                  <p className="text-xs leading-5 text-slate-300">
+                    <strong className="text-sky-300">On your phone</strong> · Save photos in Pictures or Gallery.
+                    If a photo is in Downloads, move it to Pictures in your Files app, then select it here.
                   </p>
-                </div>
-                <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800 text-xs">
-                  <button
-                    onClick={() => setInputMode('upload')}
-                    className={`px-3 py-1 rounded-md transition-colors ${
-                      inputMode === 'upload' ? 'bg-slate-800 text-white font-medium' : 'text-slate-400'
-                    }`}
-                  >
-                    Upload / Drop
-                  </button>
-                  <button
-                    onClick={() => setInputMode('bulk')}
-                    className={`px-3 py-1 rounded-md transition-colors ${
-                      inputMode === 'bulk' ? 'bg-slate-800 text-white font-medium' : 'text-slate-400'
-                    }`}
-                  >
-                    Bulk Upload
-                  </button>
-                  <button
-                    onClick={() => setInputMode('url')}
-                    className={`px-3 py-1 rounded-md transition-colors ${
-                      inputMode === 'url' ? 'bg-slate-800 text-white font-medium' : 'text-slate-400'
-                    }`}
-                  >
-                    Image URL
-                  </button>
-                </div>
+                )}
               </div>
 
-              <form onSubmit={handleProcessAndSubmit} className="space-y-5">
+              <form onSubmit={handleProcessAndSubmit}>
+                <fieldset disabled={isProcessing} className="min-w-0 space-y-4">
                 {/* File Drop Zone, Bulk Upload, or URL Input */}
                 {inputMode === 'bulk' ? (
                   <div className="border-2 border-dashed border-slate-800 bg-slate-950 rounded-xl p-6 text-center space-y-4">
@@ -2050,7 +2080,7 @@ const data = await response.json();`}</pre>
                     }}
                     onDragLeave={() => setIsDragOver(false)}
                     onDrop={handleDrop}
-                    className={`border-2 border-dashed rounded-xl p-8 text-center transition-all ${
+                    className={`border-2 border-dashed rounded-xl p-4 sm:p-8 text-center transition-all ${
                       isDragOver
                         ? 'border-sky-400 bg-sky-950/20'
                         : file
@@ -2067,7 +2097,7 @@ const data = await response.json();`}</pre>
                           className="w-32 h-32 object-contain rounded-xl shadow-lg border border-slate-700"
                         />
                         <div className="text-xs text-slate-300">
-                          <span className="font-semibold text-emerald-400">{file?.name}</span> (
+                          <span className="break-all font-semibold text-emerald-400">{file?.name}</span> (
                           {file ? (file.size / 1024).toFixed(1) : 0} KB)
                         </div>
                         <label className="cursor-pointer text-xs text-sky-400 hover:text-sky-300 underline font-medium">
@@ -2077,21 +2107,11 @@ const data = await response.json();`}</pre>
                       </div>
                     ) : (
                       <div className="flex flex-col items-center gap-3">
-                        <div className="w-12 h-12 rounded-full bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-400">
-                          <Upload className="w-6 h-6" />
-                        </div>
-                        <div>
-                          <p className="text-sm font-medium text-slate-200">
-                            Drag and drop food image here, or{' '}
-                            <label className="text-sky-400 hover:text-sky-300 underline cursor-pointer">
-                              browse files
-                              <input type="file" accept="image/*" onChange={handleFileSelect} className="hidden" />
-                            </label>
-                          </p>
-                          <p className="text-xs text-slate-500 mt-1">
-                            Max 2.2 MB per photo. Choose a license and confirm redistribution rights below.
-                          </p>
-                        </div>
+                        <label className="relative inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg bg-sky-600 px-5 text-sm font-semibold text-white focus-within:ring-2">
+                          <Upload className="h-4 w-4" /> Choose photo
+                          <input type="file" accept="image/*" onChange={handleFileSelect} className="absolute inset-0 w-full cursor-pointer opacity-0" />
+                        </label>
+                        <p className="text-xs text-slate-400">Up to 2.2 MB per photo<span className="hidden sm:inline"> · Or drop a file here</span></p>
                       </div>
                     )}
                   </div>
@@ -2104,13 +2124,14 @@ const data = await response.json();`}</pre>
                         type="url"
                         placeholder="HTTPS URL to the image"
                         value={imageUrl}
-                        onChange={(e) => setImageUrl(e.target.value)}
+                        onChange={(e) => { setLastResult(null); setImageUrl(e.target.value); }}
                         className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-9 pr-3 py-2 text-xs text-slate-200 focus:outline-hidden focus:border-sky-500"
                       />
                     </div>
                   </div>
                 )}
 
+                {inputMode !== 'bulk' && <>
                 {/* Dish identity comes from a selected imported menu row or custom dish name. */}
                 <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2119,7 +2140,7 @@ const data = await response.json();`}</pre>
                       {selectedTarget ? (
                         <>
                           <p className="mt-1 truncate text-sm font-semibold text-slate-100">{selectedTarget.name}</p>
-                          <p className="mt-0.5 font-mono text-[11px] text-emerald-400">{selectedTarget.universalSlug}</p>
+                          <p className="mt-0.5 break-all font-mono text-[11px] text-emerald-400">{selectedTarget.universalSlug}</p>
                           <p className="mt-1 text-[11px] text-slate-500">{selectedTarget.category}{selectedTarget.region ? ` · ${selectedTarget.region}` : ''}</p>
                         </>
                       ) : (
@@ -2172,17 +2193,15 @@ const data = await response.json();`}</pre>
                   )}
                 </div>
 
-                {inputMode !== 'bulk' && dishTitle && <DishPrompt key={dishTitle} name={dishTitle} />}
+                {dishTitle && <DishPrompt key={dishTitle} name={dishTitle} />}
+                </>}
 
                 {/* Contributor and rights metadata */}
                 <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
-                  <div className="flex items-center justify-between text-xs font-medium text-slate-300">
-                    <span className="flex items-center gap-1.5 text-slate-200">
-                      <User className="w-4 h-4 text-sky-400" />
-                      Image usage and rights
-                    </span>
-                    <span className="text-[11px] text-slate-400">Reviewed by Acropin before delivery</span>
-                  </div>
+                  <span className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
+                    <User className="w-4 h-4 text-sky-400" />
+                    Image usage and rights
+                  </span>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                     <div>
@@ -2191,7 +2210,7 @@ const data = await response.json();`}</pre>
                         <div className="flex min-h-9 items-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 text-xs text-slate-200">
                           {currentContributor.avatarUrl && <img src={currentContributor.avatarUrl} alt="" className="h-5 w-5 rounded-full" />}
                           {currentContributor.profileUrl
-                            ? <a href={currentContributor.profileUrl} target="_blank" rel="noreferrer" className="text-sky-300 hover:underline">@{currentContributor.login}</a>
+                            ? <a href={currentContributor.profileUrl} target="_blank" rel="noreferrer" className="min-w-0 truncate text-sky-300 hover:underline">@{currentContributor.login}</a>
                             : <span>{currentContributor.name || currentContributor.login}</span>}
                           <span className="ml-auto text-[10px] text-emerald-300">Verified</span>
                         </div>
@@ -2281,7 +2300,7 @@ const data = await response.json();`}</pre>
                   </label>
 
                   {!isAdmin && <p className="border-t border-slate-800/80 pt-3 text-[11px] leading-relaxed text-amber-200/80">
-                    Duplicate photos cannot be submitted. Upload limit per UTC day is {contributorDailyLimit} photos.
+                    Up to {contributorDailyLimit} photos per day. The limit resets at 00:00 UTC. Please submit each photo only once.
                   </p>}
 
                   {/* Submission target choice */}
@@ -2302,7 +2321,7 @@ const data = await response.json();`}</pre>
                 </div>
 
                 {errorMessage && (
-                  <div className="p-3 rounded-lg bg-red-950/60 border border-red-800 text-xs text-red-300 flex items-start gap-2">
+                  <div role="alert" className="break-words p-3 rounded-lg bg-red-950/60 border border-red-800 text-xs text-red-300 flex items-start gap-2">
                     <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
                     <span>{errorMessage}</span>
                   </div>
@@ -2321,40 +2340,36 @@ const data = await response.json();`}</pre>
                       }
                     }}
                     disabled={isProcessing || (inputMode === 'upload' && !file) || (inputMode === 'bulk' && !bulkFiles.length)}
-                    className="px-6 py-2.5 bg-gradient-to-r from-emerald-600 to-sky-600 hover:from-emerald-500 hover:to-sky-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-sky-950/50 flex items-center gap-2 transition-all cursor-pointer disabled:opacity-50"
+                    className="min-h-11 w-full sm:w-auto justify-center px-6 py-2.5 bg-gradient-to-r from-emerald-600 to-sky-600 hover:from-emerald-500 hover:to-sky-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-sky-950/50 flex items-center gap-2 transition-all cursor-pointer disabled:opacity-50"
                   >
                     {isProcessing ? (
                       <>
                         <RefreshCw className="w-4 h-4 animate-spin" />
-                        <span>Processing image and sanitizing metadata…</span>
+                        <span>Submitting…</span>
                       </>
                     ) : (
                       <>
                         <Sparkles className="w-4 h-4" />
-                        <span>{inputMode === 'bulk' ? 'Submit Photos for Review' : submitDirect ? 'Process & Direct Commit' : 'Process & Submit to Review Queue'}</span>
+                        <span>{isAdmin && submitDirect && inputMode !== 'bulk' ? 'Approve and publish' : 'Submit for review'}</span>
                       </>
                     )}
                   </button>
                 </div>
+                </fieldset>
               </form>
             </div>
 
             {/* Last Processing Result Card */}
             {lastResult && (
-              <div className="bg-slate-900 border border-emerald-900/50 rounded-xl p-6 shadow-xl animate-in fade-in duration-200 space-y-4">
-                <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-                  <div className="flex items-center gap-2 text-emerald-400 font-semibold text-sm">
-                    <CheckCircle2 className="w-5 h-5" />
-                    <span>{lastResult.asset.preview480Key
-                      ? 'Optimized WebP master and watermarked preview stored.'
-                      : 'Preview generation is pending for this image.'}</span>
+              <div className="rounded-xl border border-emerald-900/50 bg-slate-900 p-4 sm:p-6 space-y-4">
+                <div role="status" className="flex items-start gap-2 text-sm text-emerald-300">
+                  <CheckCircle2 className="h-5 w-5 shrink-0" />
+                  <div className="min-w-0 break-words">
+                    <strong>{lastResult.asset.dishName} · {lastResult.asset.approvalStatus === 'approved' ? 'Approved' : 'Submitted for review'}</strong>
+                    {lastResult.asset.approvalStatus === 'pending_review' && (
+                      <p className="mt-1 text-xs text-slate-300">Your photo is in the review queue. It will be available after the owner approves it. No need to upload it again.</p>
+                    )}
                   </div>
-                  <span className="text-xs font-mono text-slate-400">
-                    Status:{' '}
-                    <span className={lastResult.asset.approvalStatus === 'approved' ? 'text-emerald-400 font-bold' : 'text-sky-400 font-bold'}>
-                      {lastResult.asset.approvalStatus.toUpperCase()}
-                    </span>
-                  </span>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -2365,45 +2380,14 @@ const data = await response.json();`}</pre>
                       className="w-32 h-32 object-contain rounded-lg shadow"
                     />
                     <div className="mt-2 text-xs font-mono text-slate-400 text-center">
-                      Primary {lastResult.asset.width}×{lastResult.asset.height} WebP preview • {(lastResult.asset.byteSize / 1024).toFixed(1)} KB
+                      {lastResult.asset.width}×{lastResult.asset.height} WebP • {(lastResult.asset.byteSize / 1024).toFixed(1)} KB
                     </div>
                   </div>
 
-                  <div className="md:col-span-2 space-y-2 text-xs">
-                    <div className="bg-slate-950 p-3 rounded-lg border border-slate-800 space-y-1">
-                      <div className="font-semibold text-slate-200">Available sizes · rendered from the stored source when requested:</div>
-                      <div className="text-slate-400 text-[11px] grid grid-cols-2 gap-2 pt-1 font-mono">
-                        <div>• Thumbnail {lastResult.asset.thumbnailWidth ?? 128}×{lastResult.asset.thumbnailHeight ?? 128}</div>
-                        <div>• Menu {lastResult.asset.width}×{lastResult.asset.height}</div>
-                        {lastResult.asset.retinaUrl && <div>• Retina {lastResult.asset.retinaWidth ?? 960}×{lastResult.asset.retinaHeight ?? 960}</div>}
-                        {lastResult.asset.hiResUrl && <div>• High-res {lastResult.asset.hiResWidth ?? 1600}×{lastResult.asset.hiResHeight ?? 1600}</div>}
-                      </div>
-                    </div>
-
-                    <div className="bg-slate-950 p-3 rounded-lg border border-slate-800 flex items-center justify-between">
-                      <span className="text-slate-300">Clean EXIF & Acropin Metadata Tags:</span>
-                      <button
-                        onClick={() => setInspectingAsset(lastResult.asset)}
-                        className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 rounded text-sky-400 text-[11px] font-medium"
-                      >
-                        Inspect Tags
-                      </button>
-                    </div>
-
-                    <div className="flex justify-end gap-2 pt-1">
-                      <button
-                        onClick={() => setViewingVariantsAsset(lastResult.asset)}
-                        className="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white rounded-lg text-xs font-medium"
-                      >
-                        Inspect & Download {lastResult.asset.acropinMetadata?.variantsAvailable?.length ?? 2} Sizes
-                      </button>
-                      <button
-                        onClick={() => setActiveTab('inventory')}
-                        className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs"
-                      >
-                        Return to Excel Table
-                      </button>
-                    </div>
+                  <div className="md:col-span-2 flex flex-wrap items-center gap-2 text-xs">
+                    <button onClick={() => setInspectingAsset(lastResult.asset)} className="min-h-11 rounded-lg bg-slate-800 px-3 text-sky-300">Photo details</button>
+                    <button onClick={() => setViewingVariantsAsset(lastResult.asset)} className="min-h-11 rounded-lg bg-slate-800 px-3 text-sky-300">View photo</button>
+                    <button onClick={() => setActiveTab('inventory')} className="min-h-11 rounded-lg bg-sky-600 px-3 text-white">Back to inventory</button>
                   </div>
                 </div>
               </div>

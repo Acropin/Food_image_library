@@ -14,7 +14,7 @@ import { test, type TestContext } from 'node:test';
 import sharp from 'sharp';
 import { processDashboardImage } from '../src/lib/images/dashboard-preview';
 import { handleDashboardApi, type DashboardEnv } from './dashboard';
-import { assetById, changeAssetStatus, countContributionsByProfile, listAssets, saveAsset, type DashboardAsset } from './dashboard-assets';
+import { assetById, changeAssetStatus, contributionStats, listAssets, saveAsset, type DashboardAsset } from './dashboard-assets';
 import { previewCacheTag, purgePreviewCache, versionPath } from './dashboard-image-cache';
 
 const origin = 'https://food-img.example';
@@ -451,14 +451,16 @@ test('contributor counts use existing JSON identity fields without a schema migr
     sample('legacy-github-asset', { contributorGitHub: 'Rawdyrathaur' }),
     sample('other-asset', { contributorId: 'google_2' }),
   ]);
-  const counts = await countContributionsByProfile(f.db, [
+  const counts = await contributionStats(f.db, [
     { id: 'github_1', login: 'Rawdyrathaur', githubId: '116822525' },
     { id: 'google_2', login: 'manish.rathaur.dev' },
     { id: 'google_3', login: 'other' },
-  ]);
-  assert.equal(counts.get('github_1'), 2);
-  assert.equal(counts.get('google_2'), 1);
-  assert.equal(counts.get('google_3'), 0);
+  ], '2025-01-01');
+  assert.equal(counts.get('github_1')?.todayCount, 2);
+  assert.equal(counts.get('google_3')?.lastSubmissionAt, null);
+  assert.equal(counts.get('github_1')?.contributionCount, 2);
+  assert.equal(counts.get('google_2')?.contributionCount, 1);
+  assert.equal(counts.get('google_3')?.contributionCount, 0);
 });
 
 test('legacy migration retains duplicate IDs and keys, and concurrent review decisions persist', async (t) => {
@@ -1731,4 +1733,30 @@ test('private and pending photos retain authenticated paths and cannot enter the
     assert.equal((await f.call(versionPath(item))).status, 403);
   }
   assert.equal(f.entries.size, 0);
+});
+
+test('daily submissions and latest-first accounts use UTC creation time, independent of approval and login', async t => {
+  const day = new Date().toISOString().slice(0, 10);
+  const first = { id: 'github_321', login: 'first', githubId: '321', accessStatus: 'active' };
+  const second = { id: 'github_432', login: 'second', githubId: '432', accessStatus: 'active' };
+  const f = fixture(t, [
+    sample('legacy', { contributorGitHub: first.login, createdAt: '2020-01-01T23:59:59Z', updatedAt: day + 'T13:00:00Z' }),
+    sample('pending', { contributorId: second.id, createdAt: day + 'T00:00:00Z', approvalStatus: 'pending_review' }),
+    sample('later', { contributorId: second.id, createdAt: day + 'T00:00:01Z' }),
+  ]);
+  await f.db.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?')
+    .bind(JSON.stringify([ownerProfile, first, second]), 'app-data/contributors.json').run();
+  const res = await f.call('/api/admin/contributors', { headers: admin });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('Cache-Control'), 'private, no-store');
+  const { contributors } = await res.json() as { contributors: Array<{id:string; todayCount:number; contributionCount:number}> };
+  assert.deepEqual(contributors.map(c => [c.id, c.todayCount, c.contributionCount]), [[second.id, 2, 2], [first.id, 0, 1]]);
+  const auth = await f.call('/api/auth/status', { headers: sessionHeader(second.id) });
+  const { contributor } = await auth.json() as { contributor: {todayCount:number;lastSubmissionAt:string} };
+  assert.equal(contributor.todayCount, 2);
+  assert.equal(contributor.lastSubmissionAt, day + 'T00:00:01.000Z');
+  const reset = await contributionStats(f.db, [second], '2099-01-01');
+  assert.equal(reset.get(second.id)?.todayCount, 0);
+  assert.equal(reset.get(second.id)?.contributionCount, 2);
+  assert.equal((await f.call('/api/admin/contributors', { headers: sessionHeader(second.id) })).status, 403);
 });
