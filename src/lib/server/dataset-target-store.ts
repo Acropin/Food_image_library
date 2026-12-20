@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { dishPrompt } from '../images/dish-prompt.js';
 import { getAppDataFile } from '../storage/data-directory.js';
 import { isBlobStorageConfigured, readPersistentJson, writePersistentJson } from '../storage/persistent-json.js';
 import { toUniversalFoodName } from '../images/universal-naming.js';
@@ -375,7 +376,7 @@ export function computeDatasetStatus(
     const matchedPending = pendingMap.get(target.universalSlug.toLowerCase());
 
     // Prompt specifically crafted for contributors using ChatGPT / AI models
-    const aiPrompt = `Award-winning commercial cuisine and product photograph of ${target.name}, professional studio lighting, shallow depth of field, 8k resolution, crisp detail, gourmet restaurant menu presentation, clean minimalist background, photorealistic style, no text, no watermark.`;
+    const aiPrompt = dishPrompt(target.name, target.dietary);
 
     if (matchedApproved) {
       categoryStats[cat].completed++;
@@ -480,7 +481,7 @@ export function computeDatasetStatus(
         variantsAvailable: variants,
         fileSizeKb: Math.round((asset.byteSize || 0) / 1024),
         metadataTags: asset.acropinMetadata,
-        recommendedAiPrompt: `Commercial food photography of ${asset.dishName}`,
+        recommendedAiPrompt: dishPrompt(asset.dishName),
       });
     }
   }
