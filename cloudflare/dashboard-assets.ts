@@ -40,7 +40,7 @@ export async function listAssetsByStatus(db: D1Database, status: AssetApprovalSt
   }
 }
 
-export async function menuPhotos(db: D1Database, search: string) {
+export async function menuPhotos(db: D1Database, search: string, assetId = '') {
   // SQLite lower() is ASCII only. Preserve the full Unicode search semantics
   // below when the query includes non-ASCII letters.
   const simple = /^[\x00-\x7f]*$/.test(search);
@@ -52,12 +52,13 @@ export async function menuPhotos(db: D1Database, search: string) {
       sha256 AS sha256Hash, json_extract(data, '$.preview480Key') AS preview480Key,
       updated_at AS updatedAt, json_extract(data, '$.publicPreviewVersion') AS publicPreviewVersion
       FROM dashboard_assets WHERE deleting = 0 AND status = 'approved'
+        ${assetId ? 'AND id = ?' : ''}
         AND coalesce(visibility, 'public') = 'public'
         AND json_extract(data, '$.licenseType') IN ('CC0', 'CC0-1.0')
         AND coalesce(trim(json_extract(data, '$.requiredAttribution')), '') = ''
         AND (? = '' OR instr(lower(json_extract(data, '$.dishName')), ?) > 0 OR instr(lower(universal_name), ?) > 0)
       ORDER BY updated_at DESC, id LIMIT ?`)
-      .bind(simple ? search : '', search, search, search && simple ? 20 : -1)
+      .bind(...(assetId ? [assetId] : []), simple ? search : '', search, search, search && simple ? 20 : -1)
       .all<{
         id: string; dishName: string; universalName: string; publicUrl: string;
         approvalStatus: string; visibility: string; licenseType: string; sha256Hash: string;
@@ -67,7 +68,7 @@ export async function menuPhotos(db: D1Database, search: string) {
       row.universalName?.toLowerCase().includes(search)).slice(0, 20);
   } catch (error) {
     if (!missingTable(error)) throw error;
-    const matches = (await oldCatalog(db)).filter((asset) => asset.approvalStatus === 'approved' &&
+    const matches = (await oldCatalog(db)).filter((asset) => (!assetId || asset.id === assetId) && asset.approvalStatus === 'approved' &&
       (asset.visibility ?? 'public') === 'public' && ['CC0', 'CC0-1.0'].includes(asset.licenseType) &&
       !asset.requiredAttribution?.trim() && (!search || asset.dishName?.toLowerCase().includes(search) ||
         asset.universalName?.toLowerCase().includes(search)));
