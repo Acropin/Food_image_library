@@ -42,8 +42,8 @@ const githubOwnerProfile = {
   login: OWNER_GITHUB_LOGIN,
   email: undefined,
 };
-function sessionHeader(id: string, secret = OWNER_SESSION_SECRET) {
-  const payload = Buffer.from(JSON.stringify({ id, exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url');
+function sessionHeader(id: string, secret = OWNER_SESSION_SECRET, ownerVerified = id === ownerProfile.id || id === githubOwnerProfile.id) {
+  const payload = Buffer.from(JSON.stringify({ id, ownerVerified, exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url');
   const signature = createHmac('sha256', secret).update(payload).digest('base64url');
   return { Cookie: `acropin_github_session=${payload}.${signature}` };
 }
@@ -274,8 +274,32 @@ test('Google SaaS customers are isolated from contributor-only routes', async (t
   assert.equal(contributorWrite.status, 200);
 });
 
+test('switching OAuth accounts expires both the previous session and restaurant identity', async (t) => {
+  const f = fixture(t);
+  for (const provider of ['github', 'google']) {
+    const response = await f.call('/api/auth/' + provider, { headers: admin }, {
+      ...f.env, GITHUB_OAUTH_CLIENT_ID: 'fixture', GITHUB_OAUTH_CLIENT_SECRET: 'fixture',
+      GOOGLE_OAUTH_CLIENT_ID: 'fixture', GOOGLE_OAUTH_CLIENT_SECRET: 'fixture',
+    });
+    assert.equal(response.status, 302);
+    const cookies = response.headers.get('set-cookie') || '';
+    assert.match(cookies, /acropin_github_session=; Path=\/; Max-Age=0/);
+    assert.match(cookies, /owner_subject=; Path=\/api\/owner\/photos; Max-Age=0/);
+  }
+});
+
 test('only the designated GitHub username and verified Google email receive owner privileges', async (t) => {
   const f = fixture(t);
+
+  for (const profile of [ownerProfile, githubOwnerProfile]) {
+    const headers = sessionHeader(profile.id, OWNER_SESSION_SECRET, false);
+    const status = await f.call('/api/auth/status', { headers });
+    assert.equal((await status.json() as { administrator: boolean }).administrator, false);
+    assert.equal((await f.call('/api/images/review-queue', { headers })).status, 403);
+    assert.equal((await f.call('/api/images/review-queue/photo/decision', {
+      method: 'POST', headers, body: JSON.stringify({ decision: 'approve' }),
+    })).status, 403);
+  }
 
   const googleOwnerStatus = await f.call('/api/auth/status', { headers: sessionHeader(ownerProfile.id) });
   assert.equal(googleOwnerStatus.status, 200);
@@ -289,8 +313,9 @@ test('only the designated GitHub username and verified Google email receive owne
   await f.db.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?')
     .bind(JSON.stringify([{ ...ownerProfile, accessStatus: 'blocked' }, githubOwnerProfile]), 'app-data/contributors.json').run();
   const blockedOwnerStatus = await f.call('/api/auth/status', { headers: sessionHeader(ownerProfile.id) });
-  assert.equal((await blockedOwnerStatus.json() as { administrator: boolean }).administrator, true,
-    'the allowlisted Google owner cannot lose owner access through contributor block status');
+  assert.equal((await blockedOwnerStatus.json() as { administrator: boolean }).administrator, false,
+    'blocking an owner must immediately suspend access');
+  assert.equal((await f.call('/api/images/review-queue', { headers: admin })).status, 403);
 
   const untrustedProfiles = [
     { ...ownerProfile, id: 'google_other', email: 'other@example.com', login: 'other' },
@@ -308,7 +333,7 @@ test('only the designated GitHub username and verified Google email receive owne
     .bind(JSON.stringify(untrustedProfiles), 'app-data/contributors.json').run();
 
   for (const profile of untrustedProfiles) {
-    const status = await f.call('/api/auth/status', { headers: sessionHeader(profile.id) });
+    const status = await f.call('/api/auth/status', { headers: sessionHeader(profile.id, OWNER_SESSION_SECRET, true) });
     assert.equal((await status.json() as { administrator: boolean }).administrator, false);
     const queue = await f.call('/api/images/review-queue', { headers: sessionHeader(profile.id) });
     assert.equal(queue.status, 403);
