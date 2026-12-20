@@ -34,6 +34,8 @@ import type { InventoryTableRow } from './lib/server/dataset-target-store';
 import { photoError, submitPhoto, uploadRights, PhotoSignInRequired, type ContributionLicense } from './lib/client/photo-upload';
 import { apiFetch } from './lib/client/api';
 import { inventoryData, type DatasetResponse } from './lib/client/inventory';
+import { DishPrompt } from './components/DishPrompt';
+import { dishPrompt } from './lib/images/dish-prompt';
 import { LibraryImage } from './components/LibraryImage';
 import { InventoryExcelTable } from './components/InventoryExcelTable';
 import { ReviewQueueView } from './components/ReviewQueueView';
@@ -223,6 +225,7 @@ export default function App() {
   const lastDatasetFocusRefresh = useRef(0);
   const selectedTarget = (datasetData?.rows ?? []).find((row) => row.id === selectedTargetId);
   const dishTitle = selectedTarget?.name ?? customDishName.trim();
+  const promptText = dishPrompt(dishTitle, selectedTarget?.dietary);
   const universalSlug = selectedTarget?.universalSlug ?? (dishTitle ? dishTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') : '');
   const { customer: customerUpload, privatePhoto: isPrivateCustomerUpload, license: effectiveContributionLicense } =
     uploadRights(isAdmin, currentContributor?.provider, allowPublicUse, licenseType);
@@ -2110,15 +2113,6 @@ const data = await response.json();`}</pre>
                   </div>
                 )}
 
-                {selectedTarget && (
-                  <div className="rounded-xl border border-sky-900/70 bg-sky-950/30 px-4 py-3">
-                    <p className="text-[11px] font-semibold uppercase tracking-wide text-sky-300">Suggested image-generation prompt</p>
-                    <p className="mt-1 break-words text-xs leading-relaxed text-slate-200">
-                      {`Award-winning commercial cuisine and product photograph of ${selectedTarget.name}${selectedTarget.dietary !== 'unknown' ? ` (${selectedTarget.dietary})` : ''}, professional studio lighting, shallow depth of field, 8k resolution, crisp detail, gourmet restaurant menu presentation, clean minimalist background, photorealistic style, no text, no watermark.`}
-                    </p>
-                  </div>
-                )}
-
                 {/* Dish identity comes from a selected imported menu row or custom dish name. */}
                 <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2179,6 +2173,8 @@ const data = await response.json();`}</pre>
                     </div>
                   )}
                 </div>
+
+                {inputMode !== 'bulk' && promptText && <DishPrompt key={promptText} prompt={promptText} />}
 
                 {/* Contributor and rights metadata */}
                 <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
