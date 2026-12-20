@@ -28,6 +28,7 @@ import { CANONICAL_DISHES } from '../src/lib/catalog/canonical-dishes';
 import { matchCanonicalDish } from '../src/lib/catalog/matcher';
 import { menuImageQuality } from '../src/lib/images/delivery-policy';
 import { previewWatermark, previewWatermarkWidth } from '../src/lib/images/preview-watermark';
+import { dishNameError } from '../src/lib/images/submission-name';
 import { toUniversalFoodName } from '../src/lib/images/universal-naming';
 import { parseDatasetTargetImport } from '../src/lib/import/dataset-target-import';
 import { buildMonthlyContributorLeaderboard } from '../src/lib/server/contributor-rewards';
@@ -1237,8 +1238,10 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         if (!(error instanceof TypeError || error instanceof SyntaxError)) throw error;
         return json({ error: remote ? 'Invalid image URL submission.' : 'Could not read the upload. Select your photo again.' }, 400);
       }
-      const dishTitle = String(body.dishTitle || body.dishName || '').trim();
-      if (!dishTitle) return json({ error: 'Dish name is required.' }, 400);
+      const submittedName = body.dishName ?? body.dishTitle;
+      const nameError = dishNameError(submittedName);
+      if (nameError) return json({ error: nameError }, 400);
+      const dishTitle = String(submittedName).trim();
       const rawUrl = String(body.imageUrl || '').trim();
       const file = body.image;
       if (!remote && file instanceof File && file.size > PHOTO_LIMIT_BYTES) return json({ error: PHOTO_LIMIT_MESSAGE }, 413);
