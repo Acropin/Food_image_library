@@ -280,6 +280,7 @@ export default function App() {
   const [isDragOver, setIsDragOver] = useState(false);
 
   const authRevision = useRef(0);
+  const activeIdentity = useRef<string | null>(null);
   const refreshAuthStatus = useCallback(async (): Promise<AuthStatusResponse> => {
     const revision = ++authRevision.current;
     let status: AuthStatusResponse;
@@ -298,6 +299,19 @@ export default function App() {
       throw error;
     }
     if (revision !== authRevision.current) throw new Error('Session changed.');
+    // An OAuth cookie is shared between tabs. Discard the entire old account's
+    // in-memory state, including pending responses, before displaying another.
+    const identity = status.contributor?.accessStatus === 'active'
+      ? JSON.stringify([status.contributor.id, status.administrator]) : null;
+    if (activeIdentity.current && activeIdentity.current !== identity) {
+      setIsAdmin(false);
+      setCurrentContributor(null);
+      setAccessState('checking');
+      setActiveTab('assets');
+      window.location.reload();
+      throw new Error('Account changed.');
+    }
+    activeIdentity.current = identity;
     setGithubConfigured(Boolean(status.githubConfigured));
     setGithubSignInUrl(status.githubSignInUrl || '/api/auth/github');
     setGoogleSignInUrl(status.googleSignInUrl || null);
@@ -807,6 +821,7 @@ export default function App() {
       const response = await apiFetch('/api/auth/logout', { method: 'POST', cache: 'no-store' });
       if (!response.ok) throw new Error('Sign-out failed.');
       ++authRevision.current;
+      activeIdentity.current = null;
       setCurrentContributor(null);
       setIsAdmin(false);
       setBillingInfo(null);
@@ -2419,7 +2434,7 @@ const data = await response.json();`}</pre>
         )}
 
         {/* TAB 3: ORGANIZER REVIEW QUEUE */}
-        {activeTab === 'queue' && (
+        {isAdmin && activeTab === 'queue' && (
           <ReviewQueueView
             pendingAssets={pendingAssets}
             isLoading={isLoadingQueue}
