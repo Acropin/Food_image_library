@@ -31,5 +31,6 @@ export function batchForm(photo: ReturnType<typeof resolveBatch>[number]) {
   form.append('image', photo.file);
   form.append('dishName', photo.name);
   if (photo.slug) form.append('universalName', photo.slug);
+  else form.append('proposeDish', 'true');
   return form;
 }
