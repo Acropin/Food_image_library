@@ -3,6 +3,7 @@ import { fullDishPrompt } from '../lib/images/dish-prompt';
 import { Check, Copy } from 'lucide-react';
 
 export function DishPrompt({ name }: { name: string }) {
+  const prompt = fullDishPrompt(name);
   const text = useRef<HTMLTextAreaElement>(null);
   const [status, setStatus] = useState<'ready' | 'copied' | 'manual'>('ready');
 
@@ -23,7 +24,7 @@ export function DishPrompt({ name }: { name: string }) {
       return;
     }
     try {
-      await navigator.clipboard.writeText(fullDishPrompt(name));
+      await navigator.clipboard.writeText(prompt);
       setStatus('copied');
     } catch {
       setStatus('manual');
@@ -42,10 +43,10 @@ export function DishPrompt({ name }: { name: string }) {
       </div>
       <div className="relative text-xs leading-relaxed text-slate-200">
         <p aria-hidden={status === 'manual'} className={`line-clamp-3 break-words sm:line-clamp-2 lg:line-clamp-1 ${status === 'manual' ? 'invisible' : ''}`}>
-          {name} · 960 × 960 px · Create an ultra-realistic restaurant menu photo with the whole dish centred in soft daylight…
+          {prompt}
         </p>
         {status === 'manual' && (
-          <textarea ref={text} readOnly value={fullDishPrompt(name)} aria-label="Full ChatGPT prompt"
+          <textarea ref={text} readOnly value={prompt} aria-label="Full ChatGPT prompt"
             className="absolute inset-0 h-full w-full resize-none bg-slate-950" />
         )}
       </div>
