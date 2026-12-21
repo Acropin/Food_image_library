@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import type { ImageAsset, MlInspectionResult } from './lib/images/types';
 import type { InventoryTableRow } from './lib/server/dataset-target-store';
+import { inventoryKey } from './lib/images/inventory-match';
 import { batchForm, batchPhotos, resolveBatch, type BatchPhoto } from './lib/client/batch-dishes';
 import { dishNameError } from './lib/images/submission-name';
 import { photoError, submitPhoto, uploadRights, PhotoSignInRequired, type ContributionLicense } from './lib/client/photo-upload';
@@ -271,7 +272,16 @@ export default function App() {
   const [isLoadingQueue, setIsLoadingQueue] = useState<boolean>(false);
 
   // Catalog Assets
-  const [catalog, setCatalog] = useState<ImageAsset[]>([]);
+  const [visitorCatalog, setCatalog] = useState<ImageAsset[]>([]);
+  // Signed-in users already receive the matching photos with inventory.
+  const catalog = React.useMemo(() => {
+    if (accessState !== 'authenticated') return visitorCatalog;
+    const unique = new Map<string, ImageAsset>();
+    for (const { status, asset } of datasetData?.rows ?? []) {
+      if (status === 'available' && asset && asset.visibility !== 'private') unique.set(asset.id, asset);
+    }
+    return [...unique.values()].sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  }, [accessState, datasetData, visitorCatalog]);
   const [assetSearch, setAssetSearch] = useState<string>('');
 
   // Modals state
@@ -478,10 +488,10 @@ export default function App() {
     };
   }, [accessState, currentContributor?.id, fetchDataset]);
 
-  // No periodic polling: refresh only when the user returns to the inventory.
+  // Inventory and gallery share a single refresh when the user returns.
   // Focus + visibility can fire together, so throttle them into one request.
   useEffect(() => {
-    if (accessState !== 'authenticated' || activeTab !== 'inventory') return;
+    if (accessState !== 'authenticated' || (activeTab !== 'inventory' && activeTab !== 'assets')) return;
 
     const refreshWhenVisible = () => {
       if (document.visibilityState !== 'visible') return;
@@ -518,7 +528,7 @@ export default function App() {
   // Load Approved Catalog
   const fetchCatalog = useCallback(async () => {
     try {
-      const res = await apiFetch('/api/images/catalog?status=approved');
+      const res = await apiFetch('/api/images/catalog?status=approved&view=gallery');
       if (res.ok) {
         const data = await res.json();
         setCatalog(data.assets || []);
@@ -530,11 +540,11 @@ export default function App() {
 
   useEffect(() => {
     if (accessState === 'checking' || accessState === 'unavailable') return;
-    fetchCatalog();
     if (accessState === 'authenticated') {
       if (isAdmin) fetchReviewQueue();
       else setPendingAssets([]);
     } else {
+      void fetchCatalog();
       setDatasetData(null);
       setPendingAssets([]);
     }
@@ -621,6 +631,16 @@ export default function App() {
       setErrorMessage('This dish is no longer missing a photo. Choose another dish from inventory.');
       return;
     }
+    if (inputMode !== 'bulk' && !selectedTarget && dishTitle) {
+      const key = inventoryKey(dishTitle);
+      const existing = datasetData?.rows.find(r => inventoryKey(r.name) === key || inventoryKey(r.universalSlug) === key);
+      if (existing) {
+        setErrorMessage(existing.status === 'missing'
+          ? 'This dish is already in inventory. Select it from the food list.'
+          : 'This dish already has a photo or is in review.');
+        return;
+      }
+    }
     if (inputMode === 'upload' && !file) {
       setErrorMessage('Please drop or select an image file.');
       return;
@@ -697,6 +717,7 @@ export default function App() {
         const formData = new FormData();
         formData.append('image', file);
         formData.append('dishName', dishTitle);
+        if (!selectedTarget) formData.append('proposeDish', 'true');
         formData.append('universalName', universalSlug);
         formData.append('contributorGitHub', contributorGitHub);
         if (isAdmin && submitDirect) formData.append('submitDirect', 'true');
@@ -716,6 +737,7 @@ export default function App() {
           body: JSON.stringify({
             imageUrl,
             dishName: dishTitle,
+            proposeDish: !selectedTarget,
             universalName: universalSlug,
             contributorGitHub,
             submitDirect: isAdmin && submitDirect,
@@ -738,8 +760,7 @@ export default function App() {
       } else setImageUrl('');
       // Refresh inventory and queue
       void fetchDataset();
-      if (data.asset.approvalStatus === 'approved') void fetchCatalog();
-      else if (isAdmin) void fetchReviewQueue();
+      if (isAdmin && data.asset.approvalStatus !== 'approved') void fetchReviewQueue();
     } catch (err: unknown) {
       if (err instanceof PhotoSignInRequired) {
         setAccessState('required');
@@ -764,21 +785,6 @@ export default function App() {
       throw new Error(payload?.error || `Review action failed (HTTP ${res.status}). Refresh the queue and try again.`);
     }
     setPendingAssets((current) => current.filter((asset) => asset.id !== id));
-    if (decision === 'approve' && payload?.asset) {
-      const approved = payload.asset;
-      setDatasetData((data) => data && inventoryData({
-        rows: data.rows.map((row) => row.asset?.id === approved.id
-          ? { ...row, asset: approved, status: 'available' as const } : row),
-      }));
-      const slug = approved.universalName?.trim().toLowerCase();
-      setCatalog((current) => [
-        approved,
-        ...current.filter((asset) =>
-          asset.id !== approved.id &&
-          (!slug || asset.universalName?.trim().toLowerCase() !== slug)
-        ),
-      ]);
-    }
     // Refresh dataset summaries without delaying the review action.
     void fetchDataset();
   };
@@ -2120,6 +2126,7 @@ const data = await response.json();`}</pre>
                     {bulkFiles.length > 0 && (
                       <div className="space-y-3 text-left max-w-md mx-auto">
                         <p className="text-xs text-slate-300 font-medium">{bulkFiles.length} image(s) selected:</p>
+                        <p className="text-xs text-slate-400">Type a new dish name to add it to inventory after approval.</p>
                         <BatchInventory rows={datasetData?.rows} />
                         <ul className="max-h-80 overflow-y-auto space-y-3 text-xs bg-slate-900 rounded-lg p-3 border border-slate-800">
                           {bulkFiles.map(({ file, name }, idx) => (
@@ -2220,6 +2227,19 @@ const data = await response.json();`}</pre>
                         <p className="mt-1 text-xs text-slate-400">Choose a dish from the food list below or enter a dish name.</p>
                       )}
                     </div>
+                    {selectedTarget && (
+                      <button type="button" disabled={isProcessing}
+                        className="min-h-10 rounded-lg bg-emerald-900/40 px-3 text-xs font-semibold text-emerald-300"
+                        onClick={() => {
+                          setSelectedTargetId('');
+                          setCustomDishName('');
+                          setLastResult(null);
+                          setErrorMessage(null);
+                          requestAnimationFrame(() => document.getElementById('new-dish-name')?.focus());
+                        }}>
+                        + Add new dish
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setActiveTab('inventory')}
@@ -2235,6 +2255,8 @@ const data = await response.json();`}</pre>
                       <select
                         value={selectedTargetId}
                         onChange={(e) => {
+                          setLastResult(null);
+                          setErrorMessage(null);
                           setSelectedTargetId(e.target.value);
                           if (e.target.value) setCustomDishName('');
                         }}
@@ -2254,14 +2276,15 @@ const data = await response.json();`}</pre>
 
                   {!selectedTarget && (
                     <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">Or enter dish name directly</label>
-                      <input
+                      <label htmlFor="new-dish-name" className="block text-xs font-semibold text-emerald-300 mb-1">Missing from inventory? Add a new dish</label>
+                      <input id="new-dish-name" aria-describedby="new-dish-help"
                         type="text"
                         placeholder="e.g., Paneer Butter Masala, Masala Dosa..."
                         value={customDishName}
-                        onChange={(e) => setCustomDishName(e.target.value)}
+                        onChange={(e) => { setErrorMessage(null); setLastResult(null); setCustomDishName(e.target.value); }}
                         className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-hidden focus:border-sky-500"
                       />
+                      <p id="new-dish-help" className="mt-1.5 text-xs text-slate-400">Submit the name with your photo. Once the owner approves it, the dish appears in inventory and the gallery.</p>
                     </div>
                   )}
                 </div>

@@ -90,7 +90,11 @@ function fixture(t: TestContext, seed: DashboardAsset[] = []) {
         return (column ? row?.[column] : row ?? null) as T;
       },
       async all() { usage.statements++; return { results: statement.all(...args) }; },
-      async run() { usage.statements++; return { meta: statement.run(...args) }; },
+      async run() {
+        usage.statements++;
+        if (statement.columns().length) return { results: statement.all(...args) };
+        return { meta: statement.run(...args) };
+      },
       bind,
     });
     return bind();
@@ -836,6 +840,8 @@ test('batch assignments keep the inventory dish through multipart upload and own
   assert.throws(() => resolveBatch(batch, [{ ...dish, status: 'in_review' }]), /in review/);
   const matched = resolveBatch(batch, [dish]);
   assert.equal(batchForm(matched[1]).get('dishName'), 'Chole');
+  assert.equal(batchForm(matched[1]).get('proposeDish'), 'true');
+  assert.equal(batchForm(matched[0]).has('proposeDish'), false);
   const form = batchForm(matched[0]);
   assert.equal(form.get('universalName'), dish.universalSlug);
   form.set('licenseType', 'CC0');
@@ -878,6 +884,7 @@ test('library owner and first-time contributor submit public photos through brow
     const form = new FormData();
     form.set('image', new File([Uint8Array.from(bytes)], 'पनीर.jpg', { type: 'image/jpeg' }));
     form.set('dishName', index ? 'Dal Fry' : 'Chole');
+    form.set('proposeDish', 'true');
     form.set('licenseType', rights.license);
     form.set('allowPublicUse', String(!rights.privatePhoto));
     form.set('rightsAttested', 'true');
@@ -899,6 +906,7 @@ test('library owner and first-time contributor submit public photos through brow
     assert.equal(calls, 1);
     assert.equal(result.asset.visibility, 'public');
     assert.equal(result.asset.approvalStatus, 'pending_review');
+    assert.equal(result.asset.proposeDish, true);
     if (index) assert.equal(result.asset.contributorId, contributor.id);
   }
   assert.equal(f.objects.size, 4);
@@ -1802,23 +1810,33 @@ test('approved gallery photos appear once in contributor inventory after review'
     return inventoryData(await res.json() as Parameters<typeof inventoryData>[0]);
   };
   const before = await inventory();
-  assert.deepEqual(before.rows.map(r => r.status), ['in_review', 'missing', 'available']);
+  assert.deepEqual(before.rows.map(r => r.status), ['in_review', 'missing']);
   assert.equal(before.pendingCount, 1);
   assert.equal(before.rows[1].asset, undefined);
-  assert.equal(before.rows[2].id, 'catalog:chole');
+  const gallery = async () => {
+    const response = await f.call('/api/images/catalog?status=approved&view=gallery');
+    assert.equal(response.status, 200);
+    return (await response.json() as { assets: DashboardAsset[] }).assets.map(a => a.id);
+  };
+  assert.deepEqual(await gallery(), []);
   const decision = await f.call('/api/images/review-queue/momos/decision', {
     method: 'POST', headers: { ...admin, 'Content-Type': 'application/json' },
     body: JSON.stringify({ decision: 'approve' }),
   });
   assert.equal(decision.status, 200);
   const after = await inventory();
-  assert.deepEqual(after.rows.map(r => r.status), ['available', 'missing', 'available']);
+  assert.deepEqual(after.rows.map(r => r.status), ['available', 'missing']);
   assert.equal(after.rows[0].asset?.id, 'momos');
   assert.equal(after.rows[0].fileSizeKb, 32);
-  assert.equal(after.completedCount, 2);
+  assert.equal(after.completedCount, 1);
   assert.equal(after.pendingCount, 0);
   assert.equal(after.missingCount, 1);
   assert.deepEqual(inventoryData(after), after);
+  assert.deepEqual(await gallery(), ['momos']);
+  assert.equal((await f.call('/api/dataset/targets/one', { method: 'DELETE', headers: admin })).status, 200);
+  assert.deepEqual(await gallery(), []);
+  assert.equal((await inventory()).rows.length, 1);
+  assert.equal((await assetById(f.db, 'momos'))?.approvalStatus, 'approved');
 });
 
 test('grid and modal share one anonymous request and cached preview without database or storage rereads', async t => {
@@ -1969,4 +1987,48 @@ test('owner portal proxy binds the authenticated subject and rejects cross-origi
   assert.equal((await portalProxy(post('https://other.example'), env, 'verified')).status, 403);
   assert.equal((await portalProxy(post(new URL(url).origin), env, 'verified')).status, 200);
   assert.equal(calls, 1);
+});
+
+test('only approved public dish proposals create persistent inventory targets', async t => {
+  const f = fixture(t, ['new', 'duplicate', 'private', 'rejected'].map(id => sample(id, {
+    dishName: ['duplicate', 'new'].includes(id) ? 'Dal Fry' : id,
+    universalName: id === 'duplicate' ? 'Dal_Fry' : id === 'new' ? 'dal-fry' : id,
+    approvalStatus: 'pending_review', proposeDish: true, visibility: id === 'private' ? 'private' : 'public',
+  })));
+  const rows = async () => (await (await f.call('/api/dataset/targets', { headers: admin })).json() as
+    { rows: { name: string; status: string }[] }).rows;
+  assert.deepEqual(await rows(), []);
+  for (const id of ['private', 'rejected', 'new', 'duplicate']) {
+    const decision = id === 'rejected' ? 'reject' : 'approve';
+    const response = await f.call('/api/images/review-queue/' + id + '/decision', {
+      method: 'POST', headers: { ...admin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision, rejectionReason: 'Wrong dish' }),
+    });
+    assert.equal(response.status, 200);
+    if (id === 'private' || id === 'rejected') assert.deepEqual(await rows(), []);
+  }
+  assert.deepEqual((await rows()).map(r => r.name), ['Dal Fry']);
+  for (const id of ['new', 'duplicate']) await changeAssetStatus(f.db, id, 'revoked');
+  assert.deepEqual((await rows()).map(r => r.status), ['missing']);
+});
+
+test('direct approval creates inventory atomically and duplicate uploads cannot add unrelated dishes', async t => {
+  const f = fixture(t);
+  const asset = sample('direct', { dishName: 'Dal Fry', universalName: 'dal-fry', proposeDish: true });
+  assert.equal(await saveAsset(f.db, asset), true);
+  assert.equal(await saveAsset(f.db, { ...asset, id: 'dup', dishName: 'Other', universalName: 'other' }), false);
+  const inventory = await f.call('/api/dataset/targets', { headers: admin });
+  assert.equal((await inventory.json() as { total: number }).total, 1);
+  await f.db.prepare("UPDATE app_kv SET value_json = 'invalid' WHERE key = 'app-data/dataset-targets.json'").run();
+  await assert.rejects(saveAsset(f.db, sample('bad', { dishName: 'Roti', universalName: 'roti', proposeDish: true })));
+  assert.equal(await assetById(f.db, 'bad'), undefined);
+});
+
+test('failed inventory write leaves the proposed dish in review', async t => {
+  const f = fixture(t, [sample('proposal', {
+    dishName: 'Dosa', universalName: 'dosa', proposeDish: true, approvalStatus: 'pending_review',
+  })]);
+  await f.db.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').bind('app-data/dataset-targets.json', 'broken', '').run();
+  await assert.rejects(changeAssetStatus(f.db, 'proposal', 'approved'));
+  assert.equal((await assetById(f.db, 'proposal'))?.approvalStatus, 'pending_review');
 });

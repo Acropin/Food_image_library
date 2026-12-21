@@ -28,6 +28,7 @@ import { CANONICAL_DISHES } from '../src/lib/catalog/canonical-dishes';
 import { matchCanonicalDish } from '../src/lib/catalog/matcher';
 import { menuImageQuality } from '../src/lib/images/delivery-policy';
 import { previewWatermark, previewWatermarkWidth } from '../src/lib/images/preview-watermark';
+import { indexInventoryAssets } from '../src/lib/images/inventory-match';
 import { dishNameError } from '../src/lib/images/submission-name';
 import { toUniversalFoodName } from '../src/lib/images/universal-naming';
 import { parseDatasetTargetImport } from '../src/lib/import/dataset-target-import';
@@ -49,7 +50,7 @@ import { downloadDashboardImage, ImageInputError, MAX_UPLOAD_BYTES, readLimited 
 import { requestImageProcessing } from './dashboard-processor';
 
 import { assetById, changeAssetStatus, claimAssetDeletion, contributionStats, expiredAssets, findAsset, finishAssetDeletion,
-  listAssets, listAssetsByStatus, saveAsset, setAssetPreview, type DashboardAsset } from './dashboard-assets';
+  TARGETS_KV_KEY, listAssets, listAssetsByStatus, saveAsset, setAssetPreview, type DashboardAsset } from './dashboard-assets';
 
 import { normalizeMenuInput } from '../src/lib/import/menu-input';
 import { menuPhotos } from './dashboard-assets';
@@ -98,7 +99,6 @@ const LIBRARY_OWNER_EMAIL = 'manish.rathaur.dev@gmail.com';
 const LIBRARY_OWNER_GITHUB_LOGIN = 'Rawdyrathaur';
 const LIBRARY_OWNER_GITHUB_ID = '116822525';
 
-const TARGETS_KV_KEY = 'app-data/dataset-targets.json';
 const RESTAURANTS_KV_KEY = 'app-data/restaurants.json';
 const CONTRIBUTORS_KV_KEY = 'app-data/contributors.json';
 
@@ -516,31 +516,6 @@ function redirectHtml(fallbackPath: string, cookies: string[] = []): Response {
   return new Response(null, { status: 302, headers });
 }
 
-// Legacy CSV slugs may use spaces or underscores. Avoid fuzzy matches
-// here: a similar dish still needs its own photo.
-function inventoryKey(value?: string) {
-  return value?.trim().toLowerCase().replace(/[ _-]+/g, '-') ?? '';
-}
-
-function indexInventoryAssets(assets: DashboardAsset[], ambiguousNames: Set<string>) {
-  const slugs = new Map<string, DashboardAsset>();
-  const names = new Map<string, DashboardAsset | undefined>();
-  const ids = new Map<string, DashboardAsset>();
-  for (const asset of assets) {
-    const slug = inventoryKey(asset.universalName || asset.dishName);
-    if (!slug || slugs.has(slug)) continue; // newest first
-    slugs.set(slug, asset);
-    const name = inventoryKey(asset.dishName);
-    if (name && !ambiguousNames.has(name)) names.set(name, names.has(name) ? undefined : asset);
-    if (asset.canonicalDishId && !ids.has(asset.canonicalDishId)) ids.set(asset.canonicalDishId, asset);
-  }
-  return {
-    slugs,
-    find: (target: DatasetTargetItem) => slugs.get(inventoryKey(target.universalSlug))
-      ?? ids.get(target.id) ?? names.get(inventoryKey(target.name)),
-  };
-}
-
 function uniqueAssetsByDish(assets: ImageAsset[]): ImageAsset[] {
   const unique = new Map<string, ImageAsset>();
   for (const asset of assets) {
@@ -937,6 +912,18 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       }));
       return json({ assets: publicAssets, count: publicAssets.length }, 200, { 'Cache-Control': 'private, no-store' });
     }
+    if (url.searchParams.get('view') === 'gallery') {
+      const [targets, approved] = await Promise.all([
+        readKvJson<DatasetTargetItem[]>(env, TARGETS_KV_KEY, []),
+        listAssetsByStatus(env.DB, 'approved'),
+      ]);
+      const index = indexInventoryAssets(approved.filter(isPublicImage), targets);
+      const matched = new Set(targets.map(t => index.find(t)?.id));
+      const assets = approved.filter(a => matched.has(a.id)).map(asset => ({
+        ...asset, publicUrl: asset.preview480Key ? versionPath(asset) : asset.publicUrl,
+      }));
+      return json({ assets, count: assets.length }, 200, { 'Cache-Control': 'private, no-store' });
+    }
     let readAccess: ImageRequestAccess | undefined;
     const profile = await getSessionContributor(request, env);
     if (isOwnerSession(profile)) readAccess = { role: 'admin' };
@@ -1318,6 +1305,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         focalPoint: { x: 0.5, y: 0.5 }, approvalStatus, visibility,
         tags: [String(body.category || match.canonicalDish?.category || 'Uncategorized'),
           String(body.dietary || match.canonicalDish?.dietary || 'veg')],
+        proposeDish: visibility === 'public' && String(body.proposeDish) === 'true',
         dishName: dishTitle, universalName: naming.universalName, filename: naming.filename,
         contributorId: contributor?.id, contributorGitHub: contributor?.login || String(body.contributorGitHub || 'owner'),
         acropinMetadata: { publisher: 'acropin', universalName: naming.universalName, cleanExif,
@@ -1422,18 +1410,9 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       listAssetsByStatus(env.DB, 'approved'),
       listAssetsByStatus(env.DB, 'pending_review'),
     ]);
-    const visibleApproved = approvedAssets.filter((asset) => canReadImage(asset, access));
-    const visiblePending = pendingAssets.filter((asset) => canReadImage(asset, access));
-    const seenNames = new Set<string>();
-    const ambiguousNames = new Set<string>();
-    for (const target of targets) {
-      const name = inventoryKey(target.name);
-      if (seenNames.has(name)) ambiguousNames.add(name);
-      seenNames.add(name);
-    }
-    const approvedIndex = indexInventoryAssets(visibleApproved, ambiguousNames);
-    const pendingIndex = indexInventoryAssets(visiblePending, ambiguousNames);
-    const represented = new Set<string>();
+    const approvedIndex = indexInventoryAssets(approvedAssets.filter(isPublicImage), targets);
+    const visiblePending = pendingAssets.filter(asset => asset.visibility !== 'private' && canReadImage(asset, access));
+    const pendingIndex = indexInventoryAssets(visiblePending, targets);
     const makeRow = (t: DatasetTargetItem, approved?: DashboardAsset, pending?: DashboardAsset) => {
       const sourceAsset = approved ?? pending;
       const asset = sourceAsset ? {
@@ -1455,22 +1434,8 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     };
     const rows = targets.map((target) => {
       const approved = approvedIndex.find(target);
-      if (approved) represented.add(approved.id);
       return makeRow(target, approved, approved ? undefined : pendingIndex.find(target));
     });
-    // Direct contributions can be approved without a CSV target. Project
-    // them at read time so revocation never leaves a stale inventory entry.
-    for (const [slug, asset] of approvedIndex.slugs) {
-      if (represented.has(asset.id) || !isPublicImage(asset)) continue;
-      const dietary = asset.tags?.[1];
-      rows.push(makeRow({
-        id: 'catalog:' + asset.id, name: asset.dishName || slug, universalSlug: slug,
-        category: asset.tags?.[0] || 'Uncategorized',
-        dietary: dietary === 'veg' || dietary === 'vegan' || dietary === 'non-veg' ||
-          dietary === 'egg' || dietary === 'mixed' ? dietary : 'unknown',
-        createdAt: asset.createdAt,
-      }, asset));
-    }
     const completedCount = rows.filter((r) => r.status === 'approved').length;
     const pendingCount = rows.filter((r) => r.status === 'pending_review').length;
     const missingCount = rows.filter((r) => r.status === 'missing').length;
@@ -1484,7 +1449,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       pendingCount,
       missingCount,
       coveragePercent,
-      approvedImages: visibleApproved.length,
+      approvedImages: completedCount,
       pendingImages: visiblePending.length,
     }, 200, { 'Cache-Control': 'private, no-store' });
   }

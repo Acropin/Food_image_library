@@ -115,6 +115,8 @@ export interface AcropinMetadataTags {
 }
 
 export interface ImageAsset {
+  proposeDish?: boolean;
+  visibility?: 'public' | 'private';
   id: string; // unique asset ID
   canonicalDishId?: string;
   storageKey: string; // Legacy assets point to a stored variant; v3 assets point to their single private source.

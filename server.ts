@@ -83,6 +83,7 @@ import { isBlobStorageConfigured } from './src/lib/storage/persistent-json.js';
 import {
   initializeTargetDataset,
   addTargetItem,
+  publishProposedDish,
   bulkImportTargets,
   deleteTargetItem,
   computeDatasetStatus,
@@ -136,6 +137,7 @@ interface PersistProcessedAssetInput {
   rights: RightsSubmission;
   mlInspection: Awaited<ReturnType<typeof inspectFoodImageWithMl>>;
   approvalStatus: AssetApprovalStatus;
+  proposeDish: boolean;
   sourceTag: string;
   contributorId?: string;
 }
@@ -447,6 +449,7 @@ async function persistProcessedAsset(input: PersistProcessedAssetInput): Promise
       processingQuality: input.processed.qualityUsed,
       focalPoint: input.processed.focalPoint,
       approvalStatus: input.approvalStatus,
+      proposeDish: input.proposeDish,
       createdAt: now,
       updatedAt: now,
       tags: [input.universalName, input.sourceTag],
@@ -999,7 +1002,15 @@ app.get('/api/images/food-assets/*', async (req, res) => {
 // -------------------------------------------------------------
 
 // List assets with filtering
-app.get('/api/images/catalog', (req, res) => {
+app.get('/api/images/catalog', async (req, res) => {
+  if (req.query.view === 'gallery') {
+    const approved = getAllAssets({ status: 'approved' });
+    const matched = await withFreshTargetDataset(() =>
+      new Set(computeDatasetStatus(approved).completedDishes.map(d => d.asset.id)));
+    const assets = approved.filter(a => matched.has(a.id));
+    res.set('Cache-Control', 'private, no-store').json({ assets, total: assets.length });
+    return;
+  }
   const status = req.query.status as AssetApprovalStatus | undefined;
   const search = req.query.search as string | undefined;
   const dishId = req.query.dishId as string | undefined;
@@ -1145,10 +1156,12 @@ app.post('/api/images/upload', upload.single('image'), async (req, res) => {
       rights,
       mlInspection,
       approvalStatus,
+      proposeDish: String(req.body.proposeDish) === 'true' && String(req.body.allowPublicUse) !== 'false',
       sourceTag: rights.sourceUrl ? 'source-url' : 'contributor-upload',
       contributorId: access?.role === 'contributor' ? access.profile.id : undefined,
     });
     keepLock = true;
+    await publishProposedDish(asset);
     await commitDishContributionLock(universal.universalName, lockReservationId)
       .catch((error) => console.error('Could not mark the saved dish reservation as committed:', error));
     if (access?.role === 'contributor') {
@@ -1321,10 +1334,12 @@ app.post('/api/images/process-url', async (req, res) => {
       rights,
       mlInspection,
       approvalStatus,
+      proposeDish: String(req.body.proposeDish) === 'true' && String(req.body.allowPublicUse) !== 'false',
       sourceTag: rights.sourceUrl ? 'source-url' : 'contributor-upload',
       contributorId: access?.role === 'contributor' ? access.profile.id : undefined,
     });
     keepLock = true;
+    await publishProposedDish(asset);
     await commitDishContributionLock(universal.universalName, lockReservationId)
       .catch((error) => console.error('Could not mark the saved dish reservation as committed:', error));
     if (access?.role === 'contributor') {
@@ -1558,6 +1573,7 @@ app.post('/api/images/review-queue/:id/decision', async (req, res) => {
     }
 
     await flushCatalog();
+    await publishProposedDish(updated);
     if (decision === 'reject') await releaseDishContributionLock(updated.universalName);
     const approved = getAllAssets({ status: 'approved' });
     const pending = getAllAssets({ status: 'pending_review' });
@@ -1584,12 +1600,14 @@ app.patch('/api/images/catalog/:id/status', async (req, res) => {
     return;
   }
 
+  const wasPending = getAssetById(id)?.approvalStatus === 'pending_review';
   const updated = updateAssetStatus(id, status as AssetApprovalStatus, reason);
   if (!updated) {
     res.status(404).json({ error: 'Asset not found.' });
     return;
   }
 
+  if (wasPending) await publishProposedDish(updated);
   let revocationReport;
   if (status === 'revoked') {
     revocationReport = handleAssetRevocation(id);

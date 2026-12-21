@@ -143,6 +143,7 @@ export function ReviewQueueView({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h4 className="font-bold text-slate-100 text-sm">{asset.dishName}</h4>
+                      {asset.proposeDish && <p className="text-xs text-sky-300">New dish request · Approval adds it to inventory.</p>}
                       <div className="text-xs text-slate-400 font-mono">slug: {asset.universalName}</div>
                     </div>
                     <div className="flex items-center gap-2">

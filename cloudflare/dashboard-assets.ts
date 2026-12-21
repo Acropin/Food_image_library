@@ -1,7 +1,7 @@
+import { inventoryKey, proposedTarget } from '../src/lib/images/inventory-match';
 import type { ImageAsset, AssetApprovalStatus } from '../src/lib/images/types';
 
 export type DashboardAsset = ImageAsset & {
-  visibility?: 'public' | 'private';
   /** Version marker is written only after the immutable public R2 mirror exists. */
   publicPreviewVersion?: string;
 };
@@ -134,6 +134,27 @@ export async function assetById(db: D1Database, id: string) {
     .bind(id).first<{ data: string }>());
 }
 
+export const TARGETS_KV_KEY = 'app-data/dataset-targets.json';
+
+// Both statements execute in the same D1 transaction. changes() guards the
+// append when a concurrent review wins or a duplicate upload is ignored.
+function proposalInsert(db: D1Database, asset: DashboardAsset) {
+  const target = proposedTarget(asset);
+  if (!target) return;
+  return db.prepare(`INSERT INTO app_kv(key, value_json, updated_at)
+    SELECT ?, json_array(json(?)), ? WHERE changes() = 1
+    ON CONFLICT(key) DO UPDATE SET
+      value_json = json_insert(app_kv.value_json, '$[#]', json(?)),
+      updated_at = excluded.updated_at
+    WHERE NOT EXISTS (
+      SELECT 1 FROM json_each(app_kv.value_json) t
+      WHERE lower(replace(replace(trim(t.value ->> '$.universalSlug'), '_', '-'), ' ', '-')) = ?
+         OR lower(trim(t.value ->> '$.name')) = lower(?)
+         OR t.value ->> '$.id' = ?
+    )`).bind(TARGETS_KV_KEY, JSON.stringify(target), target.createdAt, JSON.stringify(target),
+      inventoryKey(target.universalSlug), target.name, asset.canonicalDishId ?? null);
+}
+
 export async function changeAssetStatus(db: D1Database, id: string, status: AssetApprovalStatus, reason?: string,
   visibility?: 'public' | 'private', beforeChange?: (asset: DashboardAsset) => Promise<unknown>,
   expectedStatus?: AssetApprovalStatus) {
@@ -143,7 +164,7 @@ export async function changeAssetStatus(db: D1Database, id: string, status: Asse
     await beforeChange?.(previous);
     const oldTime = Date.parse(previous.updatedAt);
     const updatedAt = new Date(Math.max(Date.now(), Number.isFinite(oldTime) ? oldTime + 1 : 0)).toISOString();
-    const current = decode(await db.prepare(`UPDATE dashboard_assets
+    const update = db.prepare(`UPDATE dashboard_assets
       SET data = json_patch(data, ?), ever_published = max(ever_published, ?)
       WHERE id = ? AND updated_at IS ? AND deleting = 0 AND (? IS NULL OR status = ?)
       AND (? <> 'approved' OR coalesce(json_extract(data, '$.preview480Key'), '') <> ''
@@ -151,7 +172,13 @@ export async function changeAssetStatus(db: D1Database, id: string, status: Asse
       RETURNING data`).bind(JSON.stringify({
       approvalStatus: status, rejectionReason: reason ?? null, visibility, updatedAt,
     }), Number(status === 'approved'), id, previous.updatedAt ?? null, expectedStatus ?? null,
-      expectedStatus ?? null, status).first<{ data: string }>());
+      expectedStatus ?? null, status);
+    const proposal = previous.approvalStatus === 'pending_review' && proposalInsert(db, {
+      ...previous, approvalStatus: status, visibility: visibility ?? previous.visibility,
+    });
+    const current = proposal
+      ? decode((await db.batch<{ data: string }>([update, proposal]))[0].results[0] ?? null)
+      : decode(await update.first<{ data: string }>());
     if (current) return { previous, current };
     if (status === 'approved' && !previous.preview480Key) {
       const mode = await db.prepare("SELECT value_json FROM app_kv WHERE key = 'app-data/preview-rollout'").first<string>('value_json');
@@ -181,9 +208,11 @@ export async function setAssetPreview(
 }
 
 export async function saveAsset(db: D1Database, asset: DashboardAsset) {
-  const result = await db.prepare(`INSERT INTO dashboard_assets(id, data, hash_claim, ever_published)
+  const insert = db.prepare(`INSERT INTO dashboard_assets(id, data, hash_claim, ever_published)
      VALUES (?, ?, ?, ?) ON CONFLICT(hash_claim) DO NOTHING`)
-    .bind(asset.id, JSON.stringify(asset), asset.sha256Hash, Number(asset.approvalStatus === 'approved')).run();
+    .bind(asset.id, JSON.stringify(asset), asset.sha256Hash, Number(asset.approvalStatus === 'approved'));
+  const proposal = proposalInsert(db, asset);
+  const result = proposal ? (await db.batch([insert, proposal]))[0] : await insert.run();
   return result.meta.changes === 1;
 }
 

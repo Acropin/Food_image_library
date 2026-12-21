@@ -7,7 +7,7 @@ import { fullDishPrompt } from '../images/dish-prompt.js';
 import { getAppDataFile } from '../storage/data-directory.js';
 import { isBlobStorageConfigured, readPersistentJson, writePersistentJson } from '../storage/persistent-json.js';
 import { toUniversalFoodName } from '../images/universal-naming.js';
-import { CANONICAL_DISHES } from '../catalog/canonical-dishes.js';
+import { hasTarget, indexInventoryAssets, proposedTarget } from '../images/inventory-match.js';
 import type { DatasetTargetItem, ImageAsset, DishDietary, DatasetTargetDietary, AcropinMetadataTags } from '../images/types.js';
 
 const targetsDataFile = () => getAppDataFile('dataset-targets.json');
@@ -147,6 +147,17 @@ export async function withFreshTargetDataset<T>(operation: () => T | Promise<T>)
 export function getAllTargetItems(): DatasetTargetItem[] {
   initializeTargetDataset();
   return [...targetDataset];
+}
+
+export async function publishProposedDish(asset: ImageAsset) {
+  const item = proposedTarget(asset);
+  if (!item) return;
+  await withFreshTargetDataset(async () => {
+    if (hasTarget(targetDataset, asset)) return;
+    targetDataset.push(item);
+    saveTargetsToFile();
+    await flushTargets();
+  });
 }
 
 export function addTargetItem(
@@ -334,27 +345,8 @@ export function computeDatasetStatus(
 } {
   initializeTargetDataset();
 
-  // Map approved assets by universalSlug and ID
-  const approvedMap = new Map<string, ImageAsset>();
-  for (const asset of approvedAssets) {
-    if (asset.universalName) {
-      approvedMap.set(asset.universalName.toLowerCase(), asset);
-    }
-    if (asset.canonicalDishId) {
-      approvedMap.set(asset.canonicalDishId.toLowerCase(), asset);
-    }
-    if (asset.id) {
-      approvedMap.set(asset.id.toLowerCase(), asset);
-    }
-  }
-
-  // Map pending review assets
-  const pendingMap = new Map<string, ImageAsset>();
-  for (const asset of pendingAssets) {
-    if (asset.universalName) {
-      pendingMap.set(asset.universalName.toLowerCase(), asset);
-    }
-  }
+  const approvedMap = indexInventoryAssets(approvedAssets.filter(a => a.visibility !== 'private'), targetDataset);
+  const pendingMap = indexInventoryAssets(pendingAssets.filter(a => a.visibility !== 'private'), targetDataset);
 
   const rows: InventoryTableRow[] = [];
   const completedDishes: Array<DatasetTargetItem & { asset: ImageAsset }> = [];
@@ -369,11 +361,8 @@ export function computeDatasetStatus(
     }
     categoryStats[cat].total++;
 
-    const matchedApproved =
-      approvedMap.get(target.universalSlug.toLowerCase()) ||
-      approvedMap.get(target.id.toLowerCase());
-
-    const matchedPending = pendingMap.get(target.universalSlug.toLowerCase());
+    const matchedApproved = approvedMap.find(target);
+    const matchedPending = pendingMap.find(target);
 
     // Prompt specifically crafted for contributors using ChatGPT / AI models
     const aiPrompt = fullDishPrompt(target.name);
@@ -456,32 +445,6 @@ export function computeDatasetStatus(
         variantsAvailable: [],
         fileSizeKb: 0,
         recommendedAiPrompt: aiPrompt,
-      });
-    }
-  }
-
-  // Also include any approved catalog assets that might not have been in targetDataset
-  for (const asset of approvedAssets) {
-    const slug = asset.universalName.toLowerCase();
-    const alreadyListed = rows.some((r) => r.universalSlug.toLowerCase() === slug);
-    if (!alreadyListed) {
-      const variants: string[] = [`${asset.width}x${asset.height}`];
-      if (asset.thumbnailUrl) variants.unshift(`${asset.thumbnailWidth ?? 128}x${asset.thumbnailHeight ?? 128}`);
-      if (asset.retinaUrl) variants.push(`${asset.retinaWidth ?? 960}x${asset.retinaHeight ?? 960}`);
-      if (asset.hiResUrl) variants.push(`${asset.hiResWidth ?? 1600}x${asset.hiResHeight ?? 1600}`);
-
-      rows.push({
-        id: asset.id,
-        name: asset.dishName,
-        universalSlug: asset.universalName,
-        category: CANONICAL_DISHES.find((dish) => dish.id === asset.canonicalDishId)?.category ?? 'Uncategorized',
-        dietary: CANONICAL_DISHES.find((dish) => dish.id === asset.canonicalDishId)?.dietary ?? 'unknown',
-        status: 'available',
-        asset,
-        variantsAvailable: variants,
-        fileSizeKb: Math.round((asset.byteSize || 0) / 1024),
-        metadataTags: asset.acropinMetadata,
-        recommendedAiPrompt: fullDishPrompt(asset.dishName),
       });
     }
   }
