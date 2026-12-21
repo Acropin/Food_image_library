@@ -9,6 +9,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { ImageAsset } from '../images/types.js';
+import { fullDishPrompt } from '../images/dish-prompt.js';
 import { parseDatasetTargetImport } from './dataset-target-import.js';
 
 test('menu CSV imports retain veg and non-veg values from both supported columns', () => {
@@ -68,4 +69,16 @@ test('a fresh inventory read sees menu rows saved by another app instance', asyn
     else process.env.ACROPIN_DATA_DIR = originalDataDirectory;
     await fs.rm(dataDirectory, { recursive: true, force: true });
   }
+});
+
+test('inventory prompts change only the literal food name and retain output constraints', () => {
+  const prompt = fullDishPrompt('Masala Dosa');
+  assert.ok(prompt.startsWith('Create a photorealistic restaurant menu photograph of the menu item "Masala Dosa".'));
+  assert.ok(prompt.includes('OUTPUT: 960 × 960 pixels, JPG format, file size under 200 KB.'));
+  assert.ok(prompt.endsWith('borders, people, hands or extra props.'));
+  assert.ok(!prompt.includes('{{FOOD_NAME}}'));
+  for (const name of ['Punjabi Thali', 'मसाला चाय', 'Burger $& Fries (2 pcs)']) {
+    assert.equal(fullDishPrompt(name), prompt.replace('Masala Dosa', () => name));
+  }
+  assert.equal(fullDishPrompt('  '), '');
 });

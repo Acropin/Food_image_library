@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { dishPrompt } from '../images/dish-prompt.js';
+import { fullDishPrompt } from '../images/dish-prompt.js';
 import { getAppDataFile } from '../storage/data-directory.js';
 import { isBlobStorageConfigured, readPersistentJson, writePersistentJson } from '../storage/persistent-json.js';
 import { toUniversalFoodName } from '../images/universal-naming.js';
@@ -376,7 +376,7 @@ export function computeDatasetStatus(
     const matchedPending = pendingMap.get(target.universalSlug.toLowerCase());
 
     // Prompt specifically crafted for contributors using ChatGPT / AI models
-    const aiPrompt = dishPrompt(target.name, target.dietary);
+    const aiPrompt = fullDishPrompt(target.name);
 
     if (matchedApproved) {
       categoryStats[cat].completed++;
@@ -481,7 +481,7 @@ export function computeDatasetStatus(
         variantsAvailable: variants,
         fileSizeKb: Math.round((asset.byteSize || 0) / 1024),
         metadataTags: asset.acropinMetadata,
-        recommendedAiPrompt: dishPrompt(asset.dishName),
+        recommendedAiPrompt: fullDishPrompt(asset.dishName),
       });
     }
   }
