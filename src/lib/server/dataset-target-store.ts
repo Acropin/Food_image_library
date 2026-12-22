@@ -3,11 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { priorityFirst, updateQueue } from '../import/priority-inventory.js';
 import { fullDishPrompt } from '../images/dish-prompt.js';
 import { getAppDataFile } from '../storage/data-directory.js';
 import { isBlobStorageConfigured, readPersistentJson, writePersistentJson } from '../storage/persistent-json.js';
 import { toUniversalFoodName } from '../images/universal-naming.js';
-import { hasTarget, indexInventoryAssets, proposedTarget } from '../images/inventory-match.js';
+import { hasTarget, indexInventoryAssets, proposedTarget, inventoryRows } from '../images/inventory-match.js';
 import type { DatasetTargetItem, ImageAsset, DishDietary, DatasetTargetDietary, AcropinMetadataTags } from '../images/types.js';
 
 const targetsDataFile = () => getAppDataFile('dataset-targets.json');
@@ -306,7 +307,15 @@ export function clearAllTargetItems(): void {
   saveTargetsToFile();
 }
 
+export function updateInventoryPriority(items: DatasetTargetItem[]) {
+  const { value, result } = updateQueue(targetDataset, items);
+  targetDataset = value;
+  saveTargetsToFile();
+  return result;
+}
+
 export interface InventoryTableRow {
+  priority?: number;
   id: string;
   name: string;
   universalSlug: string;
@@ -354,7 +363,10 @@ export function computeDatasetStatus(
 
   const categoryStats: Record<string, { total: number; completed: number; missing: number }> = {};
 
-  for (const target of targetDataset) {
+  const distinct = inventoryRows(targetDataset.map(target => ({
+    ...target, status: approvedMap.find(target) ? 'available' : pendingMap.find(target) ? 'in_review' : 'missing',
+  })));
+  for (const target of distinct) {
     const cat = target.category;
     if (!categoryStats[cat]) {
       categoryStats[cat] = { total: 0, completed: 0, missing: 0 };
@@ -382,6 +394,7 @@ export function computeDatasetStatus(
       rows.push({
         id: target.id,
         name: target.name,
+        priority: target.priority,
         universalSlug: target.universalSlug,
         category: cat,
         dietary: target.dietary,
@@ -417,6 +430,7 @@ export function computeDatasetStatus(
       rows.push({
         id: target.id,
         name: target.name,
+        priority: target.priority,
         universalSlug: target.universalSlug,
         category: cat,
         dietary: target.dietary,
@@ -437,6 +451,7 @@ export function computeDatasetStatus(
       rows.push({
         id: target.id,
         name: target.name,
+        priority: target.priority,
         universalSlug: target.universalSlug,
         category: cat,
         dietary: target.dietary,
@@ -470,7 +485,7 @@ export function computeDatasetStatus(
     pendingCount: pending,
     coveragePercent,
     categoryBreakdown,
-    rows,
+    rows: priorityFirst(rows),
     completedDishes,
     missingDishes,
   };

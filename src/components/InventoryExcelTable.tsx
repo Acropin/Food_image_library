@@ -9,6 +9,7 @@ import {
   Search,
   Download,
   Upload,
+  ListOrdered,
   Plus,
   Check,
   ShieldCheck,
@@ -33,7 +34,7 @@ interface InventoryExcelTableProps {
   onInspectMetadata: (asset: ImageAsset) => void;
   onViewVariants: (asset: ImageAsset) => void;
   onDeleteTarget: (id: string) => Promise<void>;
-  onImportCsvOrExcel: (rawText: string) => Promise<void>;
+  onImportCsvOrExcel: (rawText: string, action?: 'prepend' | 'clear') => Promise<{ added: number; duplicates: number }>;
   onAddTargetDish: (name: string, category: string, dietary: string) => Promise<void>;
   readOnly?: boolean;
 }
@@ -62,6 +63,8 @@ export function InventoryExcelTable({
   const [currentPage, setCurrentPage] = useState(1);
 
   // Modals for Excel/CSV Import and Add Item
+  const [priorityMode, setPriorityMode] = useState(false);
+  const [queueNotice, setQueueNotice] = useState('');
   const [showImportModal, setShowImportModal] = useState(false);
   const [importText, setImportText] = useState('');
   const [importFileName, setImportFileName] = useState('');
@@ -115,11 +118,22 @@ export function InventoryExcelTable({
 
   const handleImportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!importText.trim()) return;
+    const clear = (e.nativeEvent as SubmitEvent).submitter?.id === 'clear-priorities';
+    if (clear && !confirm('Clear all priorities? Dishes and photos will stay in inventory.')) return;
+    if (isSubmittingImport || (!clear && !importText.trim())) return;
     setImportError(null);
     setIsSubmittingImport(true);
     try {
-      await onImportCsvOrExcel(importText);
+      const result = await onImportCsvOrExcel(importText, clear ? 'clear' : priorityMode ? 'prepend' : undefined);
+      if (priorityMode) {
+        setQueueNotice(clear ? 'Priorities cleared.' :
+          `Priority list saved. ${result.added} new dishes added. ${result.duplicates} repeated entries skipped.`);
+        setCurrentPage(1);
+        setCategoryFilter('all');
+        setDietaryFilter('all');
+        setSearchTerm('');
+        setStatusFilter('all');
+      }
       setImportText('');
       setImportFileName('');
       setShowImportModal(false);
@@ -188,6 +202,7 @@ export function InventoryExcelTable({
 
   return (
     <div className="space-y-4 sm:space-y-6">
+      {queueNotice && <p role="status" className="text-xs text-emerald-300">{queueNotice}</p>}
       <section className="bg-slate-900 border border-slate-800 rounded-xl px-3 py-3 sm:px-5 sm:py-4">
         <div className="grid grid-cols-2 sm:grid-cols-4 divide-x divide-y sm:divide-y-0 divide-slate-800">
           <div className="px-2 py-2 sm:py-0">
@@ -324,7 +339,12 @@ export function InventoryExcelTable({
           </button>}
 
           {!readOnly && <button
-            onClick={() => setShowImportModal(true)}
+            onClick={() => { setPriorityMode(true); setImportText(''); setImportFileName(''); setShowImportModal(true); }}
+            className="flex min-h-10 items-center justify-center gap-2 rounded-lg border border-sky-800 bg-sky-950 px-3 text-xs font-medium text-sky-200 hover:bg-sky-900">
+            <ListOrdered className="h-4 w-4" /> Prioritize dishes
+          </button>}
+          {!readOnly && <button
+            onClick={() => { setPriorityMode(false); setImportText(''); setImportFileName(''); setShowImportModal(true); }}
             className="justify-center px-2 sm:px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5"
             title="Import Excel or CSV dataset"
           >
@@ -413,7 +433,7 @@ export function InventoryExcelTable({
                         {isMissing && (
                           <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-amber-950/70 border border-amber-800/60 text-amber-300 text-[11px] font-semibold">
                             <span className="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
-                            Needs Image
+                            {row.priority ? '★ Priority' : 'Needs Image'}
                           </span>
                         )}
                       </td>
@@ -534,7 +554,7 @@ export function InventoryExcelTable({
                               <Upload className="w-3 h-3" />
                               Contribute
                             </button>
-                          ) : (
+                          ) : row.asset && (
                             <button
                               onClick={() => row.asset && onViewVariants(row.asset)}
                               className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded text-[11px] transition-colors flex items-center gap-1"
@@ -596,10 +616,12 @@ export function InventoryExcelTable({
           <div className="bg-slate-900 border border-slate-700 rounded-2xl max-h-[92dvh] overflow-y-auto max-w-xl w-full p-4 sm:p-6 shadow-2xl">
             <h3 className="text-base font-semibold text-slate-100 flex items-center gap-2">
               <Upload className="w-5 h-5 text-emerald-400" />
-              Import menu data
+              {priorityMode ? 'Prioritize dishes' : 'Import menu data'}
             </h3>
             <p className="text-xs text-slate-400 mt-1">
-              Upload CSV, TSV, XLSX, or XLS. Excel files use the first worksheet; row 1 must contain the column headers.
+              {priorityMode
+                ? 'Paste one dish per line or upload a menu. Missing dishes move to the front in your order. Existing dishes are reused and repeated names are skipped.'
+                : 'Upload CSV, TSV, XLSX, or XLS. Excel files use the first worksheet. Include headers in row 1.'}
             </p>
 
             <form onSubmit={handleImportSubmit} className="mt-4 space-y-4">
@@ -617,15 +639,15 @@ export function InventoryExcelTable({
                 />
                 {importFileName && <p className="mt-2 truncate text-xs text-emerald-300" title={importFileName}>Ready: {importFileName}</p>}
                 <p className="mt-2 text-[11px] leading-relaxed text-slate-500">
-                  Required headers: item_name, menu_category. Optional: item_id, region, diet_type, is_vegetarian, description. Use Veg or Non-veg in diet_type (or Yes/No in is_vegetarian). Price and availability columns are ignored.
+                  {priorityMode ? 'Use one column of names or a spreadsheet with an item_name column. Only the first sheet is used.' : 'Include item_name and menu_category. Optional columns include item_id, region, diet_type, is_vegetarian and description.'}
                 </p>
                 <label htmlFor="dataset-import-text" className="mt-4 mb-1 block text-xs font-medium text-slate-300">
-                  Or paste spreadsheet cells
+                  {priorityMode ? 'Dish names, first to last' : 'Or paste spreadsheet cells'}
                 </label>
                 <textarea
                   id="dataset-import-text"
                   rows={6}
-                  placeholder={'item_id,item_name,region,menu_category,diet_type,is_vegetarian\nFD0001,Dal makhani,North,Main Course,Veg,Yes'}
+                  placeholder={priorityMode ? 'Masala Dosa\nDal Fry\nRajma Masala' : 'item_id,item_name,region,menu_category,diet_type,is_vegetarian\nFD0001,Dal makhani,North,Main Course,Veg,Yes'}
                   value={importText}
                   onChange={(e) => { setImportText(e.target.value); setImportFileName(''); setImportError(null); }}
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-xs text-slate-200 font-mono focus:outline-hidden focus:border-emerald-500"
@@ -637,6 +659,7 @@ export function InventoryExcelTable({
               <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
                 <button
                   type="button"
+                  disabled={isSubmittingImport}
                   onClick={() => { setShowImportModal(false); setImportError(null); }}
                   className="min-h-10 px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs"
                 >
@@ -648,8 +671,11 @@ export function InventoryExcelTable({
                   className="min-h-10 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg text-xs font-medium flex items-center justify-center gap-1.5"
                 >
                   {isSubmittingImport ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                  {isSubmittingImport ? 'Importing…' : 'Import rows'}
+                  {isSubmittingImport ? 'Saving…' : priorityMode ? 'Move to front' : 'Import rows'}
                 </button>
+                {priorityMode && rows.some(row => row.priority) &&
+                  <button type="submit" id="clear-priorities" disabled={isSubmittingImport}
+                    className="min-h-10 px-2 text-xs text-slate-400 hover:text-white">Clear priorities</button>}
               </div>
             </form>
           </div>

@@ -1,5 +1,5 @@
 import { loadPreview, publicPreviewPath } from '../src/lib/client/gallery-preview';
-import { batchPhotos, resolveBatch, batchForm } from '../src/lib/client/batch-dishes';
+import { batchPhotos, resolveBatch, batchForm, distinctPhotos } from '../src/lib/client/batch-dishes';
 import { inventoryData } from '../src/lib/client/inventory';
 import { hasWatermark } from '../scripts/check-watermark';
 import { photoError, submitPhoto, uploadRights, PhotoSignInRequired } from '../src/lib/client/photo-upload';
@@ -2031,4 +2031,88 @@ test('failed inventory write leaves the proposed dish in review', async t => {
   await f.db.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').bind('app-data/dataset-targets.json', 'broken', '').run();
   await assert.rejects(changeAssetStatus(f.db, 'proposal', 'approved'));
   assert.equal((await assetById(f.db, 'proposal'))?.approvalStatus, 'pending_review');
+});
+
+test('owner priority import moves unique missing names first, protects pending images and supports clearing', async t => {
+  const reader = { ...githubOwnerProfile, id: 'github_113', githubId: '113', login: 'reader', ownerApproved: true, accountType: 'contributor' };
+  const f = fixture(t, [
+    sample('done', { universalName: 'dal-fry', dishName: 'Dal Fry' }),
+    sample('waiting', { universalName: 'rajma', dishName: 'Rajma', contributorId: 'github_other', approvalStatus: 'pending_review' }),
+  ]);
+  await f.db.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?')
+    .bind(JSON.stringify([ownerProfile, reader]), 'app-data/contributors.json').run();
+  await f.db.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').bind('app-data/dataset-targets.json', JSON.stringify([
+    { id: 'a', name: 'Idli', universalSlug: 'idli', category: 'Breakfast' },
+    { id: 'b', name: 'Masala Dosa', universalSlug: 'masala_dosa', category: 'South Indian' },
+    { id: 'c', name: 'IDLI', universalSlug: 'idli', category: 'Breakfast' },
+  ]), '').run();
+  const upload = (rawText: string, queueAction = 'prepend', headers = admin) =>
+    f.call('/api/dataset/targets/import', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rawText, queueAction }) });
+  const read = async () => {
+    const response = await f.call('/api/dataset/targets', { headers: sessionHeader(reader.id) });
+    assert.equal(response.status, 200);
+    return inventoryData(await response.json() as Parameters<typeof inventoryData>[0]).rows;
+  };
+  const list = 'Dal Fry\nRajma\nRoti\nMASALA-DOSA\nmasala  dosa\nROTI';
+  assert.equal((await upload(list, 'prepend', sessionHeader(reader.id))).status, 403);
+  assert.equal((await upload('', 'prepend')).status, 400);
+  assert.equal((await upload('Idli', 'delete')).status, 400);
+  const result = await upload(list);
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { success: true, addedCount: 3, duplicates: 2, total: 6 });
+  assert.equal((await upload(list)).status, 200);
+  const rows = await read();
+  assert.deepEqual(rows.map(r => r.name), ['Roti', 'Masala Dosa', 'Idli', 'Dal Fry', 'Rajma']);
+  assert.equal(rows[1].id, 'b');
+  assert.equal(rows[1].category, 'South Indian');
+  assert.equal(rows[4].status, 'in_review');
+  assert.equal(rows[4].asset, undefined);
+  assert.equal(rows[4].fileSizeKb, 0);
+  await changeAssetStatus(f.db, 'waiting', 'rejected', 'Try again');
+  assert.equal((await read())[0].name, 'Rajma');
+  assert.equal((await upload('item_name,menu_category\nIdli,Breakfast')).status, 200);
+  assert.deepEqual((await read()).slice(0, 3).map(r => r.name), ['Idli', 'Rajma', 'Roti']);
+  assert.equal((await upload('', 'clear')).status, 200);
+  const cleared = await read();
+  assert.equal(cleared.length, 5);
+  assert.ok(cleared.every(r => !r.priority));
+  assert.equal(cleared[1].id, 'b');
+});
+
+test('renamed copies are skipped before upload, different same-size photos are kept', async () => {
+  const first = new File(['photo'], 'a.jpg');
+  const other = new File(['image'], 'a.jpg');
+  const copy = new File(['photo'], 'renamed.jpg');
+  const files = await distinctPhotos([first, copy, other]);
+  assert.equal(files.length, 2);
+  assert.equal(files[0], first);
+  assert.equal(files[1], other);
+});
+
+test('gallery collapses repeated content without deleting storage or inventory', async t => {
+  const f = fixture(t, [
+    sample('a', { dishName: 'Tea', universalName: 'tea', sha256Hash: 'same' }),
+    sample('b', { dishName: 'Chai', universalName: 'chai', sha256Hash: 'same' }),
+  ]);
+  await f.db.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').bind('app-data/dataset-targets.json', JSON.stringify([
+    { id: 'one', name: 'Tea', universalSlug: 'tea' }, { id: 'two', name: 'Chai', universalSlug: 'chai' },
+  ]), '').run();
+  const response = await f.call('/api/images/catalog?view=gallery');
+  assert.equal((await response.json() as {count: number}).count, 1);
+  assert.equal((await listAssets(f.db)).length, 2);
+});
+
+test('simultaneous priority imports retain both lists and a shared dish only once', async t => {
+  const f = fixture(t);
+  const prioritize = (rawText: string) => f.call('/api/dataset/targets/import', {
+    method: 'POST', headers: { ...admin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rawText, queueAction: 'prepend' }),
+  });
+  const responses = await Promise.all([prioritize('Tea\nRoti'), prioritize('Coffee\nROTI')]);
+  assert.deepEqual(responses.map(r => r.status), [200, 200]);
+  const response = await f.call('/api/dataset/targets', { headers: admin });
+  const { rows } = await response.json() as { rows: { universalSlug: string; priority: number }[] };
+  assert.deepEqual(rows.map(r => r.priority), [1, 2, 3]);
+  assert.deepEqual(rows.map(r => r.universalSlug).sort(), ['coffee', 'roti', 'tea']);
 });

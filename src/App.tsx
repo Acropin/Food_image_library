@@ -32,8 +32,8 @@ import {
 } from 'lucide-react';
 import type { ImageAsset, MlInspectionResult } from './lib/images/types';
 import type { InventoryTableRow } from './lib/server/dataset-target-store';
-import { inventoryKey } from './lib/images/inventory-match';
-import { batchForm, batchPhotos, resolveBatch, type BatchPhoto } from './lib/client/batch-dishes';
+import { distinctGallery, inventoryKey } from './lib/images/inventory-match';
+import { distinctPhotos, batchForm, batchPhotos, resolveBatch, type BatchPhoto } from './lib/client/batch-dishes';
 import { dishNameError } from './lib/images/submission-name';
 import { photoError, submitPhoto, uploadRights, PhotoSignInRequired, type ContributionLicense } from './lib/client/photo-upload';
 import { apiFetch } from './lib/client/api';
@@ -280,7 +280,7 @@ export default function App() {
     for (const { status, asset } of datasetData?.rows ?? []) {
       if (status === 'available' && asset && asset.visibility !== 'private') unique.set(asset.id, asset);
     }
-    return [...unique.values()].sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+    return distinctGallery([...unique.values()].sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')));
   }, [accessState, datasetData, visitorCatalog]);
   const [assetSearch, setAssetSearch] = useState<string>('');
 
@@ -803,19 +803,20 @@ export default function App() {
   };
 
   // Import CSV or Excel Data
-  const handleImportCsvOrExcel = async (rawText: string) => {
+  const handleImportCsvOrExcel = async (rawText: string, queueAction?: 'prepend' | 'clear') => {
     const res = await apiFetch('/api/dataset/targets/import', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ rawText }),
+      body: JSON.stringify({ rawText, queueAction }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({})) as { error?: string };
       throw new Error(body.error || `Import failed with status ${res.status}.`);
     }
-    const body = await res.json() as { datasetStatus?: DatasetResponse };
+    const body = await res.json() as { datasetStatus?: DatasetResponse; duplicates?: number; addedCount?: number };
     if (body.datasetStatus) setDatasetData(inventoryData(body.datasetStatus));
     else await fetchDataset();
+    return { added: body.addedCount ?? 0, duplicates: body.duplicates ?? 0 };
   };
 
   // Add Target Dish
@@ -2109,16 +2110,30 @@ const data = await response.json();`}</pre>
                         multiple
                         className="hidden"
                         disabled={isProcessing}
-                        onChange={(e) => {
+                        onChange={async (e) => {
                           const files = Array.from(e.target.files || []);
-                          const invalid = files.filter(file => photoError(file));
-                          const valid = files.filter(file => !photoError(file));
-                          // Never shift the selected dish onto another file if the first is invalid.
-                          setBulkFiles(batchPhotos(valid, valid[0] === files[0] ? dishTitle : ''));
-                          setBulkWarning(invalid.length ? invalid.length + ' excluded. ' + invalid[0].name + ' — ' + photoError(invalid[0]) : null);
-                          setErrorMessage(null);
-                          setBulkProgress(null);
                           e.target.value = '';
+                          if (!files.length) return;
+                          setIsProcessing(true);
+                          setBulkFiles([]);
+                          try {
+                            const invalid = files.filter(file => photoError(file));
+                            const eligible = files.filter(file => !photoError(file));
+                            const valid = await distinctPhotos(eligible);
+                            const repeats = eligible.length - valid.length;
+                            // Never shift the selected dish onto another file if the first is invalid.
+                            setBulkFiles(batchPhotos(valid, valid[0] === files[0] ? dishTitle : ''));
+                            setBulkWarning([
+                              repeats ? repeats + ' duplicate photo(s) skipped.' : '',
+                              invalid.length ? invalid.length + ' excluded. ' + invalid[0].name + ' — ' + photoError(invalid[0]) : '',
+                            ].filter(Boolean).join(' ') || null);
+                            setErrorMessage(null);
+                            setBulkProgress(null);
+                          } catch {
+                            setBulkWarning('Cannot read the selected photos. Choose them again.');
+                          } finally {
+                            setIsProcessing(false);
+                          }
                         }}
                       />
                     </label>
@@ -2267,7 +2282,7 @@ const data = await response.json();`}</pre>
                           .filter((r) => r.status === 'missing')
                           .map((r) => (
                             <option key={r.id} value={r.id}>
-                              {r.name} ({r.category}{r.dietary !== 'unknown' ? ` · ${r.dietary}` : ''})
+                              {r.priority ? '★ ' : ''}{r.name} ({r.category}{r.dietary !== 'unknown' ? ` · ${r.dietary}` : ''})
                             </option>
                           ))}
                       </select>

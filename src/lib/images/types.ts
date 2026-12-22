@@ -178,6 +178,7 @@ export interface ImageAsset {
 }
 
 export interface DatasetTargetItem {
+  priority?: number;
   id: string;
   name: string;
   universalSlug: string;

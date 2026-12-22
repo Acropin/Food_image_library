@@ -103,7 +103,7 @@ function parseDietary(primary: string, vegetarian: string, rowNumber: number): D
 }
 
 /** Parse a header-based CSV/TSV or the legacy Name,Category,Dietary,Region,Notes row format. */
-export function parseDatasetTargetImport(input: string): DatasetTargetImportRow[] {
+export function parseDatasetTargetImport(input: string, allowNamesOnly = false): DatasetTargetImportRow[] {
   if (typeof input !== 'string' || !input.trim()) {
     throw new Error('Choose a non-empty CSV/TSV file or paste spreadsheet rows.');
   }
@@ -111,12 +111,13 @@ export function parseDatasetTargetImport(input: string): DatasetTargetImportRow[
   const firstLine = input.replace(/^\uFEFF/u, '').split(/\r?\n/u).find((line) => line.trim()) ?? '';
   const delimiter = detectDelimiter(firstLine);
   const rows = parseDelimitedRows(input, delimiter);
-  if (rows.length < 2) throw new Error('The file must include a header row and at least one dish row.');
+  if (!allowNamesOnly && rows.length < 2) throw new Error('The file must include a header row and at least one dish row.');
 
+  if (!rows.length) throw new Error('Enter at least one dish.');
   const headers = rows[0];
   const nameColumn = columnIndex(headers, ['name', 'dishname', 'itemname', 'foodname', 'title']);
   const categoryColumn = columnIndex(headers, ['category', 'menucategory', 'course']);
-  const hasHeader = nameColumn >= 0 && categoryColumn >= 0;
+  const hasHeader = nameColumn >= 0 && (allowNamesOnly || categoryColumn >= 0);
   const header = hasHeader ? headers : [];
   const startAt = hasHeader ? 1 : 0;
   const nameIndex = hasHeader ? columnIndex(header, ['name', 'dishname', 'itemname', 'foodname', 'title']) : 0;
@@ -127,7 +128,7 @@ export function parseDatasetTargetImport(input: string): DatasetTargetImportRow[
   const notesIndex = hasHeader ? columnIndex(header, ['notes', 'description', 'details']) : 4;
   const sourceIdIndex = hasHeader ? columnIndex(header, ['itemid', 'id', 'sourceid']) : -1;
 
-  if (nameIndex < 0 || categoryIndex < 0) {
+  if (nameIndex < 0 || (!allowNamesOnly && categoryIndex < 0)) {
     throw new Error('Could not find dish name and category columns. Expected headers such as item_name and menu_category.');
   }
 
@@ -139,14 +140,14 @@ export function parseDatasetTargetImport(input: string): DatasetTargetImportRow[
     const sourceRow = index + 1;
     if (!name && !category && row.every((cell) => !cell)) continue;
     if (!name) throw new Error(`Row ${sourceRow}: dish name is required.`);
-    if (!category) throw new Error(`Row ${sourceRow}: category is required.`);
+    if (!allowNamesOnly && !category) throw new Error(`Row ${sourceRow}: category is required.`);
 
     const primaryDiet = valueAt(row, dietIndex);
     const vegetarian = valueAt(row, vegetarianIndex);
     parsed.push({
       sourceId: valueAt(row, sourceIdIndex) || undefined,
       name,
-      category,
+      category: category || 'Uncategorized',
       dietary: parseDietary(primaryDiet, vegetarian, sourceRow),
       region: valueAt(row, regionIndex) || undefined,
       notes: valueAt(row, notesIndex) || undefined,
