@@ -2,7 +2,7 @@
  
 An open-source library of food images for restaurant menus and food apps.
  
-> **Status:** Early stage. Package version 0.1.0 has no images yet. You can help add the first ones.
+> **Status:** Early stage. Package version 0.1.0 has 80 images yet. You can help add the first ones.
  
 ## Problem it solves
  
