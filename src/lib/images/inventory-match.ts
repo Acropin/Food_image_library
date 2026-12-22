@@ -4,7 +4,7 @@ import { dishNameError } from './submission-name.js';
 // Legacy CSV slugs may use spaces or underscores. Avoid fuzzy matches
 // here: a similar dish still needs its own photo.
 export function inventoryKey(value?: string) {
-  return value?.trim().toLowerCase().replace(/[ _-]+/g, '-') ?? '';
+  return value?.trim().toLowerCase().replace(/[\s_-]+/g, '-') ?? '';
 }
 
 export function indexInventoryAssets<T extends ImageAsset>(assets: T[], targets: DatasetTargetItem[]) {
@@ -46,4 +46,29 @@ export function hasTarget(targets: DatasetTargetItem[], asset: ImageAsset) {
   const name = inventoryKey(asset.dishName);
   return targets.some(t => inventoryKey(t.universalSlug) === slug ||
     t.id === asset.canonicalDishId || inventoryKey(t.name) === name);
+}
+
+export function distinctGallery<T extends ImageAsset>(photos: T[]) {
+  const seen = new Set<string>();
+  return photos.filter(photo => {
+    const key = photo.sha256Hash || photo.id;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+// Keep legacy rows in storage for references. Display a repeated name only
+// once per region, preferring a completed photo over a second upload prompt.
+export function inventoryRows<T extends { name: string; region?: string; status: string; priority?: number }>(rows: T[]) {
+  const unique = new Map<string, T>();
+  const score = (row: T) => row.status === 'missing' ? 0 : ['approved', 'available'].includes(row.status) ? 2 : 1;
+  for (const row of rows) {
+    const key = inventoryKey(row.name) + '/' + inventoryKey(row.region);
+    const prior = unique.get(key);
+    if (!prior || score(row) > score(prior) || (score(row) === score(prior) && row.priority && !prior.priority)) {
+      unique.set(key, row);
+    }
+  }
+  return [...unique.values()];
 }

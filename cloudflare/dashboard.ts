@@ -28,9 +28,10 @@ import { CANONICAL_DISHES } from '../src/lib/catalog/canonical-dishes';
 import { matchCanonicalDish } from '../src/lib/catalog/matcher';
 import { menuImageQuality } from '../src/lib/images/delivery-policy';
 import { previewWatermark, previewWatermarkWidth } from '../src/lib/images/preview-watermark';
-import { indexInventoryAssets } from '../src/lib/images/inventory-match';
+import { distinctGallery, indexInventoryAssets, inventoryKey, inventoryRows } from '../src/lib/images/inventory-match';
 import { dishNameError } from '../src/lib/images/submission-name';
 import { toUniversalFoodName } from '../src/lib/images/universal-naming';
+import { priorityFirst, priorityItems, updateQueue } from '../src/lib/import/priority-inventory';
 import { parseDatasetTargetImport } from '../src/lib/import/dataset-target-import';
 import { buildMonthlyContributorLeaderboard } from '../src/lib/server/contributor-rewards';
 import type { ContributorAccessStatus, ContributorProfile } from '../src/lib/server/contributor-store';
@@ -918,8 +919,11 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         listAssetsByStatus(env.DB, 'approved'),
       ]);
       const index = indexInventoryAssets(approved.filter(isPublicImage), targets);
-      const matched = new Set(targets.map(t => index.find(t)?.id));
-      const assets = approved.filter(a => matched.has(a.id)).map(asset => ({
+      const matched = new Set(inventoryRows(targets.map(t => {
+        const asset = index.find(t);
+        return { name: t.name, region: t.region, status: asset ? 'approved' : 'missing', id: asset?.id };
+      })).map(row => row.id));
+      const assets = distinctGallery(approved.filter(a => matched.has(a.id))).map(asset => ({
         ...asset, publicUrl: asset.preview480Key ? versionPath(asset) : asset.publicUrl,
       }));
       return json({ assets, count: assets.length }, 200, { 'Cache-Control': 'private, no-store' });
@@ -1412,9 +1416,10 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     ]);
     const approvedIndex = indexInventoryAssets(approvedAssets.filter(isPublicImage), targets);
     const visiblePending = pendingAssets.filter(asset => asset.visibility !== 'private' && canReadImage(asset, access));
-    const pendingIndex = indexInventoryAssets(visiblePending, targets);
+    // Show that another contributor has claimed the dish, without exposing their submission.
+    const pendingIndex = indexInventoryAssets(pendingAssets.filter(a => a.visibility !== 'private'), targets);
     const makeRow = (t: DatasetTargetItem, approved?: DashboardAsset, pending?: DashboardAsset) => {
-      const sourceAsset = approved ?? pending;
+      const sourceAsset = approved ?? (pending && canReadImage(pending, access) ? pending : undefined);
       const asset = sourceAsset ? {
         ...sourceAsset,
         publicUrl: sourceAsset.preview480Key && isPublicImage(sourceAsset) ? versionPath(sourceAsset) : sourceAsset.publicUrl,
@@ -1432,17 +1437,17 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         mlVerified: asset?.acropinMetadata?.mlVerified ?? false,
       };
     };
-    const rows = targets.map((target) => {
+    const rows = inventoryRows(targets.map((target) => {
       const approved = approvedIndex.find(target);
       return makeRow(target, approved, approved ? undefined : pendingIndex.find(target));
-    });
+    }));
     const completedCount = rows.filter((r) => r.status === 'approved').length;
     const pendingCount = rows.filter((r) => r.status === 'pending_review').length;
     const missingCount = rows.filter((r) => r.status === 'missing').length;
     const totalTargetDishes = rows.length;
     const coveragePercent = totalTargetDishes > 0 ? Math.round(completedCount * 1000 / totalTargetDishes) / 10 : 0;
     return json({
-      rows,
+      rows: priorityFirst(rows),
       total: totalTargetDishes,
       totalTargetDishes,
       completedCount,
@@ -1460,8 +1465,21 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   }
 
   if (pathname === '/api/dataset/targets/import' && method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as { rawText?: string; csvText?: string };
+    if (access.role !== 'admin') return json({ error: 'Owner access required.' }, 403);
+    const body = (await request.json().catch(() => ({}))) as { rawText?: string; csvText?: string; queueAction?: string };
     const inputText = typeof body.rawText === 'string' ? body.rawText : typeof body.csvText === 'string' ? body.csvText : '';
+    if (body.queueAction !== undefined) {
+      if (body.queueAction !== 'prepend' && body.queueAction !== 'clear') return json({ error: 'Unknown priority action.' }, 400);
+      let incoming;
+      try {
+        incoming = priorityItems(inputText, body.queueAction);
+      } catch (error) {
+        return json({ error: error instanceof Error ? error.message : 'Invalid list.' }, 400);
+      }
+      const saved = await mutateKvJson(env.DB, TARGETS_KV_KEY, [] as DatasetTargetItem[],
+        current => updateQueue(current, incoming));
+      return json({ success: true, ...saved });
+    }
     let imported;
     try {
       imported = parseDatasetTargetImport(inputText);
@@ -1470,11 +1488,13 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     }
     const importedResult = await mutateKvJson<DatasetTargetItem[], { addedCount: number; total: number }>(env.DB, TARGETS_KV_KEY, [], (existing) => {
       const merged = [...existing];
-      const seenSlugs = new Set(existing.map((item) => item.universalSlug));
+      const seenSlugs = new Set(existing.map(item => inventoryKey(item.universalSlug)));
+      const seenNames = new Set(existing.map(item => inventoryKey(item.name)));
       let addedCount = 0;
       for (const row of imported) {
         const slug = toUniversalFoodName(row.name).universalName;
-        if (!slug || seenSlugs.has(slug)) continue;
+        if (!slug || seenSlugs.has(slug) || seenNames.has(inventoryKey(row.name))) continue;
+        seenNames.add(inventoryKey(row.name));
         seenSlugs.add(slug);
         addedCount += 1;
         merged.push({
@@ -1509,7 +1529,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       createdAt: new Date().toISOString(),
     };
     const target = await mutateKvJson<DatasetTargetItem[], { target: DatasetTargetItem; created: boolean }>(env.DB, TARGETS_KV_KEY, [], (existing) => {
-      const duplicate = existing.find((item) => item.universalSlug === universalSlug);
+      const duplicate = existing.find(item => inventoryKey(item.universalSlug) === universalSlug || inventoryKey(item.name) === inventoryKey(name));
       if (duplicate) return { value: existing, result: { target: duplicate, created: false } };
       return { value: [...existing, created], result: { target: created, created: true } };
     });

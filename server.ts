@@ -74,6 +74,8 @@ import {
 import { CANONICAL_DISHES } from './src/lib/catalog/canonical-dishes.js';
 import { matchCanonicalDish } from './src/lib/catalog/matcher.js';
 import { generateImportPreview, commitMenuImport } from './src/lib/import/menu-importer.js';
+import { distinctGallery } from './src/lib/images/inventory-match.js';
+import { priorityItems } from './src/lib/import/priority-inventory.js';
 import { parseDatasetTargetImport } from './src/lib/import/dataset-target-import.js';
 import { inspectFoodImageWithMl } from './src/lib/server/ml-anti-corruption.js';
 import { fetchRemoteImage } from './src/lib/server/remote-image.js';
@@ -85,6 +87,7 @@ import {
   addTargetItem,
   publishProposedDish,
   bulkImportTargets,
+  updateInventoryPriority,
   deleteTargetItem,
   computeDatasetStatus,
   flushTargets,
@@ -1007,7 +1010,7 @@ app.get('/api/images/catalog', async (req, res) => {
     const approved = getAllAssets({ status: 'approved' });
     const matched = await withFreshTargetDataset(() =>
       new Set(computeDatasetStatus(approved).completedDishes.map(d => d.asset.id)));
-    const assets = approved.filter(a => matched.has(a.id));
+    const assets = distinctGallery(approved.filter(a => matched.has(a.id)));
     res.set('Cache-Control', 'private, no-store').json({ assets, total: assets.length });
     return;
   }
@@ -1410,28 +1413,23 @@ app.post('/api/ml/inspect', upload.single('image'), async (req, res) => {
   }
 });
 
-// Real-time Excel-like Inventory Dashboard: live missing vs completed dishes
-app.get('/api/menu-tasks', async (_req, res) => {
+// A reserved dish is visible, but its pending photo belongs to the submitter.
+app.get(['/api/menu-tasks', '/api/dataset/targets'], async (req, res) => {
   try {
     const status = await withFreshTargetDataset(() => {
       const approved = getAllAssets({ status: 'approved' });
       const pending = getAllAssets({ status: 'pending_review' });
       return computeDatasetStatus(approved, pending);
     });
-    res.json(status);
-  } catch (err: unknown) {
-    res.status(503).json({ error: err instanceof Error ? err.message : 'Could not refresh the shared menu inventory.' });
-  }
-});
-
-// Live Target Dataset & Excel Spreadsheet Endpoint
-app.get('/api/dataset/targets', async (_req, res) => {
-  try {
-    const status = await withFreshTargetDataset(() => {
-      const approved = getAllAssets({ status: 'approved' });
-      const pending = getAllAssets({ status: 'pending_review' });
-      return computeDatasetStatus(approved, pending);
-    });
+    const access = getRequestAccess(req);
+    for (const row of status.rows) {
+      if (row.status === 'in_review' && row.asset &&
+          !canReadImageAsset('pending_review', row.asset.contributorId, access)) {
+        delete row.asset;
+        row.fileSizeKb = 0;
+        row.variantsAvailable = [];
+      }
+    }
     res.setHeader('Cache-Control', 'no-store, max-age=0');
     res.json(status);
   } catch (err: unknown) {
@@ -1442,7 +1440,21 @@ app.get('/api/dataset/targets', async (_req, res) => {
 // Bulk Import or Paste Excel/CSV Menu Data into Database
 app.post('/api/dataset/targets/import', async (req, res) => {
   try {
-    const { items, rawText, replaceExisting } = req.body;
+    const { items, rawText, replaceExisting, queueAction } = req.body;
+    if (queueAction !== undefined) {
+      if (queueAction !== 'prepend' && queueAction !== 'clear') {
+        res.status(400).json({ error: 'Unknown priority action.' });
+        return;
+      }
+      const incoming = priorityItems(rawText, queueAction);
+      const result = await withFreshTargetDataset(async () => {
+        const saved = updateInventoryPriority(incoming);
+        await flushTargets();
+        return saved;
+      });
+      res.json({ success: true, ...result });
+      return;
+    }
     if (replaceExisting !== undefined && typeof replaceExisting !== 'boolean') {
       res.status(400).json({ error: 'replaceExisting must be true or false.' });
       return;

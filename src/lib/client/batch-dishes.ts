@@ -34,3 +34,21 @@ export function batchForm(photo: ReturnType<typeof resolveBatch>[number]) {
   else form.append('proposeDish', 'true');
   return form;
 }
+
+// Only equal-sized files can be identical. Read one at a time on phones.
+export async function distinctPhotos(files: File[]) {
+  const sizes = new Map<number, number>();
+  for (const file of files) sizes.set(file.size, (sizes.get(file.size) ?? 0) + 1);
+  const seen = new Set<string>();
+  const unique: File[] = [];
+  for (const file of files) {
+    if (sizes.get(file.size)! > 1 && globalThis.crypto?.subtle) {
+      const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+      const key = new Uint8Array(digest).join('.');
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+    unique.push(file);
+  }
+  return unique;
+}
