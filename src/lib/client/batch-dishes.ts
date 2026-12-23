@@ -1,3 +1,5 @@
+import { dishLookup } from './priority-check.js';
+import { prioritySlug } from '../import/priority-inventory.js';
 import { dishNameError } from '../images/submission-name';
 import type { InventoryTableRow } from '../server/dataset-target-store';
 
@@ -12,14 +14,15 @@ const key = (name: string) => name.trim().toLowerCase().replace(/[\s_-]+/gu, ' '
 
 // Resolve all assignments against the current inventory before sending any requests.
 export function resolveBatch(photos: BatchPhoto[], rows: Dish[]) {
-  const inventory = new Map(rows.map(row => [key(row.name), row]));
+  const inventory = dishLookup(rows);
   const seen = new Set<string>();
   return photos.map(({ file, name }, index) => {
     const error = dishNameError(name);
     if (error) throw new Error(`Photo ${index + 1}: ${error}`);
-    const dish = inventory.get(key(name));
+    const dish = inventory(name);
+    if (dish === null) throw new Error(`Photo ${index + 1}: Multiple dishes match. Use the individual inventory selector.`);
     if (dish && dish.status !== 'missing') throw new Error(`${dish.name} already has a photo or is in review.`);
-    const identity = key(dish?.universalSlug || name);
+    const identity = dish ? key(dish.universalSlug) : prioritySlug(name) || key(name);
     if (seen.has(identity)) throw new Error(`Choose only one photo for ${name}.`);
     seen.add(identity);
     return { file, name: dish?.name ?? name.trim(), slug: dish?.universalSlug };

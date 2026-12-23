@@ -5,6 +5,11 @@ import { parseDatasetTargetImport } from './dataset-target-import.js';
 
 export type QueueAction = 'prepend' | 'clear';
 
+export function prioritySlug(name: string) {
+  return name.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+}
+
 export function priorityItems(raw: string, action: QueueAction): DatasetTargetItem[] {
   if (action === 'clear') return [];
   if (typeof raw !== 'string' || !raw.trim() || raw.length > 3 * 1024 * 1024) {
@@ -16,8 +21,7 @@ export function priorityItems(raw: string, action: QueueAction): DatasetTargetIt
     if (error) throw new Error(error);
     // Avoid the fuzzy catalog matcher here. Similar names and different
     // portion sizes must not silently collapse into a single priority.
-    const universalSlug = row.name.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+    const universalSlug = prioritySlug(row.name);
     if (!universalSlug || universalSlug.length > 100) throw new Error('Invalid dish name: ' + row.name);
     return {
       id: crypto.randomUUID(), name: row.name, category: row.category, dietary: row.dietary,

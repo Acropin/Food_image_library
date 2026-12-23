@@ -11,6 +11,8 @@ import path from 'node:path';
 import type { ImageAsset } from '../images/types.js';
 import { fullDishPrompt } from '../images/dish-prompt.js';
 import { parseDatasetTargetImport } from './dataset-target-import.js';
+import { checkPriorities, dishLookup } from '../client/priority-check.js';
+import { priorityItems } from './priority-inventory.js';
 
 test('menu CSV imports retain veg and non-veg values from both supported columns', () => {
   const rows = parseDatasetTargetImport([
@@ -81,4 +83,34 @@ test('inventory prompts change only the literal food name and retain output cons
     assert.equal(fullDishPrompt(name), prompt.replace('Masala Dosa', () => name));
   }
   assert.equal(fullDishPrompt('  '), '');
+});
+
+test('priority popup excludes completed, pending, queued and repeated dishes before submit', () => {
+  const lookup = dishLookup([
+    { name: 'Dal Fry', universalSlug: 'yellow-dal', status: 'available', dietary: 'veg' },
+    { name: 'Rajma', universalSlug: 'rajma', status: 'in_review', dietary: 'veg' },
+    { name: 'Dosa', universalSlug: 'dosa', status: 'missing', priority: 1, dietary: 'veg' },
+    { name: 'Masala Dosa', universalSlug: 'masala-dosa', status: 'missing', dietary: 'veg' },
+  ] as const);
+  const all = checkPriorities('DAL   FRY\nyellow_dal\nRajma\nDosa', lookup);
+  assert.equal(all.text, '');
+  assert.deepEqual([...all.skipped.get('Photo already available')!], ['Dal Fry']);
+  const mixed = checkPriorities('Dal Fry\nMasala_Dosa\nRoti\nROTI\nRoti (Large)', lookup);
+  assert.equal(mixed.count, 3);
+  assert.deepEqual(priorityItems(mixed.text, 'prepend').map(r => r.name), ['Masala Dosa', 'Roti', 'Roti (Large)']);
+});
+
+test('ambiguous names stay out of the queue and eligible spreadsheet metadata survives', () => {
+  const lookup = dishLookup([
+    { name: 'Curry', universalSlug: 'north-curry', status: 'missing', dietary: 'veg' },
+    { name: 'Curry', universalSlug: 'south-curry', status: 'available', dietary: 'veg' },
+  ] as const);
+  const result = checkPriorities('item_name,item_id,region,category,description\nCurry,1,North,Main,\nTea,2,South,Drinks,"Hot, ""strong"""', lookup);
+  assert.equal(result.count, 1);
+  assert.ok(result.skipped.get('Check dish match')?.has('Curry'));
+  assert.equal(checkPriorities('north-curry', lookup).text, '');
+  assert.equal(checkPriorities('item_name,region\nDosa,North\nDosa,South', lookup).text, '');
+  assert.deepEqual(parseDatasetTargetImport(result.text), [
+    { name: 'Tea', sourceId: '2', dietary: 'unknown', region: 'South', category: 'Drinks', notes: 'Hot, "strong"' },
+  ]);
 });
