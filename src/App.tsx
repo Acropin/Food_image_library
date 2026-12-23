@@ -32,7 +32,8 @@ import {
 } from 'lucide-react';
 import type { ImageAsset, MlInspectionResult } from './lib/images/types';
 import type { InventoryTableRow } from './lib/server/dataset-target-store';
-import { distinctGallery, inventoryKey } from './lib/images/inventory-match';
+import { dishLookup } from './lib/client/priority-check';
+import { distinctGallery } from './lib/images/inventory-match';
 import { distinctPhotos, batchForm, batchPhotos, resolveBatch, type BatchPhoto } from './lib/client/batch-dishes';
 import { dishNameError } from './lib/images/submission-name';
 import { photoError, submitPhoto, uploadRights, PhotoSignInRequired, type ContributionLicense } from './lib/client/photo-upload';
@@ -494,7 +495,8 @@ export default function App() {
     if (accessState !== 'authenticated' || (activeTab !== 'inventory' && activeTab !== 'assets')) return;
 
     const refreshWhenVisible = () => {
-      if (document.visibilityState !== 'visible') return;
+      // Returning from the priority file picker must not trigger a separate catalog request.
+      if (document.visibilityState !== 'visible' || document.getElementById('priority-import')) return;
       const now = Date.now();
       if (inventoryRequest.current || now - lastDatasetFocusRefresh.current < 2_000) return;
       void fetchDataset();
@@ -627,13 +629,20 @@ export default function App() {
       }
       return;
     }
+    if (!datasetData && !isPrivateCustomerUpload) {
+      setErrorMessage('Load inventory before submitting a photo. Refresh inventory and try again.');
+      return;
+    }
     if (inputMode !== 'bulk' && selectedTargetId && selectedTarget?.status !== 'missing') {
       setErrorMessage('This dish is no longer missing a photo. Choose another dish from inventory.');
       return;
     }
     if (inputMode !== 'bulk' && !selectedTarget && dishTitle) {
-      const key = inventoryKey(dishTitle);
-      const existing = datasetData?.rows.find(r => inventoryKey(r.name) === key || inventoryKey(r.universalSlug) === key);
+      const existing = dishLookup(datasetData?.rows ?? [])(dishTitle);
+      if (existing === null) {
+        setErrorMessage('Multiple inventory dishes match. Choose the exact dish from the food list.');
+        return;
+      }
       if (existing) {
         setErrorMessage(existing.status === 'missing'
           ? 'This dish is already in inventory. Select it from the food list.'
@@ -2037,6 +2046,7 @@ const data = await response.json();`}</pre>
             missingCount={datasetData?.missingCount || 0}
             pendingCount={datasetData?.pendingCount || 0}
             coveragePercent={datasetData?.coveragePercent || 0}
+            inventoryReady={datasetData !== null && !isLoadingDataset}
             isLoading={isLoadingDataset}
             onRefresh={fetchDataset}
             onSelectForContribution={handleSelectForContribution}
