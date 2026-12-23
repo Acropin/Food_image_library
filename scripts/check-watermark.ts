@@ -1,6 +1,6 @@
 import sharp from 'sharp';
 
-// The control is solid gray. Require contrasting lettering in the stamp region
+// The control is solid gray. Require a contrasting smiley in the stamp region
 // and an unchanged area outside it. A header alone cannot confirm compositing.
 export async function hasWatermark(buffer: ArrayBuffer) {
   if (buffer.byteLength > 65 * 1024) return false;
@@ -10,11 +10,11 @@ export async function hasWatermark(buffer: ArrayBuffer) {
   const pixels = await image.greyscale().raw().toBuffer();
   let light = 0, dark = 0;
   for (let i = 0; i < pixels.length; i++) {
-    if (i >= 480 * 100 && Math.abs(pixels[i] - 128) > 12) return false;
-    if (i < 480 * 80 && i % 480 < 340) {
+    if ((i >= 480 * 64 || i % 480 >= 64) && Math.abs(pixels[i] - 128) > 12) return false;
+    if (i < 480 * 54 && i % 480 < 54) {
       if (pixels[i] > 170) light++;
-      if (pixels[i] < 90) dark++;
+      if (pixels[i] < 108) dark++;
     }
   }
-  return light > 100 && dark > 100;
+  return light > 900 && dark > 55;
 }

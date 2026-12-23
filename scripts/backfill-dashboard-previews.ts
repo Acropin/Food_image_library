@@ -1,7 +1,9 @@
-type Asset = { id: string; storageKey: string; approvalStatus: string; preview480Key?: string };
+type Asset = { id: string; storageKey: string; approvalStatus: string; visibility?: string; preview480Key?: string };
 
 const args = new Set(process.argv.slice(2));
-const modes = ['--apply', '--publish-all', '--require-ready', '--enable-prebuilt', '--legacy'];
+const smiley = args.has('--smiley');
+if (smiley && [...args].some(arg => !['--smiley', '--apply'].includes(arg))) throw new Error('Use --smiley alone or with --apply.');
+const modes = ['--smiley', '--apply', '--publish-all', '--require-ready', '--enable-prebuilt', '--legacy'];
 if ([...args].some((arg) => !modes.includes(arg)) ||
     (args.has('--publish-all') && !args.has('--apply')) ||
     (args.has('--apply') && args.has('--enable-prebuilt')) ||
@@ -19,7 +21,7 @@ const request = (path: string, method = 'GET', body?: unknown) => fetch(new URL(
   body: body ? JSON.stringify(body) : undefined,
   redirect: 'error', signal: AbortSignal.timeout(45_000),
 });
-const previewPath = (id: string) => '/api/images/collection/' + encodeURIComponent(id) + '/preview';
+const previewPath = (id: string) => '/api/images/collection/' + encodeURIComponent(id) + (smiley ? '/preview?badge=smiley' : '/preview');
 
 async function changeMode(mode: 'legacy' | 'prebuilt') {
   const result = await request('/api/admin/preview-rollout', 'PUT', { mode });
@@ -30,11 +32,15 @@ async function changeMode(mode: 'legacy' | 'prebuilt') {
 async function inventory() {
   const response = await request('/api/images/catalog');
   if (!response.ok) throw new Error(`Could not read the owner catalog (HTTP ${response.status}).`);
-  const { assets } = await response.json() as { assets: Asset[] };
-  if (!Array.isArray(assets)) throw new Error('Invalid owner catalog response.');
+  const { assets: catalog } = await response.json() as { assets: Asset[] };
+  if (!Array.isArray(catalog)) throw new Error('Invalid owner catalog response.');
+  // No per-image reads for a badge refresh. R2 keys identify completed work.
+  const assets = smiley ? catalog.filter(a => a.approvalStatus === 'approved' &&
+    (a.visibility ?? 'public') === 'public') : catalog;
   const entries: { asset: Asset; ready: boolean }[] = [];
   for (let offset = 0; offset < assets.length; offset += 8) {
     entries.push(...await Promise.all(assets.slice(offset, offset + 8).map(async (asset) => {
+      if (smiley) return { asset, ready: asset.preview480Key === `food-assets/${asset.id}/v1/smiley/preview-480.webp` };
       if (!asset.preview480Key) return { asset, ready: false };
       const result = await request(previewPath(asset.id), 'HEAD');
       if (![204, 404].includes(result.status)) throw new Error(`Preview probe failed for ${asset.id} (HTTP ${result.status}).`);
