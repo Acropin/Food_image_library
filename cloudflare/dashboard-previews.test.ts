@@ -2116,3 +2116,30 @@ test('simultaneous priority imports retain both lists and a shared dish only onc
   assert.deepEqual(rows.map(r => r.priority), [1, 2, 3]);
   assert.deepEqual(rows.map(r => r.universalSlug).sort(), ['coffee', 'roti', 'tea']);
 });
+
+test('smiley refresh replaces an existing badge once and preserves menu links until revocation', async t => {
+  const oldKey = 'food-assets/badge/v1/preview-480.webp';
+  const asset = sample('badge', { preview480Key: oldKey });
+  const f = fixture(t, [asset]);
+  const master = await sharp({ create: { width: 480, height: 160, channels: 3, background: '#808080' } }).webp().toBuffer();
+  f.objects.set(asset.storageKey, master);
+  f.objects.set(oldKey, fakeWebp);
+  const oldUrl = versionPath(asset);
+  assert.equal((await f.call(oldUrl)).status, 200);
+  const path = '/api/images/collection/badge/preview?badge=smiley';
+  const post = { method: 'POST', headers: admin };
+  const response = await f.call(path, post, { ...f.env, IMAGES: testBinding() });
+  assert.equal(response.status, 200);
+  assert.equal(f.objects.get(asset.storageKey), master);
+  assert.equal(f.objects.has(oldKey), false);
+  assert.equal(f.entries.has(oldUrl), false);
+  const current = await assetById(f.db, asset.id);
+  assert.ok(current);
+  assert.notEqual(versionPath(current), oldUrl);
+  for (const url of [oldUrl, versionPath(current)]) {
+    assert.ok(await hasWatermark(await (await f.call(url)).arrayBuffer()));
+  }
+  assert.deepEqual(await (await f.call(path, post)).json(), { id: asset.id, status: 'already-ready' });
+  await f.call('/api/images/catalog/badge/status', { method: 'PATCH', headers: admin, body: '{"status":"revoked"}' });
+  assert.equal((await f.call(oldUrl)).status, 403);
+});

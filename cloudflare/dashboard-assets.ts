@@ -4,6 +4,7 @@ import type { ImageAsset, AssetApprovalStatus } from '../src/lib/images/types';
 export type DashboardAsset = ImageAsset & {
   /** Version marker is written only after the immutable public R2 mirror exists. */
   publicPreviewVersion?: string;
+  previousBadgeVersion?: string;
 };
 const catalogKey = 'app-data/catalog.json';
 const decode = (row: { data: string } | null) => row ? JSON.parse(row.data) as DashboardAsset : undefined;
@@ -170,7 +171,7 @@ export async function changeAssetStatus(db: D1Database, id: string, status: Asse
       AND (? <> 'approved' OR coalesce(json_extract(data, '$.preview480Key'), '') <> ''
         OR NOT EXISTS (SELECT 1 FROM app_kv WHERE key = 'app-data/preview-rollout' AND value_json = 'true'))
       RETURNING data`).bind(JSON.stringify({
-      approvalStatus: status, rejectionReason: reason ?? null, visibility, updatedAt,
+      approvalStatus: status, rejectionReason: reason ?? null, visibility, updatedAt, previousBadgeVersion: null,
     }), Number(status === 'approved'), id, previous.updatedAt ?? null, expectedStatus ?? null,
       expectedStatus ?? null, status);
     const proposal = previous.approvalStatus === 'pending_review' && proposalInsert(db, {
@@ -195,15 +196,16 @@ export async function setAssetPreview(
   key: string,
   size: number,
   expectedUpdatedAt: string,
+  previousBadgeVersion?: string,
 ) {
   // Bump the asset version whenever its preview bytes are repaired or replaced.
   // The expected timestamp makes concurrent backfills compare-and-swap safe.
   const previousTime = Date.parse(expectedUpdatedAt);
   const updatedAt = new Date(Math.max(Date.now(), Number.isFinite(previousTime) ? previousTime + 1 : 0)).toISOString();
   const result = await db.prepare(`UPDATE dashboard_assets SET data = json_set(data,
-     '$.preview480Key', ?, '$.preview480ByteSize', ?, '$.updatedAt', ?)
+     '$.preview480Key', ?, '$.preview480ByteSize', ?, '$.updatedAt', ?, '$.previousBadgeVersion', ?)
      WHERE id = ? AND storage_key = ? AND updated_at = ? AND deleting = 0`)
-    .bind(key, size, updatedAt, id, source, expectedUpdatedAt).run();
+    .bind(key, size, updatedAt, previousBadgeVersion ?? null, id, source, expectedUpdatedAt).run();
   return result.meta.changes === 1;
 }
 

@@ -609,6 +609,8 @@ async function resolveAccess(request: Request, env: DashboardEnv): Promise<{ rol
   return json({ error: 'Sign in with the authorized Google owner account or an active contributor account.' }, 401);
 }
 
+const smileyPreviewKey = (id: string) => `food-assets/${id}/v1/smiley/preview-480.webp`;
+
 async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL,
   access?: ImageRequestAccess): Promise<Response> {
   const fail = (error: string, status: number) => json({ error }, status, { 'Cache-Control': 'private, no-store' });
@@ -624,7 +626,7 @@ async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL
   const asset = versioned ? await assetById(env.DB, versioned[2]) : await findAsset(env.DB, key, url.pathname);
   if (!asset) return fail('Image not found.', 404);
   if (!canReadImage(asset, access)) return fail('Image is not publicly available.', 403);
-  if (versioned && (!isPublicImage(asset) || !asset.preview480Key || versioned[1] !== previewVersion(asset))) {
+  if (versioned && (!isPublicImage(asset) || !asset.preview480Key || (versioned[1] !== previewVersion(asset) && versioned[1] !== asset.previousBadgeVersion))) {
     return fail('Image not found.', 404);
   }
   const ownsImage = access?.role === 'admin' ||
@@ -1062,7 +1064,10 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     const assetId = decodeURIComponent(backfill[1]);
     const asset = await assetById(env.DB, assetId);
     if (!asset) return json({ error: 'Image not found in catalog.' }, 404);
-    const ready = await previewExists(env.FOOD_ASSETS, asset.preview480Key);
+    const destination = smileyPreviewKey(asset.id);
+    const upgrade = url.searchParams.get('badge') === 'smiley' && asset.preview480Key !== destination;
+    if (upgrade && !isPublicImage(asset)) return json({ error: 'Only public approved previews can be refreshed.' }, 409);
+    const ready = !upgrade && await previewExists(env.FOOD_ASSETS, asset.preview480Key);
     if (method === 'HEAD') return new Response(null, { status: ready ? 204 : 404,
       headers: { 'Cache-Control': 'private, no-store' } });
     if (ready) {
@@ -1073,18 +1078,21 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
     try {
       const bytes = await readLimited(object.body, MAX_UPLOAD_BYTES);
       const { preview } = await requestImageProcessing(env, bytes, true);
-      const destination = `food-assets/${asset.id}/v1/preview-480.webp`;
       await env.FOOD_ASSETS.put(destination, preview.bytes, { httpMetadata: { contentType: 'image/webp' } });
-      if (!await setAssetPreview(env.DB, asset.id, asset.storageKey, destination, preview.bytes.length, asset.updatedAt)) {
+      if (!await setAssetPreview(env.DB, asset.id, asset.storageKey, destination, preview.bytes.length, asset.updatedAt,
+        upgrade && asset.preview480Key ? previewVersion(asset) : asset.previousBadgeVersion)) {
         const current = await assetById(env.DB, asset.id);
         // A concurrent backfill may already have stored this deterministic key.
         // Do not delete it when the winning request now references that object.
         if (current?.preview480Key !== destination) await env.FOOD_ASSETS.delete(destination);
         return json({ error: 'Source image changed. Retry preview generation.' }, 409);
       }
-      // Rebuilding at the same R2 key still creates new bytes. Purge all cache
-      // variants and the previous versioned URL after the D1 version is rotated.
       await purgePreviewCache(ctx, asset);
+      // Retire only our known old preview after the replacement is committed.
+      if (upgrade && asset.preview480Key === `food-assets/${asset.id}/v1/preview-480.webp`
+          && asset.preview480Key !== asset.storageKey) {
+        await env.FOOD_ASSETS.delete(asset.preview480Key);
+      }
       return json({ id: asset.id, status: 'ready' });
     } catch (error) {
       if (error instanceof ImageInputError) return json({ error: error.message }, error.status);
@@ -1286,7 +1294,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
       const sha256Hash = createHash('sha256').update(master.bytes).digest('hex');
       const assetId = crypto.randomUUID().replace(/-/g, '').slice(0, 16);
       const storageKey = `food-assets/${assetId}/v1/master.webp`;
-      const preview480Key = `food-assets/${assetId}/v1/preview-480.webp`;
+      const preview480Key = smileyPreviewKey(assetId);
       const match = matchCanonicalDish(dishTitle);
       const now = new Date().toISOString();
       const naming = toUniversalFoodName(dishTitle);
