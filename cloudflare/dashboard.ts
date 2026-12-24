@@ -913,7 +913,7 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
         visibility: asset.visibility,
         licenseType: asset.licenseType,
       }));
-      return json({ assets: publicAssets, count: publicAssets.length }, 200, { 'Cache-Control': 'private, no-store' });
+      return json({ assets: publicAssets, count: publicAssets.length }, 200, { 'Cache-Control': 'public, max-age=300, s-maxage=1800, stale-while-revalidate=86400' });
     }
     if (url.searchParams.get('view') === 'gallery') {
       const [targets, approved] = await Promise.all([
