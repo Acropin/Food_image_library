@@ -610,6 +610,20 @@ test('legacy URLs retain watermarking until backfill; prebuilt public previews u
   assert.equal(f.transforms(), 1);
 });
 
+test('legacy 480px image URLs resolve after an asset switches to master and preview storage keys', async (t) => {
+  const asset = sample('legacy-route', {
+    storageKey: 'food-assets/legacy-route/v1/master.webp',
+    publicUrl: '/api/images/food-assets/legacy-route/v1/master.webp',
+    preview480Key: 'food-assets/legacy-route/v1/preview-480.webp',
+  });
+  const f = fixture(t, [asset]);
+  f.objects.set(asset.preview480Key!, new TextEncoder().encode('legacy-url-preview'));
+
+  const response = await f.call('/api/images/food-assets/legacy-route/v1/480.webp');
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'legacy-url-preview');
+});
+
 test('revocation globally purges the Worker cache tag and blocks both public image paths', async (t) => {
   const asset = sample('revoked', { preview480Key: 'food-assets/revoked/v1/preview-480.webp' });
   const f = fixture(t, [asset]);
@@ -666,7 +680,7 @@ test('menu picker projects only public CC0 assets without private storage or con
   const picker = await f.call(path + '&search=FRY');
   assert.deepEqual(await (await f.call(path + '&assetId=private')).json(), { count: 0, assets: [] });
   assert.equal((await (await f.call(path + '&assetId=dal')).json() as {count:number}).count, 1);
-  assert.equal(picker.headers.get('Cache-Control'), 'private, no-store');
+  assert.equal(picker.headers.get('Cache-Control'), 'public, max-age=300, s-maxage=1800, stale-while-revalidate=86400');
   assert.deepEqual(await picker.json(), { count: 1, assets: [{
     dishName: 'Dal', universalName: 'dal-fry', approvalStatus: 'approved', visibility: 'public',
     publicUrl: photo.publicUrl, licenseType: 'CC0-1.0',

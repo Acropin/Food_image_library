@@ -55,6 +55,7 @@ import { assetById, changeAssetStatus, claimAssetDeletion, contributionStats, ex
 
 import { normalizeMenuInput } from '../src/lib/import/menu-input';
 import { menuPhotos } from './dashboard-assets';
+import { matchMenuLibraryImages, type MenuImageMatchInput } from './dashboard-menu-matches';
 import { canReadImage, isAnonymousImageRequest, isPublicImage, previewHeaders, previewResponse,
   previewVersion, purgePreviewCache, versionPath, type ImageCacheEnv } from './dashboard-image-cache';
 
@@ -615,6 +616,10 @@ async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL
   access?: ImageRequestAccess): Promise<Response> {
   const fail = (error: string, status: number) => json({ error }, status, { 'Cache-Control': 'private, no-store' });
   const versioned = /^\/api\/images\/preview\/([a-f0-9]{20})\/([a-zA-Z0-9_-]+)\.webp$/u.exec(url.pathname);
+  // Older menu records point at the versioned 480px storage path. Public
+  // assets now use the preview route, so resolve this legacy URL by asset ID
+  // when its old storage key is no longer present in the catalog row.
+  const legacyPreview = /^\/api\/images\/food-assets\/([a-zA-Z0-9_-]{1,200})\/v[0-9]+\/480\.webp$/u.exec(url.pathname);
   const anonymous = isAnonymousImageRequest(request);
   let key = '';
   if (!versioned) {
@@ -623,7 +628,11 @@ async function handleImageDelivery(request: Request, env: DashboardEnv, url: URL
     }
     if (!key.startsWith('food-assets/') || key.includes('..')) return fail('Invalid image path.', 400);
   }
-  const asset = versioned ? await assetById(env.DB, versioned[2]) : await findAsset(env.DB, key, url.pathname);
+  const asset = versioned
+    ? await assetById(env.DB, versioned[2])
+    : legacyPreview
+      ? (await findAsset(env.DB, key, url.pathname)) ?? await assetById(env.DB, legacyPreview[1])
+      : await findAsset(env.DB, key, url.pathname);
   if (!asset) return fail('Image not found.', 404);
   if (!canReadImage(asset, access)) return fail('Image is not publicly available.', 403);
   if (versioned && (!isPublicImage(asset) || !asset.preview480Key || (versioned[1] !== previewVersion(asset) && versioned[1] !== asset.previousBadgeVersion))) {
@@ -897,6 +906,30 @@ export async function handleDashboardApi(request: Request, env: DashboardEnv, ur
   }
 
   // Public catalog read (approved assets for visitors; own pending + approved for signed-in users)
+  if (pathname === '/api/images/catalog/match' && method === 'POST') {
+    let body: { items?: unknown } | null = null;
+    try {
+      const bytes = await readLimited(request.body, 32 * 1024);
+      body = JSON.parse(Buffer.from(bytes).toString('utf8')) as { items?: unknown };
+    } catch (error) {
+      if (error instanceof ImageInputError) return json({ error: error.message }, error.status);
+      return json({ error: 'Send a valid menu image match request.' }, 400);
+    }
+    const validItem = (item: unknown): item is MenuImageMatchInput => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+      const candidate = item as Record<string, unknown>;
+      return typeof candidate.id === 'string' && candidate.id.length > 0 && candidate.id.length <= 128 &&
+        typeof candidate.name === 'string' && candidate.name.trim().length > 0 && candidate.name.length <= 160 &&
+        typeof candidate.isVeg === 'boolean';
+    };
+    if (!Array.isArray(body?.items) || !body.items.length || body.items.length > 100 || !body.items.every(validItem)) {
+      return json({ error: 'Supply 1–100 menu items with an id, name and vegetarian status.' }, 400);
+    }
+    const items = body.items as MenuImageMatchInput[];
+    const matches = await matchMenuLibraryImages(env.DB, items);
+    return json({ matches }, 200, { 'Cache-Control': 'public, max-age=300, s-maxage=300' });
+  }
+
   if (pathname === '/api/images/catalog' && method === 'GET') {
     // Opt-in projection for the native menu picker. Never include contributor
     // metadata, storage keys, session details or subscription credentials.
